@@ -607,6 +607,7 @@ export { isDestructiveVerb, DESTRUCTIVE_VERBS } from '../shared/control-verbs'
 // from the set — the same derive-don't-retype rule as `messagingGuidanceLines`, so the docs can
 // never name a verb the gate does not honour.
 import { DRY_RUN_VERBS } from '../shared/control-verbs'
+import { controlKeyChoices, writeKeyRefusal } from '../shared/control-keys'
 import {
   SETTINGS_VERB_KEYS,
   SETTINGS_VERB_KEY_LIST,
@@ -735,7 +736,10 @@ export function parseControlRequest(
   if (v === 'close' && !args.node) return { error: 'close requires --node <id>' }
   if (v === 'run' && !args.node) return { error: 'run requires --node <id>' }
   if (v === 'write' && !args.node) return { error: 'write requires --node <id>' }
-  if (v === 'write' && !args.text) return { error: 'write requires --text' }
+  if (v === 'write') {
+    const keyRefusal = writeKeyRefusal(args)
+    if (keyRefusal) return { error: keyRefusal }
+  }
   if ((v === 'show-image' || v === 'show-video') && !args.path) {
     return { error: `${v} requires --path` }
   }
@@ -1061,6 +1065,8 @@ export function buildCanvasControlInstructions(shimPath: string): string {
     `- \`color --node <id,id> --color C\` — recolor nodes, frames, or stickies. C is a palette NAME`,
     `  or its hex: ${nodeColorChoices()}. The agent names paint a node its CLI's own brand color.`,
     '- `write --node <id> --text "..."` / `close --node <id,id>` — type into / close nodes.',
+    `  \`write --node <id> --key Down,Enter\` presses keys instead of typing text, for an agent's`,
+    `  own dialog (folder trust, a picker): ${controlKeyChoices()}. A failed \`write\` names why.`,
     '  `close` takes a COMMA LIST and asks about the whole list in ONE dialog, so close a finished',
     '  wave in a single call rather than one call per node. Every id must exist on the canvas: an',
     '  unknown one refuses the whole request and closes nothing.',
@@ -1688,6 +1694,10 @@ ${geometryGuidanceLines().join('\n')}
   The agent names are that CLI's own brand color — \`--color claude\` paints a node the color a
   Claude node is born with. \`group\` takes the same \`--color\`.
 - \`write --node <id> --text "..."\` — type text into a terminal node. (Asks the user to confirm.)
+  \`write --node <id> --key Down,Enter\` presses keys instead, one at a time, for a dialog that
+  takes no typed text (an agent's folder-trust prompt, a picker). Keys: ${controlKeyChoices()}.
+  Same confirm. A failed \`write\` says why (no session, the keys could not be delivered, the text
+  was pasted but not confirmed as submitted).
 - \`close --node <id,id>\` — close one node or several. \`--node\` takes a COMMA LIST, and the whole
   list is confirmed in ONE dialog — so when a wave of stations is finished, close them in a single
   call instead of one call per node (which asked the user once per node, and refused every call

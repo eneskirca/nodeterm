@@ -4,7 +4,8 @@ import { markLocalOnSshCanvas } from '../lib/localOnSshCanvas'
 import { useDevPortScanner } from './useDevPortScanner'
 import { withCodexNoDaemon } from '@shared/agents/codex-daemon'
 import { codexApprovalCaps } from '../state/codexCli'
-import { TEXT_NOT_SUBMITTED } from '@shared/text-delivery'
+import { TEXT_NOT_SUBMITTED, WRITE_KEYS_NOT_DELIVERED, WRITE_TEXT_NOT_DELIVERED } from '@shared/text-delivery'
+import { describeControlKeys, parseControlKeys, writeKeyRefusal } from '@shared/control-keys'
 import { VisibleMiniMap } from './VisibleMiniMap'
 import { GlassFrostSync } from './GlassFrostSync'
 import { MinimapDock } from './MinimapDock'
@@ -16219,6 +16220,15 @@ export function Canvas() {
               reply({ ok: false, error: 'write requires --node' })
               return
             }
+            const writeRefusal = writeKeyRefusal(args)
+            if (writeRefusal) {
+              reply({ ok: false, error: writeRefusal })
+              return
+            }
+            // `--key`: named keys pressed one by one (@shared/control-keys), for a dialog that takes no
+            // typed text. Parsed again in core; this copy only feeds the dialog and the reply.
+            const writeKeys = args.key !== undefined ? parseControlKeys(args.key) : null
+            const keyList = writeKeys && 'keys' in writeKeys ? describeControlKeys(writeKeys.keys) : null
             // The write itself, extracted so the waived path and the confirmed path are the SAME
             // code. A waiver must change WHETHER the human is asked and nothing else — a second
             // copy of the delivery is how the un-asked path quietly loses the per-node lock below.
@@ -16239,8 +16249,14 @@ export function Canvas() {
               const outcome = await guardConcurrentRestart(args.node, async () => {
                 try {
                   typedAt = Date.now()
+                  if (keyList !== null) {
+                    const pressed = await api.pty.sendNamedKeys(args.node, args.key ?? '')
+                    if (!pressed) thrown = WRITE_KEYS_NOT_DELIVERED
+                    return pressed ? ('sent' as const) : ('failed' as const)
+                  }
                   const ok = await api.pty.sendText(args.node, args.text ?? '')
                   if (ok === 'pasted-not-submitted') thrown = TEXT_NOT_SUBMITTED
+                  else if (ok !== true) thrown = WRITE_TEXT_NOT_DELIVERED
                   return ok === true ? ('sent' as const) : ('failed' as const)
                 } catch (e) {
                   thrown = String(e)
@@ -16254,10 +16270,13 @@ export function Canvas() {
                 reply({ ok: false, error: 'target is busy with a restart or wake — try again' })
                 return
               }
+              // The REASON goes in `message` too: the shim's text reply prints `message` before
+              // `error`, so a bare 'failed' there hid every cause from the agent.
+              const writeError = thrown ?? WRITE_TEXT_NOT_DELIVERED
               reply({
                 ok: outcome === 'sent',
-                message: outcome === 'sent' ? 'sent' : 'failed',
-                error: outcome === 'sent' ? undefined : (thrown ?? 'sendText failed'),
+                message: outcome === 'sent' ? (keyList !== null ? `pressed ${keyList}` : 'sent') : `failed: ${writeError}`,
+                error: outcome === 'sent' ? undefined : writeError,
                 ...(typedAt !== undefined ? { result: { typedAt } } : {})
               })
             }
@@ -16275,7 +16294,9 @@ export function Canvas() {
               setNotice({
                 kind: 'info',
                 text: waivedNotice(
-                  `Agent "${srcTitle}" wrote to ${args.node}`,
+                  keyList !== null
+                    ? `Agent "${srcTitle}" pressed ${keyList} in ${args.node}`
+                    : `Agent "${srcTitle}" wrote to ${args.node}`,
                   writeWaiver.via,
                   ctlProject?.name
                 )
@@ -16303,8 +16324,11 @@ export function Canvas() {
             // Destructive → confirm. Replies on confirm AND cancel.
             setControlWaiveChoice('ask')
             setConfirm({
-              message: `Agent "${srcTitle}" wants to send to ${args.node}:\n\n${args.text ?? ''}`,
-              confirmLabel: 'Send',
+              message:
+                keyList !== null
+                  ? `Agent "${srcTitle}" wants to press these keys in ${args.node}:\n\n${keyList}`
+                  : `Agent "${srcTitle}" wants to send to ${args.node}:\n\n${args.text ?? ''}`,
+              confirmLabel: keyList !== null ? 'Press' : 'Send',
               requestedBy: srcTitle,
               waiveVerb: isWaivableVerb(verb) ? verb : undefined,
               waiveProjectId: ctlProject?.id,

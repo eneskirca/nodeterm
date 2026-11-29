@@ -259,6 +259,7 @@ import { terminatePaneOwner } from '../session-host/terminate-owner'
 import type { ProjectSpawnOverrides, ProjectSpawnOverridesReader } from './project-spawn-overrides'
 import { buildRelayLaunch, relayLaunchAgentKnown, relayLaunchDialect, relayLaunchPreflight, type RelayLaunchContext, type RelayLaunchRequest } from './relay-launch'
 import { RELAY_KEY_GAP_MS, rawKeyBytes, tmuxKeyArgs, type RelayKey } from './relay-keys'
+import { parseControlKeys } from '../shared/control-keys'
 
 // How often we snapshot a live tmux session's scrollback to disk, so a machine reboot (which
 // kills the tmux server) can still replay recent output on cold restart. A final snapshot also
@@ -2307,6 +2308,7 @@ export class PtyManager {
       this.paneCommand(persistKey, opts?.resolveUnmounted === true ? { resolveUnmounted: true } : undefined)
     )
     platform().handle(IPC.ptySendPaneKeys, (persistKey: string, data: string) => this.sendPaneKeys(persistKey, data))
+    platform().handle(IPC.ptySendNamedKeys, (persistKey: string, spec: string) => this.sendNamedKeys(persistKey, spec))
     platform().handle(IPC.ptyPaneCwd, (persistKey: string) => this.paneCwd(persistKey))
     // Registered HERE, beside its name-only sibling, rather than in either shell: core owns both
     // reads, so the desktop and the Server Edition are served by one line and cannot drift.
@@ -4181,6 +4183,18 @@ export class PtyManager {
       }
       return true
     })
+  }
+
+  /**
+   * Canvas control's `write --key`: the spec (a comma list, @shared/control-keys) is parsed HERE
+   * again, whatever the caller checked, and only the closed key set reaches `sendKeys`. False =
+   * refused, or not every key was delivered. Never rejects.
+   */
+  async sendNamedKeys(persistKey: string, spec: string): Promise<boolean> {
+    if (typeof persistKey !== 'string' || !persistKey) return false
+    const parsed = parseControlKeys(spec)
+    if ('error' in parsed) return false
+    return this.sendKeys(persistKey, parsed.keys).catch(() => false)
   }
 
   /**

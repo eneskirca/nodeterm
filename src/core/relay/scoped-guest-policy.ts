@@ -525,6 +525,7 @@ export const SCOPED_REFUSED: ReadonlySet<string> = new Set<string>([
   IPC.ptyExecuteLaunch,
   // Types into a pane by node id; HOST_ONLY, and relay-api.ts stubs it.
   IPC.ptySendPaneKeys,
+  IPC.ptySendNamedKeys,
   // Project settings / setup / trust: relay-api.ts keeps these LOCAL; the setup ones are host-only.
   IPC.projectSettingsRead,
   IPC.projectSettingsWriteShared,
