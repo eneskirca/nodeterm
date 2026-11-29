@@ -1,7 +1,7 @@
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
-import { tmpdir } from 'os'
+import { mkdirSync, readFileSync, writeFileSync } from 'fs'
 import path from 'path'
 import { describe, expect, it } from 'vitest'
+import { testTmpDir } from './test-tmp'
 import { checkClaudeTrust, claudeTrustKey, gitRootOf, grantClaudeTrust, trustedIn } from './claude-trust'
 
 describe('claudeTrustKey (Claude: absolute, backslash -> / on Windows, nothing else)', () => {
@@ -41,7 +41,7 @@ describe('trustedIn (the parent walk stops at the git root)', () => {
 
 describe('check and grant against a real config file', () => {
   const setup = () => {
-    const root = mkdtempSync(path.join(tmpdir(), 'nt-trust-'))
+    const root = testTmpDir('nt-trust-')
     const repo = path.join(root, 'wt')
     mkdirSync(path.join(repo, 'src'), { recursive: true })
     writeFileSync(path.join(repo, '.git'), 'gitdir: elsewhere\n') // a worktree's .git FILE
