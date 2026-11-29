@@ -3973,6 +3973,15 @@ export interface ClaudeAccountsApi {
     /** An SSH project's node: the copy runs ON THAT HOST, between its remote account dirs. */
     ctx?: AccountSshCtx
   ): Promise<ClaudeSessionCopyResult>
+  /**
+   * Would Claude Code stop at its folder-trust question in `cwd` (under `accountId`, absent = the
+   * system login)? Claude's own rule (core/claude-trust.ts): a trusted parent counts only up to the
+   * git root. `unknown` = the config could not be read. `folder` is where a yes is recorded, and
+   * `diff` the exact change `trustGrant` would make, for the user's dialog. Never rejects.
+   */
+  trustCheck(cwd: string, accountId?: string): Promise<{ state: 'trusted' | 'untrusted' | 'unknown'; folder: string; diff: string }>
+  /** Write the user's yes for `cwd` into Claude's config. Call only after the user answered. */
+  trustGrant(cwd: string, accountId?: string): Promise<boolean>
 }
 
 /** What `claudeAccounts.copySession` did. `copied: false` = the target already held this exact copy. */

@@ -90,6 +90,10 @@ export const IPC = {
   claudeAccountsLink: 'claude-accounts:link',
   claudeAccountsSetSkillSharing: 'claude-accounts:set-skill-sharing',
   claudeAccountsCopySession: 'claude-accounts:copy-session',
+  /** Would Claude Code ask whether this folder is trusted (core/claude-trust.ts)? */
+  claudeAccountsTrustCheck: 'claude-accounts:trust-check',
+  /** Record the user's yes to that question in Claude's config. Only after the user answered. */
+  claudeAccountsTrustGrant: 'claude-accounts:trust-grant',
   // Machine-scoped managed Codex accounts (S6). Add/device-login/removal, plus the three-phase,
   // owner-authorized account switch (resume the SAME conversation id, never fork) and the
   // source-side leg of moving an idle conversation to an SSH account. See main/codex-accounts.ts.

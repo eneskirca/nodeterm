@@ -13317,6 +13317,91 @@ export function Canvas() {
               spillIo
             )
           : {}
+      // Claude Code's folder-trust question (core/claude-trust.ts). Claude asks it before anything
+      // else in a folder it does not trust and runs no hooks until it is answered, so a node an agent
+      // opened there stood at the question with nobody told. Claude stops its search for a trusted
+      // parent at the git root, so a worktree under a trusted folder still asks. Asked HERE, once, for
+      // every open path, before any of them reads the store: when Claude would ask, the USER is asked
+      // instead, in a canvas dialog that shows the exact entry; a yes writes it (the same entry
+      // Claude writes when answered in its pane), a no refuses the open. A second open in the same
+      // folder finds the entry and asks nothing. Local projects only: an SSH project's Claude reads
+      // the host's config, and a relay tab's node runs on another machine. `unknown` (an unreadable
+      // config) asks nothing; the dialog watch (core/agents/dialog-watch.ts) still sees a node that
+      // stops at the question.
+      const openAgentId = verb === 'open-claude' ? 'claude' : verb === 'open-agent' ? args.agent : undefined
+      if (
+        issueOpen &&
+        !dryRun &&
+        openScopePre?.ok &&
+        openProjectPre &&
+        !openProjectPre.ssh &&
+        !openProjectPre.remote &&
+        openAgentId &&
+        capabilityAgentId(openAgentId as AgentId) === 'claude'
+      ) {
+        const trustCwd =
+          args.cwd ||
+          (args.group ? worktreeControlRef.current.cwdForNewNodeIn(args.group) : undefined) ||
+          openProjectPre.cwd
+        const srcStored = nodesRef.current.find((n) => n.id === sourceNodeId)
+        const trustAccount = resolveNewNodeAccount(
+          (srcStored?.data.accountId as string | undefined) ??
+            (openProjectPre.nodes.find((n) => n.id === sourceNodeId)?.accountId as string | undefined),
+          openProjectPre,
+          useSettings.getState().settings.claudeAccounts
+        )
+        const trust = trustCwd
+          ? await api.claudeAccounts.trustCheck(trustCwd, trustAccount).catch(() => null)
+          : null
+        if (trustCwd && trust?.state === 'untrusted') {
+          if (confirmBusy()) {
+            reply({ ok: false, error: 'a confirmation is already pending — try again' })
+            return
+          }
+          const answer = await new Promise<'yes' | 'no' | 'expired'>((resolve) => {
+            setControlWaiveChoice('ask')
+            setConfirm({
+              message:
+                `Agent "${srcTitle}" wants to open a Claude Code node in:\n\n${trust.folder}\n\n` +
+                'Claude Code does not trust this folder yet, so the node would stop at its trust ' +
+                'question before doing anything. Trust the folder now? This makes one change:\n\n' +
+                trust.diff,
+              confirmLabel: 'Trust folder',
+              requestedBy: srcTitle,
+              expiresAt: confirmExpiresAt(Date.now()),
+              onExpire: () => resolve('expired'),
+              onConfirm: () => {
+                setConfirm(null)
+                resolve('yes')
+              },
+              onCancel: () => resolve('no')
+            })
+          })
+          if (answer === 'expired') {
+            reply({ ok: false, error: `${verb}: expired before the user answered whether Claude Code may trust ${trust.folder}` })
+            return
+          }
+          if (answer === 'no') {
+            reply({
+              ok: false,
+              error:
+                `${verb}: refused — Claude Code does not trust ${trust.folder} and the user declined to ` +
+                'trust it, so a Claude node there would stop at its trust question. Do not retry; ' +
+                'ask the user, or open the node in a folder Claude trusts.'
+            })
+            return
+          }
+          if (!(await api.claudeAccounts.trustGrant(trustCwd, trustAccount).catch(() => false))) {
+            reply({
+              ok: false,
+              error:
+                `${verb}: could not record the trust for ${trust.folder} in Claude Code's config ` +
+                '(it may be open in another program right now). Nothing was opened; try again.'
+            })
+            return
+          }
+        }
+      }
       // `--after-pr` (see @shared/pr-wait, lib/prWait): which pull requests of the board's repository
       // the new node(s) also wait on. Resolved HERE for the same two reasons as `issuePre` — it costs
       // host round trips (the GitHub controller, the harvested PR list), and it must be answered for

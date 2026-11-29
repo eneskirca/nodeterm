@@ -1336,7 +1336,18 @@ export function buildClaudeAccountsApi(client: RpcClient): Pick<NodeTerminalApi,
           sourceAccountId,
           targetAccountId,
           ctx
-        ) as Promise<ClaudeSessionCopyResult>
+        ) as Promise<ClaudeSessionCopyResult>,
+      // Real: the server's own Claude config, the machine whose panes the browser runs.
+      trustCheck: (cwd, accountId) =>
+        client
+          .request(IPC.claudeAccountsTrustCheck, cwd, accountId)
+          .catch(() => ({ state: 'unknown', folder: cwd, diff: '' })) as Promise<{
+          state: 'trusted' | 'untrusted' | 'unknown'
+          folder: string
+          diff: string
+        }>,
+      trustGrant: (cwd, accountId) =>
+        client.request(IPC.claudeAccountsTrustGrant, cwd, accountId).then((r) => r === true, () => false) as Promise<boolean>
     }
   }
 }

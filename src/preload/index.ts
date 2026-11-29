@@ -737,7 +737,9 @@ const api: NodeTerminalApi = {
     setSkillSharing: (id, enabled) =>
       ipcRenderer.invoke(IPC.claudeAccountsSetSkillSharing, id, enabled),
     copySession: (sessionId, sourceAccountId, targetAccountId, ctx) =>
-      ipcRenderer.invoke(IPC.claudeAccountsCopySession, sessionId, sourceAccountId, targetAccountId, ctx)
+      ipcRenderer.invoke(IPC.claudeAccountsCopySession, sessionId, sourceAccountId, targetAccountId, ctx),
+    trustCheck: (cwd, accountId) => ipcRenderer.invoke(IPC.claudeAccountsTrustCheck, cwd, accountId),
+    trustGrant: (cwd, accountId) => ipcRenderer.invoke(IPC.claudeAccountsTrustGrant, cwd, accountId)
   },
   codexAccounts: {
     add: (ctx) => ipcRenderer.invoke(IPC.codexAccountsAdd, ctx),
