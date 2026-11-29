@@ -151,6 +151,8 @@ interface Tracked {
   state?: AgentState
   errored?: boolean
   dropped?: boolean
+  /** Core's dialog watch found the CLI at its own dialog before its first hook. */
+  atDialog?: boolean
   /** The question this node asked (verified), and when. The mirror decides whether it is still
    *  unanswered; this only remembers the moment it was asked. */
   question?: { id: string; since: number }
@@ -208,6 +210,7 @@ export class StationNoticeMonitor {
     // verdict is withdrawn here, whatever the kind — see the header for why core must not leave
     // this to the renderer.
     t.dropped = false
+    t.atDialog = false
     if (e.questionId && t.question?.id !== e.questionId) t.question = { id: e.questionId, since: now }
     if (e.kind === 'session' && e.sessionPhase === 'end') {
       // An orderly exit: the station's CLI announced its own end. Not a failure, and there is no
@@ -253,6 +256,15 @@ export class StationNoticeMonitor {
     const t = this.track(nodeId)
     t.dropped = dropped === true
     if (t.dropped) this.evaluate(nodeId, t)
+  }
+
+  /** Core's dialog watch (core/agents/dialog-watch.ts): the station's CLI stands at its own dialog
+   *  before its first hook (true), or that verdict is withdrawn (false). */
+  reportAtDialog(nodeId: string, atDialog: boolean): void {
+    if (typeof nodeId !== 'string' || !nodeId) return
+    const t = this.track(nodeId)
+    t.atDialog = atDialog === true
+    if (t.atDialog) this.evaluate(nodeId, t)
   }
 
   /**
@@ -359,6 +371,7 @@ export class StationNoticeMonitor {
       state: t.state,
       lastTurnErrored: t.errored,
       dropped: t.dropped,
+      atDialog: t.atDialog,
       questionSince: t.question?.since
     }
     // The table is asked twice at most: first without the recipient (DROPPED and ERRORED do not

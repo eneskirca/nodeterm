@@ -963,6 +963,8 @@ export function buildCanvasControlInstructions(shimPath: string): string {
     '  where observed. STARTING means a background start is in flight: do not `run` that node again.',
     '  Every other agent row names its state: WORKING, IDLE (its turn ended; it waits for input) or',
     '  NEEDS YOU (a question or approval waits for a person, not for you). A plain terminal row carries no state.',
+    '  NEEDS YOU (its CLI is waiting at its own dialog …) is a station whose CLI stopped before its first',
+    '  turn, at a question such as folder trust; its opener also gets a station notice (`at-dialog`).',
     '  `--prompt` arrives on ONE LINE: every run of whitespace in it, newlines included, is',
     '  collapsed to a single space before the session starts (the prompt rides the launch command',
     '  line typed into the pane). For a structured or multi-line brief use `--prompt-file <abs',
@@ -1542,6 +1544,10 @@ Verbs:
   where observed. STARTING means a background start is in flight: do not \`run\` that node again.
   Every other agent row names its state: WORKING, IDLE (its turn ended; it waits for input) or
   NEEDS YOU (a question or approval waits for a person, not for you). A plain terminal row carries no state.
+  NEEDS YOU (its CLI is waiting at its own dialog …) is a station whose CLI stopped before its first
+  turn, at a question such as folder trust: it posts no status hook until it is answered. Its opener
+  also gets a station notice (\`at-dialog\`). Read its pane, then tell the user or press the answer
+  with \`write --key\` once they have told you it.
   \`--prompt\` arrives on ONE LINE. Every run of whitespace in it — newlines included — is
   collapsed to a single space before the session starts, because the prompt is passed as an
   argument on the agent CLI's launch command line and that line is typed into the pane. Two

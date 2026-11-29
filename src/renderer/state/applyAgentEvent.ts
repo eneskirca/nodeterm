@@ -54,6 +54,9 @@ export function applyAgentEvent(
   // dir that names another machine's filesystem must not reach any LOCAL affordance (see
   // `observationIsRemote` and the consumers in lib/accountChip.ts).
   if (e.account) cs.setAccount(e.nodeId, { ...e.account, remote: opts.observationRemote })
+  // The dialog verdict (`atDialog`) is withdrawn by any OTHER event: only a CLI past its dialog
+  // fires hooks. The verdict's own event sets it, after its state below.
+  if (!e.atDialog) cs.setAtDialog(e.nodeId, false)
   // No subagent cards on this surface (`nodes` null): every card write below is skipped.
   const an = nodes ? nodes.getState() : null
   switch (e.kind) {
@@ -79,6 +82,7 @@ export function applyAgentEvent(
           e.held,
           recordsTurnInterrupt(e)
         )
+      if (e.atDialog && e.state === 'waiting') cs.setAtDialog(e.nodeId, true)
       // Claude's Stop names the BACKGROUND tasks still running (async subagents, nested ones,
       // background shells). A background subagent that ends its turn while its own work runs
       // fires SubagentStop — its card goes done — and is resumed later, so the card alone would

@@ -97,6 +97,7 @@ import {
   setDeliveryQueue,
   type AgentMessagingDeps
 } from '../core/agents/agent-messaging'
+import { DialogWatch } from '../core/agents/dialog-watch'
 import { registerStationNoticeIpc, StationNoticeMonitor } from '../core/agents/station-notice'
 import {
   StationOutcomeStore,
@@ -302,7 +303,7 @@ import { codexHome } from '../core/usage/codex-usage'
 import { isAsyncSubagentLaunch, isCursorPayload, grokRawFields, type NormalizedAgentEvent } from '../shared/agents/normalize'
 import { applyGrokHookSession } from '../core/grok-hook-session'
 import { agentAccountColor } from '../shared/agents/account-color'
-import { capabilityAgentId } from '../shared/agents/config'
+import { capabilityAgentId, type AgentId } from '../shared/agents/config'
 import {
   setRemoteTranscriptReader,
   TITLE_TAIL_BYTES,
@@ -3503,6 +3504,19 @@ app.whenReady().then(async () => {
     }
   }
   hookServer.setListener(emitAgentStatus)
+  // A node whose CLI stands at its own dialog before its first hook (the folder-trust question):
+  // read its pane and say so through the same stream (core/agents/dialog-watch.ts). Same wiring in
+  // src/server/canvas-control.ts.
+  const dialogWatch = new DialogWatch({
+    now: () => Date.now(),
+    sessions: () => ptyManager.agentSessions(),
+    lastEventAt: (id) => mirrorEntry(id)?.updatedAt,
+    readScreen: async (id, agentId) =>
+      (await ptyManager.readChatScreen(id, capabilityAgentId(agentId as AgentId))).screen,
+    emit: emitAgentStatus,
+    reportAtDialog: (id, on) => stationNotices.reportAtDialog(id, on)
+  })
+  dialogWatch.start()
   // Cursor NEEDS YOU: up to three pane reads per tool call still pending (core/agents/cursor-approval.ts).
   hookServer.setPaneReader((nodeId) => ptyManager.captureSession(nodeId))
   // Deterministic hook-reply approvals (docs/hook-reply-approvals.md): the canvas Approve/Deny
