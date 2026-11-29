@@ -26,6 +26,7 @@ import {
 import { fetchCodexUsage } from './codex-usage'
 import { fetchCursorUsage } from './cursor-usage'
 import { fetchRemoteCodexUsage } from './remote-codex-usage'
+import { fetchAntigravityUsage } from './antigravity-usage'
 import { fetchGeminiUsage } from './gemini-usage'
 import { fetchGrokUsage } from './grok-usage'
 import { fetchKimiUsage } from './kimi-usage'
@@ -66,6 +67,8 @@ const OTHER_PROVIDERS: { id: string; fetch: () => Promise<ProviderUsage> }[] = [
   // Codex is NOT here — it is account-scoped (one system row + one row per managed account,
   // built dynamically in runProviders so each row is keyed by its own accountId and can never
   // collapse into another). See the Codex block in runProviders and S6 §4.3 (no mixing).
+  // Asks the installed `agy` for its own `/usage` answer; never reads its token (see the module).
+  { id: 'antigravity', fetch: () => fetchAntigravityUsage() },
   { id: 'cursor', fetch: () => fetchCursorUsage() },
   { id: 'gemini', fetch: fetchGeminiUsage },
   { id: 'grok', fetch: fetchGrokUsage },
