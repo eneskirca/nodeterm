@@ -13359,7 +13359,7 @@ export function Canvas() {
             return
           }
           const answer = await new Promise<'yes' | 'no' | 'expired'>((resolve) => {
-            setControlWaiveChoice('ask')
+            // No `waiveVerb`: trusting a folder is never waivable, so no radios and nothing to reset.
             setConfirm({
               message:
                 `Agent "${srcTitle}" wants to open a Claude Code node in:\n\n${trust.folder}\n\n` +
