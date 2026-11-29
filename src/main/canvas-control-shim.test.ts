@@ -10,6 +10,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { CONTROL_SHIM_SCRIPT } from '../core/canvas-control-core'
+import { CODEX_SANDBOX_REVIEWER_LINE } from '../core/agents/hook-sandbox-hint-sh'
 import { hookServer, parseControlBody } from '../core/agents/hook-server'
 import { nodeAuthToken } from '../core/agents/node-auth-token'
 import { initPlatform, resetPlatformForTests } from '../core/platform'
@@ -616,6 +617,13 @@ describe('codex-sandbox self-diagnosis (issue #367)', () => {
   it('on Linux the allowlist line is withheld — the Linux sandbox has no such allowlist', async () => {
     const err = await callShim(['list'], sandboxEnv('Linux')).catch((e) => e as { stderr: string })
     expect(err.stderr).not.toContain('network.allow_unix_sockets')
+  })
+
+  it('off macOS it points the user at the project Codex reviewer setting instead; on macOS it does not', async () => {
+    const linux = await callShim(['list'], sandboxEnv('Linux')).catch((e) => e as { stderr: string })
+    expect(linux.stderr).toContain(CODEX_SANDBOX_REVIEWER_LINE)
+    const darwin = await callShim(['list'], sandboxEnv('Darwin')).catch((e) => e as { stderr: string })
+    expect(darwin.stderr).not.toContain(CODEX_SANDBOX_REVIEWER_LINE)
   })
 
   it('the same diagnosis fires on the TCP branch (a sandboxed curl to loopback dies identically)', async () => {

@@ -103,6 +103,11 @@ export function eventBody(e: BoardLogEvent): string {
       return `recorded this session's report: ${
         e.to === 'succeeded' ? 'its task succeeded' : e.to === 'failed' ? 'its task failed' : 'an outcome'
       }${typeof e.title === 'string' && e.title ? ` — "${e.title}"` : ''}`
+    case 'permission-answered':
+      // An agent answered this node's held permission request. Text only, from a shared file.
+      return `${e.to === 'approved' ? 'approved' : e.to === 'denied' ? 'denied' : 'answered'} a permission request${
+        e.from ? ` at the request of agent ${e.from}` : ''
+      }${typeof e.title === 'string' && e.title ? ` — "${e.title}"` : ''}`
     default:
       // A newer peer may write event types this build doesn't know — show them neutrally.
       return `updated this card`

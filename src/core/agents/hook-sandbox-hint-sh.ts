@@ -38,6 +38,16 @@ export const CODEX_SANDBOX_MACOS_AFTER =
   '] to ~/.codex/config.toml — the sandbox then allows this hook socket with no escalation.'
 
 /**
+ * Everywhere but macOS: there is no socket allowlist (Windows talks to a loopback TCP port, and
+ * Linux's seccomp filter has none), so the escalation is the only way through. What stops it waiting
+ * for a person is the project's Codex approval reviewer (@shared/agents/codex-reviewer), which only
+ * the user can set — so the line is addressed to them, through the agent.
+ */
+export const CODEX_SANDBOX_REVIEWER_LINE =
+  "To stop each such call waiting for a person, the user can set this project's Codex approvals to " +
+  "Codex's own reviewer (project tab menu → Codex approvals); it applies to Codex nodes started after."
+
+/**
  * POSIX-sh fragment defining `nt_codex_sandbox_hint`: prints the actionable error to stderr and
  * returns 0 when the codex sandbox is the diagnosis, returns 1 (printing nothing) otherwise —
  * so call sites read `nt_codex_sandbox_hint || echo "<the old generic message>" >&2` and the
@@ -53,8 +63,12 @@ nt_codex_sandbox_hint() {
   [ -n "$CODEX_SANDBOX_NETWORK_DISABLED" ] || return 1
   echo "${CODEX_SANDBOX_BLOCKED_LINE}" >&2
   echo "${CODEX_SANDBOX_RETRY_LINE}" >&2
-  if [ -n "$NODETERM_HOOK_SOCK" ] && [ "$(uname -s)" = "Darwin" ]; then
-    echo "${CODEX_SANDBOX_MACOS_BEFORE}\\"$NODETERM_HOOK_SOCK\\"${CODEX_SANDBOX_MACOS_AFTER}" >&2
+  if [ "$(uname -s)" = "Darwin" ]; then
+    if [ -n "$NODETERM_HOOK_SOCK" ]; then
+      echo "${CODEX_SANDBOX_MACOS_BEFORE}\\"$NODETERM_HOOK_SOCK\\"${CODEX_SANDBOX_MACOS_AFTER}" >&2
+    fi
+  else
+    echo "${CODEX_SANDBOX_REVIEWER_LINE}" >&2
   fi
   return 0
 }`

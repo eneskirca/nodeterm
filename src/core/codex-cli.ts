@@ -23,6 +23,7 @@
  * stub. The remote (SSH) host's codex is a different binary and is NOT covered here — a remote
  * launch falls back to the baseline vocabulary, see `ApprovalCaps` in shared/agents/approval-mode.
  */
+import { codexAutoReviewFrom } from '../shared/agents/codex-reviewer'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { IPC } from '../shared/ipc'
@@ -190,7 +191,8 @@ export function codexCliCaps(): Promise<CodexCliCaps> {
     cached = codexHelpText()
       .then((help) => ({
         approvalValues: codexApprovalValuesFrom(help),
-        noDaemon: codexNoDaemonFrom(help)
+        noDaemon: codexNoDaemonFrom(help),
+        autoReview: codexAutoReviewFrom(help)
       }))
       .catch(() => UNKNOWN_CODEX_CLI_CAPS)
   }

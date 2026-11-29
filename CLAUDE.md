@@ -6531,6 +6531,20 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
     level by `main/station-notice-wiring.test.ts`, along with every stamping site. Relay tabs take
     the inert stub (a relay tab's stations are the host's). Mobile: N/A — the notice reaches the
     orchestrator's pane, which the phone's chat view already shows.
+- **`approve` / `deny --node <id>`** (`core/agents/approve-verb.ts`): an agent answers the permission
+  request a node in its own project is HOLDING (the hook-reply ticket the header's Approve/Deny use).
+  The shell's control handler takes the ticket and summary from the mirror (`openApprovalFor`) and
+  drops whatever the caller sent; verified-only. `approve` confirms with the request shown, waivable
+  per project (`CONFIRM_WAIVABLE_VERBS`); `deny` is not confirmed. Each answer is a
+  `permission-answered` board-log line on the target's card. A Codex prompt or a question is not a
+  held ticket and is refused with what to do instead. Server Edition: refused as unsupported.
+- **Codex approval reviewer per project** (`shared/agents/codex-reviewer.ts`): machine-local
+  `settings.codexApprovalReviewer` (machine default in Settings → Agents, per project in the tab
+  menu; never project.json, never the settings verb). `auto_review` adds
+  `-c approvals_reviewer=auto_review` after `--ask-for-approval` (measured on 0.171.0: validated key,
+  composes with `-a`; `--approve-for-me` does not). Emitted only when THIS machine's `codex --help`
+  lists `--approve-for-me`, never for an SSH/relay session or with `never`; the shared-identity
+  launcher strips it before `--remote` resume (#811's class). No Codex config file is written.
 - **Context Link** — a node action gated by `CONTEXT_LINK_CAPABLE` (claude/codex/gemini/opencode/grok;
   custom agents + plain terminals excluded). **grok joined in 2026-09, and the file matters:** its
   readable conversation is `chat_history.jsonl`, NOT the `updates.jsonl` its own hook payloads

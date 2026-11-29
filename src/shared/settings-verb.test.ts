@@ -61,6 +61,7 @@ describe('the allowlist is the gate, and the forbidden set outranks it', () => {
       'claudeAccounts',
       'claudePermissionMode',
       'codexAccounts',
+      'codexApprovalReviewer',
       'commitAgentCommand',
       'confirmBeforeQuit',
       'controlConfirmWaivers',

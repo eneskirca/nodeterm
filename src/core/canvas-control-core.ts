@@ -1,3 +1,4 @@
+import { approveDocLines } from './agents/approve-verb'
 import { LINK_ENDPOINT_NOT_FOUND } from '../shared/canvas-link'
 // Pure core for agent canvas control: the verb model, request validation, and the standalone
 // CLI source. No electron imports, so this module + CONTROL_CLI_SCRIPT are unit-testable.
@@ -517,6 +518,8 @@ export type ControlVerb =
   | 'report-outcome'
   | 'issues'
   | 'prs'
+  | 'approve'
+  | 'deny'
 
 export interface ControlCommand {
   verb: ControlVerb
@@ -583,7 +586,13 @@ const VERBS: ControlVerb[] = [
   // linked cards. Answered by the shell's control handler from the GitHub service's cache — no
   // GitHub request, no canvas. Verified-only; `--project` own-or-granted.
   'issues',
-  'prs'
+  'prs',
+  // Answer the permission request a node in the caller's project is holding
+  // (core/agents/approve-verb.ts). The ticket is resolved by the shell's control handler from the
+  // status mirror; the renderer confirms an approve (waivable per project) and answers it.
+  // Verified-only.
+  'approve',
+  'deny'
 ]
 
 /**
@@ -783,6 +792,7 @@ export function parseControlRequest(
   if (v === 'report-issue' && !args.title) return { error: 'report-issue requires --title <one line>' }
   if (v === 'report-issue' && !args.body) return { error: 'report-issue requires --body <text>' }
   if (v === 'assign' && !args.node) return { error: 'assign requires --node <id>' }
+  if ((v === 'approve' || v === 'deny') && !args.node) return { error: `${v} requires --node <id>` }
   if (v === 'open-worktree' && !args.branch) return { error: 'open-worktree requires --branch <name>' }
   if (v === 'close-worktree' && !args.group) return { error: 'close-worktree requires --group <id>' }
   if (v === 'branch' && !args.node) return { error: 'branch requires --node <id>' }
@@ -1101,6 +1111,7 @@ export function buildCanvasControlInstructions(shimPath: string): string {
     '  never moves the node on the canvas or changes its group. Use it to reflect progress: move a card',
     '  to your "In Progress"/"Done" column as work advances.',
     ...githubReadDocLines(),
+    ...approveDocLines().map((l, i) => (i === 0 ? `- ${l}` : `  ${l}`)),
     ...settingsVerbDocLines(),
     ...reportIssueDocLines(),
     ...browserVerbDocLines(),
@@ -1743,6 +1754,7 @@ ${boardCommentGuidanceLines().map((l) => `  ${l}`).join('\n')}
   session. Use it to reflect progress: as a station finishes,
   move its card into your "In Progress" / "Done" column so the board tells the real story.
 ${githubReadDocLines().join('\n')}
+${approveDocLines().map((l, i) => (i === 0 ? `- ${l}` : `  ${l}`)).join('\n')}
 ${settingsVerbDocLines().join('\n')}
 ${reportIssueDocLines().join('\n')}
 ${browserVerbDocLines().join('\n')}

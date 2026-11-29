@@ -312,7 +312,11 @@ export const requiresVerified: ReadonlySet<string> = new Set([
   // CALLER's node, so a caller nobody can verify could name any node and read another project's
   // lane — bound sessions and dispatch state included. NEW verbs: fail-closed strands nobody.
   'issues',
-  'prs'
+  'prs',
+  // Answer another node's held permission request (core/agents/approve-verb.ts): the dialog names
+  // the requester, and an unjudgeable caller must not be able to approve a command. NEW verbs.
+  'approve',
+  'deny'
 ])
 
 /**

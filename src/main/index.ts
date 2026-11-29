@@ -250,8 +250,10 @@ import {
   mirrorEntry,
   pendingTicketsFor,
   openAskFor,
+  openApprovalFor,
   nodesForAgentSession
 } from '../core/agent-status-mirror'
+import { APPROVE_VERBS, resolveApproveRequest } from '../core/agents/approve-verb'
 import { mirrorCustomAgents } from '../core/mirror-custom-agents'
 import { paneOwnerProject } from '../core/agents/pane-ownership'
 import { createPushNotify, createLiveUpdatePush } from '../core/push-notify'
@@ -4619,6 +4621,21 @@ app.whenReady().then(async () => {
     // the debugger handle and the CDP allowlist are main-side, and the renderer is the more
     // attackable half. Every other verb still round-trips to the renderer below.
     if (verb === 'browser') return handleBrowserVerb(nodeId, args, verified)
+    // `approve` / `deny` (core/agents/approve-verb.ts): the ticket and its summary are taken HERE from
+    // the status mirror, after the same-project check; whatever the caller sent in their place is
+    // dropped. The renderer then confirms (approve) and answers through `answerPermission`.
+    if (APPROVE_VERBS.has(verb)) {
+      const resolved = resolveApproveRequest({
+        verb,
+        verified,
+        args,
+        callerProjectId: projectIdOfNode(nodeId),
+        targetProjectId: args.node ? projectIdOfNode(args.node) : undefined,
+        openApproval: args.node ? openApprovalFor(args.node) : undefined
+      })
+      if ('refuse' in resolved) return { ok: false, error: resolved.refuse, message: resolved.refuse }
+      args = resolved.args
+    }
     // Answered in MAIN for the same reasons as `browser`; see handleReportIssueVerb.
     if (verb === 'report-issue') return handleReportIssueVerb(nodeId, args, verified)
     // ── `open-project` + `--project` targeting, gated in MAIN before anything is forwarded
