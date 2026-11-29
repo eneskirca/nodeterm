@@ -1,3 +1,10 @@
+import {
+  CODEX_REVIEWER_LABELS,
+  CODEX_REVIEWER_POLICIES,
+  resolveCodexReviewer,
+  type CodexReviewerPolicy
+} from '@shared/agents/codex-reviewer'
+import { setCodexReviewer } from '../../../state/controlConfirmGate'
 import { useEffect, useState } from 'react'
 import { useSettings } from '../../../state/settings'
 import { useProjects } from '../../../state/projects'
@@ -133,6 +140,10 @@ const ROWS = {
       'approval',
       'shift tab'
     ]
+  },
+  codexReviewer: {
+    title: 'Codex approvals',
+    keywords: ['codex', 'approval', 'approve', 'reviewer', 'auto review', 'auto_review', 'escalation', 'sandbox']
   },
   hookReplyApprovals: {
     title: 'One-click approvals',
@@ -596,6 +607,32 @@ export function AgentsSection({ isActive }: { isActive: boolean }): React.JSX.El
                   {m === 'bypassPermissions'
                     ? `${PERMISSION_MODE_LABELS[m]} ⚠︎`
                     : PERMISSION_MODE_LABELS[m]}
+                </option>
+              ))}
+            </Select>
+          }
+        />
+      </SearchableRow>
+      <SearchableRow {...ROWS.codexReviewer}>
+        <FieldRow
+          label="Codex approvals"
+          description={
+            "Who answers a Codex node's approval requests (a command that wants to leave the sandbox, " +
+            "such as a canvas-control call). Codex's own reviewer lets a model approve or refuse them, so " +
+            'the node does not wait for you. Applies to Codex nodes started after the change; a project can ' +
+            'override it from its tab menu. This computer only.'
+          }
+          control={
+            <Select
+              aria-label="Codex approvals"
+              value={resolveCodexReviewer(settings.codexApprovalReviewer, null)}
+              onChange={(e) =>
+                setCodexReviewer({ machineDefault: e.target.value as CodexReviewerPolicy })
+              }
+            >
+              {CODEX_REVIEWER_POLICIES.map((p) => (
+                <option key={p} value={p}>
+                  {CODEX_REVIEWER_LABELS[p]}
                 </option>
               ))}
             </Select>

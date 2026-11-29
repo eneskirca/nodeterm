@@ -2521,6 +2521,9 @@ export interface Settings {
    *  rides `.nodeterm/project.json` and is git-shared, so anything keyed on the mode alone could
    *  be turned off for a user by a repository they cloned. A waiver is a statement about this
    *  machine's trust in its own agents, so it lives here and NEVER in a project file. */
+  /** Who answers a Codex node's approval requests, per project, machine-local
+   *  (@shared/agents/codex-reviewer). Absent = the person, as before. */
+  codexApprovalReviewer?: import('./agents/codex-reviewer').CodexReviewerSettings
   controlConfirmWaivers?: ControlConfirmWaivers
   /** Machine-local: move a session card to a column once every pull request linked to it has
    *  merged (@shared/kanban-pull-links — why this is here and never in the project file). Absent —
@@ -4185,11 +4188,15 @@ export interface CodexCliCaps {
    *  pane's `NODETERM_*` environment, attributing every later node's hooks and tool shells to that
    *  first node (see `codexNoDaemonFrom`). Optional so an older core's answer still type-checks. */
   noDaemon?: boolean | null
+  /** Does this `codex` ship the automatic approval reviewer (`--approve-for-me` in its `--help`)?
+   *  Gates the per-project `-c approvals_reviewer=auto_review` (@shared/agents/codex-reviewer).
+   *  `null` = unknown, and unknown emits nothing. Optional so an older core's answer type-checks. */
+  autoReview?: boolean | null
 }
 
 /** The answer before the probe has run, and for any surface that cannot speak for the CLI that will
  *  actually run the session (a relay tab, an SSH host). */
-export const UNKNOWN_CODEX_CLI_CAPS: CodexCliCaps = { approvalValues: null, noDaemon: null }
+export const UNKNOWN_CODEX_CLI_CAPS: CodexCliCaps = { approvalValues: null, noDaemon: null, autoReview: null }
 
 /** Whether a Codex node launched on this machine right now would get a managed shared identity.
  *  Fed by core/codex-identity-caps.ts; the unknown answer is `false`, i.e. plain `codex`. */

@@ -168,6 +168,9 @@ export const SETTINGS_VERB_FORBIDDEN = new Set<keyof Settings | keyof Project>([
   'controlConfirmWaivers',
   'confirmBeforeQuit',
   'hookReplyApprovals',
+  // Who answers Codex approval requests: an agent that could switch it would hand its own
+  // escalations to a reviewer model instead of the user.
+  'codexApprovalReviewer',
   // Remote reach into this machine.
   'phoneAccessEnabled'
 ])

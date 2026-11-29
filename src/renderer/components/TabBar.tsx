@@ -1,3 +1,10 @@
+import {
+  CODEX_REVIEWER_LABELS,
+  CODEX_REVIEWER_POLICIES,
+  projectCodexReviewer,
+  resolveCodexReviewer,
+  type CodexReviewerPolicy
+} from '@shared/agents/codex-reviewer'
 import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { useProjects } from '../state/projects'
@@ -29,7 +36,7 @@ import { bypassSandboxCaveat, permissionModeAgentsLabel } from '@shared/agents/a
 import { codexApprovalCaps } from '@renderer/state/codexCli'
 import { PROJECT_NAME_MAX, clampProjectName } from '@shared/project-name'
 import { CONFIRM_WAIVABLE_VERBS, WAIVABLE_VERB_ACTIONS, otherWaiverHint } from '@shared/control-confirm'
-import { projectWaiverRow, setControlConfirmWaivedForProject } from '../state/controlConfirmGate'
+import { projectWaiverRow, setCodexReviewer, setControlConfirmWaivedForProject } from '../state/controlConfirmGate'
 import { useControlConfirm } from '../state/controlConfirm'
 import { isBrowserRuntime } from '../bridge/runtime'
 
@@ -196,11 +203,14 @@ export function TabBar({
   // Whether the caret menu's "Default permission mode" group is expanded (same idiom as acctOpen).
   const [modeOpen, setModeOpen] = useState(false)
   const [agentActsOpen, setAgentActsOpen] = useState(false)
+  const [codexReviewerOpen, setCodexReviewerOpen] = useState(false)
   // Per-project agent confirm rows read the live gate (`projectWaiverRow`) at render. These
   // subscriptions are what re-render the menu when any input of that decision changes: the
   // persisted waivers, the app-run ones, and the global permission mode (`globalMode` below; a
   // project's own mode arrives with the projects store).
   useSettings((s) => s.settings.controlConfirmWaivers)
+  // Re-render the "Codex approvals" rows when the policy changes (they read it through getState).
+  useSettings((s) => s.settings.codexApprovalReviewer)
   useControlConfirm((s) => s.sessionWaived)
   const claudeAccounts = useSettings((s) => s.settings.claudeAccounts)
   // The mode a project without an override falls back to, shown in the "Use global (…)" entry.
@@ -815,6 +825,47 @@ export function TabBar({
                             </button>
                           )
                         })}
+                      </div>
+                    )}
+                    {/* Who answers this project's Codex approval requests (machine-local,
+                        @shared/agents/codex-reviewer). Same desktop-only gate as the group above. */}
+                    <button
+                      className={`tab-menu__group${codexReviewerOpen ? ' open' : ''}`}
+                      onClick={() => setCodexReviewerOpen((v) => !v)}
+                    >
+                      Codex approvals
+                      <span className="tab-menu__caret">▸</span>
+                    </button>
+                    {codexReviewerOpen && (
+                      <div className="tab-menu__sub">
+                        {(() => {
+                          const reviewer = useSettings.getState().settings.codexApprovalReviewer
+                          const own = projectCodexReviewer(reviewer, menuProject.id)
+                          const machine = resolveCodexReviewer(reviewer, null)
+                          const rows: { key: string; label: string; policy?: CodexReviewerPolicy; on: boolean }[] = [
+                            {
+                              key: 'default',
+                              label: `This computer's default (${CODEX_REVIEWER_LABELS[machine]})`,
+                              on: own === undefined
+                            },
+                            ...CODEX_REVIEWER_POLICIES.map((p) => ({
+                              key: p,
+                              label: CODEX_REVIEWER_LABELS[p],
+                              policy: p,
+                              on: own === p
+                            }))
+                          ]
+                          return rows.map((r) => (
+                            <button
+                              key={r.key}
+                              title={`Codex nodes started in "${menuProject.name}" from now on (this computer only).`}
+                              onClick={() => setCodexReviewer({ projectId: menuProject.id, policy: r.policy })}
+                            >
+                              <span className="tab-menu__check">{r.on ? '✓' : ''}</span>
+                              {r.label}
+                            </button>
+                          ))
+                        })()}
                       </div>
                     )}
                   </>

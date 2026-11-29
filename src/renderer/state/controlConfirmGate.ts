@@ -1,3 +1,4 @@
+import { withCodexReviewer, type CodexReviewerPolicy } from '@shared/agents/codex-reviewer'
 import {
   decideControlConfirm,
   isWaivableVerb,
@@ -127,4 +128,20 @@ export function projectWaiverRow(
 /** The sanitized persisted waivers. `settings.json` is hand-editable, so this is the ONE read. */
 export function activeControlConfirmWaivers(): ControlConfirmWaivers {
   return sanitizeControlConfirmWaivers(useSettings.getState().settings.controlConfirmWaivers)
+}
+
+/**
+ * Who answers a Codex node's approval requests in one project, or (no projectId) the machine default
+ * (@shared/agents/codex-reviewer). `policy` undefined = follow the machine default. Machine-local
+ * settings.json only, pruned against every known project like the waivers. Applies to Codex nodes
+ * LAUNCHED after the change: the override rides the launch line.
+ */
+export function setCodexReviewer(change: {
+  projectId?: string
+  policy?: CodexReviewerPolicy
+  machineDefault?: CodexReviewerPolicy
+}): void {
+  const live = useProjects.getState().projects.map((p) => p.id)
+  const { settings, update } = useSettings.getState()
+  update({ codexApprovalReviewer: withCodexReviewer(settings.codexApprovalReviewer, change, live) })
 }
