@@ -26,6 +26,8 @@ const ROWS = {
       'remote',
       'ssh',
       'host',
+      'antigravity',
+      'agy',
       'codex',
       'cursor',
       'gemini',
@@ -55,6 +57,8 @@ const PROVIDER_BLURBS: Record<string, string> = {
   'claude-remote':
     "Limits for the Claude accounts on your connected SSH projects' hosts. Each read runs on the host itself over the existing connection — the credential never leaves it.",
   codex: 'Session and weekly limits from your ChatGPT (Codex) subscription.',
+  antigravity:
+    'Weekly and 5-hour limits per model group, read from the Antigravity CLI (agy) itself.',
   cursor: 'Monthly included usage (total, Auto and API) from the Cursor Agent CLI sign-in.',
   gemini: 'Per-model hourly quota from the Gemini CLI sign-in.',
   grok: 'Weekly credits and monthly budget from the Grok CLI sign-in.',
