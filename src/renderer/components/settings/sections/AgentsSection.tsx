@@ -304,6 +304,11 @@ const CONTROL_CONFIRM_VERB_COPY: Record<string, { label: string; description: st
     label: 'Ask before an agent opens or adds a project',
     description:
       'The `open-project` verb lets an agent open sessions in another project you already have, or add a folder as a new project, so it can start work there. Waiving the dialog lets any canvas-control agent do that without asking.'
+  },
+  approve: {
+    label: 'Ask before an agent approves a permission request',
+    description:
+      'The `approve` verb answers yes to a permission request another node is holding, so the tool it asked for runs. Waiving the dialog lets any canvas-control agent do that without asking. Denying a request is never confirmed.'
   }
 }
 
