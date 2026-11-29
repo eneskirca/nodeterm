@@ -1058,6 +1058,11 @@ export interface BoardLogEvent {
      *  `failed`), `title` = its note (one line, capped). Written by the app, never a gate: the
      *  outcome a `--after-success` wait reads lives in core's transient store, not in this file. */
     | 'station-reported'
+    /** An agent answered a node's held permission request (`approve` / `deny`,
+     *  core/agents/approve-verb.ts). Filed under the TARGET node's card. `from` = the answering
+     *  agent's node id, `to` = `approved` / `denied`, `title` = the request as its card showed it
+     *  (one line, capped). */
+    | 'permission-answered'
   from?: string
   to?: string
   /** Column title for column-added/deleted; card title for card-created; outcome for agent-message;
