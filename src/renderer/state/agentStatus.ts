@@ -191,6 +191,12 @@ export interface AgentNodeStatus {
    */
   dropped?: boolean
   /**
+   * Core found this node's CLI standing at its own dialog before its first hook (the folder-trust
+   * question — `NormalizedAgentEvent.atDialog`). TRANSIENT like `dropped`; withdrawn by the next
+   * event of any kind, which only a CLI past its dialog can fire.
+   */
+  atDialog?: boolean
+  /**
    * This node's CLI announced its own exit (any SessionEnd hook: `/exit`, `/quit`,
    * Ctrl+D) and nothing has started a session since.
    *
@@ -396,6 +402,9 @@ export interface AgentStatusStore {
   /** Record (or withdraw) the verdict that this node's CLI died unannounced. Transient; see
    *  `dropped`. Cheap to call repeatedly — it bails when the flag already reads that way. */
   setDropped(id: string, on: boolean): void
+  /** Record (or withdraw) that this node's CLI waits at its own dialog. Transient; see `atDialog`.
+   *  Bails when the flag already reads that way. */
+  setAtDialog(id: string, on: boolean): void
   /** Record (or withdraw) that this node's CLI announced its exit. Transient; see `sessionEnded`.
    *  Bails when the flag already reads that way. */
   setSessionEnded(id: string, on: boolean): void
@@ -1113,6 +1122,14 @@ export function createAgentStatusSession(
         // Transient: cleared by dropping the key, and NO `save()` — see the field comment. An entry
         // holding nothing else durable must not be conjured onto disk by a pane reading.
         return { byId: { ...s.byId, [id]: { ...prev, dropped: on ? true : undefined } } }
+      }),
+
+    setAtDialog: (id, on) =>
+      set((s) => {
+        const prev = s.byId[id]
+        if (!!prev?.atDialog === on) return s
+        // Transient, no `save()`: a claim about the pane in this app run.
+        return { byId: { ...s.byId, [id]: { ...(prev ?? EMPTY), atDialog: on ? true : undefined } } }
       }),
 
     setSessionEnded: (id, on) =>

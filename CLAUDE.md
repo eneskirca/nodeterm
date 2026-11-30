@@ -6531,6 +6531,40 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
     level by `main/station-notice-wiring.test.ts`, along with every stamping site. Relay tabs take
     the inert stub (a relay tab's stations are the host's). Mobile: N/A — the notice reaches the
     orchestrator's pane, which the phone's chat view already shows.
+- **A node that waits at its own dialog before its first turn** (`core/agents/dialog-watch.ts`,
+  the `at-dialog` station reason, `core/claude-trust.ts`). Claude Code asks whether a folder is
+  trusted before anything else and runs NO hooks until it is answered, so such a node posted
+  nothing: `list` said AGENT STATUS UNCONFIRMED for as long as nobody looked, and no station notice
+  could fire (every trigger reads hook facts). Measured in Claude Code 2.1.331 / 2.1.332: the search
+  for a trusted parent stops at the GIT ROOT, so a git worktree under a trusted folder still asks,
+  and a yes is written under the git root as `projects[<path>].hasTrustDialogAccepted` in
+  `$CLAUDE_CONFIG_DIR/.claude.json` (else `~/.claude.json`); a key is the absolute path with `\`
+  turned into `/` on Windows and the drive letter's case kept. Two halves:
+  - **Before the open.** `open-claude` / `open-agent` with a Claude-based agent in a LOCAL project
+    run that rule first (one pre-gate beside `issuePre`, so every open path is covered); when Claude
+    would ask, the USER is asked in a canvas confirm that shows the exact entry, a yes writes it
+    through `updateSettingsFile` (lock, link and mode kept, a file changed meanwhile is not
+    overwritten) and a no refuses the open with the folder named. That write IS the user's
+    approval of a change to Claude's config, given at the moment of the write. SSH projects and
+    relay tabs are not checked (their Claude reads another machine's config); an unreadable config
+    asks nothing. `spawn-team` and `verify` are not gated (follow-up).
+  - **After it.** The dialog watch reads the pane of an agent session this process started that has
+    sent no hook 30 s later, only for a CLI with a measured screen reader (`readsScreenDialogs`,
+    claude), for at most 30 minutes after the start. A recognized dialog is published through the
+    shell's hook-event path as an UNVERIFIED `waiting` with `atDialog` (the interrupt-marker
+    precedent): NEEDS YOU on every surface, `list` names it, and the station monitor's
+    `reportAtDialog` raises the `at-dialog` notice to the opener. Nothing from the pane is quoted.
+    A hook, an input box, or two reads with no input box (the dialog was refused; it is then
+    published as the CLI's session end) withdraw it. `PtyManager.agentSessions()` is its input.
+    Both shells wire it (desktop main beside `emitAgentStatus`; the Server Edition from
+    `wireAgentStatus`'s returned `emit`, with the notice only when canvas control is on).
+- **`write --key`** (`@shared/control-keys`): `write --text` cannot answer an agent CLI's dialog (a
+  select menu never echoes text, so the settled paste is never confirmed, and the session host strips
+  ESC). `--key Down,Enter` presses a closed set (Enter, Escape, Tab, the arrows, digits 1-9) through
+  `PtyManager.sendKeys`, the phone's keyed-answer path, one key per write on tmux, SSH and the session
+  host; the phone's own vocabulary (`parseRelayKeys`) is unchanged. Same confirm and waiver as a text
+  write. A failed `write` now names its reason in `message`: the shim's text reply prints `message`
+  before `error`, and a bare `failed` there hid every cause.
 - **Context Link** — a node action gated by `CONTEXT_LINK_CAPABLE` (claude/codex/gemini/opencode/grok;
   custom agents + plain terminals excluded). **grok joined in 2026-09, and the file matters:** its
   readable conversation is `chat_history.jsonl`, NOT the `updates.jsonl` its own hook payloads

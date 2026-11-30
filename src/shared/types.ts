@@ -1471,6 +1471,10 @@ export interface PtyApi {
   paneCwd(persistKey: string): Promise<string | null>
   /** Type raw keys into a node's tmux pane by node id; no mounted terminal needed. Never rejects. */
   sendPaneKeys(nodeId: string, data: string): Promise<PaneKeysResult>
+  /** Press named keys (`write --key`, @shared/control-keys) in a node's pane, one key per write, on
+   *  every backend that takes keys (local or remote tmux, the session host). `spec` is re-parsed in
+   *  core. False = refused or not (fully) delivered. Never rejects. */
+  sendNamedKeys(nodeId: string, spec: string): Promise<boolean>
   /**
    * Desktop only (#925). Spawn-or-attach a node's session with no viewer and deliver `command`
    * through the echo-verified writer, then release the synthetic client (the tmux session keeps
@@ -3969,6 +3973,15 @@ export interface ClaudeAccountsApi {
     /** An SSH project's node: the copy runs ON THAT HOST, between its remote account dirs. */
     ctx?: AccountSshCtx
   ): Promise<ClaudeSessionCopyResult>
+  /**
+   * Would Claude Code stop at its folder-trust question in `cwd` (under `accountId`, absent = the
+   * system login)? Claude's own rule (core/claude-trust.ts): a trusted parent counts only up to the
+   * git root. `unknown` = the config could not be read. `folder` is where a yes is recorded, and
+   * `diff` the exact change `trustGrant` would make, for the user's dialog. Never rejects.
+   */
+  trustCheck(cwd: string, accountId?: string): Promise<{ state: 'trusted' | 'untrusted' | 'unknown'; folder: string; diff: string }>
+  /** Write the user's yes for `cwd` into Claude's config. Call only after the user answered. */
+  trustGrant(cwd: string, accountId?: string): Promise<boolean>
 }
 
 /** What `claudeAccounts.copySession` did. `copied: false` = the target already held this exact copy. */

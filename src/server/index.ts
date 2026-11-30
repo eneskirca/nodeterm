@@ -95,7 +95,8 @@ import {
   seedNodeIdentities,
   sessionNameSweepEntries,
   nodeSessionName,
-  nodesForAgentSession
+  nodesForAgentSession,
+  mirrorEntry
 } from '../core/agent-status-mirror'
 import { mirrorCustomAgents } from '../core/mirror-custom-agents'
 import { createPushNotify, createLiveUpdatePush } from '../core/push-notify'
@@ -133,7 +134,8 @@ import { runResume } from '../core/relay/team-resume'
 import { launchHeadless } from '../core/headless-launch'
 import { HEADLESS_COLS, HEADLESS_ROWS, localNodePtyOptions } from '../shared/node-pty-options'
 import { assembleResumeCommand } from '../shared/agents/launch'
-import { gatePermissionMode, type AgentId, type BuiltinAgentId } from '../shared/agents/config'
+import { capabilityAgentId, gatePermissionMode, type AgentId, type BuiltinAgentId } from '../shared/agents/config'
+import { DialogWatch } from '../core/agents/dialog-watch'
 import { removeRetiredLiveLinkData } from '../core/retired-data-cleanup'
 
 // Same env-override + default as src/core/check.ts / license.ts / src/main/telemetry.ts — each
@@ -558,10 +560,22 @@ export async function startServer(
     geminiContextTail,
     codexContextTail,
     cursorContextTail,
-    antigravityContextTail
+    antigravityContextTail,
+    emit: emitAgentEvent
   } = wireAgentStatus(platform, {
     onEvent: (event) => canvasControl?.onAgentEvent(event)
   })
+  // A node whose CLI stands at its own dialog before its first hook: the desktop's wiring
+  // (core/agents/dialog-watch.ts). The station notice needs canvas control, which is opt-in here.
+  new DialogWatch({
+    now: () => Date.now(),
+    sessions: () => ptyManager.agentSessions(),
+    lastEventAt: (id) => mirrorEntry(id)?.updatedAt,
+    readScreen: async (id, agentId) =>
+      (await ptyManager.readChatScreen(id, capabilityAgentId(agentId as AgentId))).screen,
+    emit: emitAgentEvent,
+    reportAtDialog: (id, on) => canvasControl?.stationNotices.reportAtDialog(id, on)
+  }).start()
   // Cursor NEEDS YOU, same seam as the desktop (core/agents/cursor-approval.ts).
   hookServer.setPaneReader((nodeId) => ptyManager.captureSession(nodeId))
   // Which claude may speak for a node (#1112, #1153): the pane tty from THIS shell's PtyManager.
