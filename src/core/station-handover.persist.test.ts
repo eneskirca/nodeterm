@@ -101,8 +101,17 @@ describe('station hand-over holds across a restart', () => {
     const a = new StationHandoverTracker(() => {}, () => 1, f)
     a.markHandedOver('st1', 1)
     await f.flush()
-    const b = new StationHandoverTracker(() => {}, () => 2, new DurableFactFile(HANDOVER_FACT, { userDataDir: dir }))
-    b.loadFromDisk()
-    expect(b.isHandedOver('st1')).toBe(true)
+    const g = new DurableFactFile(HANDOVER_FACT, { userDataDir: dir })
+    try {
+      const b = new StationHandoverTracker(() => {}, () => 2, g)
+      b.loadFromDisk()
+      expect(b.isHandedOver('st1')).toBe(true)
+    } finally {
+      // `loadFromDisk` re-saves what it read, on `g`'s 50 ms debounce. Left pending, that write
+      // lands after the file-end sweep and its `mkdir -p` recreates `dir` (a leaked `nt-handover-*`
+      // whenever the worker outlives the file). Write it now, before the dir is removed.
+      f.dispose()
+      g.dispose()
+    }
   })
 })
