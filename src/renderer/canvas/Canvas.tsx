@@ -13354,6 +13354,15 @@ export function Canvas() {
           ? await api.claudeAccounts.trustCheck(trustCwd, trustAccount).catch(() => null)
           : null
         if (trustCwd && trust?.state === 'untrusted') {
+          // The requester's title, worked out HERE: this gate runs before the dispatch declares
+          // `srcTitle` further down, and reading that `const` early threw inside the handler, so
+          // the open got no reply and the dialog never showed (found in the live test).
+          const trustRequester =
+            oneLine(
+              (srcStored?.data.title as string | undefined) ??
+                openProjectPre.nodes.find((n) => n.id === sourceNodeId)?.title ??
+                ''
+            ) || sourceNodeId
           if (confirmBusy()) {
             reply({ ok: false, error: 'a confirmation is already pending — try again' })
             return
@@ -13362,12 +13371,12 @@ export function Canvas() {
             // No `waiveVerb`: trusting a folder is never waivable, so no radios and nothing to reset.
             setConfirm({
               message:
-                `Agent "${srcTitle}" wants to open a Claude Code node in:\n\n${trust.folder}\n\n` +
+                `Agent "${trustRequester}" wants to open a Claude Code node in:\n\n${trust.folder}\n\n` +
                 'Claude Code does not trust this folder yet, so the node would stop at its trust ' +
                 'question before doing anything. Trust the folder now? This makes one change:\n\n' +
                 trust.diff,
               confirmLabel: 'Trust folder',
-              requestedBy: srcTitle,
+              requestedBy: trustRequester,
               expiresAt: confirmExpiresAt(Date.now()),
               onExpire: () => resolve('expired'),
               onConfirm: () => {
