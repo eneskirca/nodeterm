@@ -1247,6 +1247,16 @@ share node ids. And `lastWritten` is a record, not evidence that a file is on di
 can leave a folder behind the store's back (`git rm`, a checkout), so nothing may be deleted
 because the store remembers writing its replacement. The data-file sweep asks what THIS save wrote.
 
+**A renderer's save may delete only the projects that renderer held** (issue #1468). `workspace:save`
+carries the client's WHOLE workspace, so a missing id reads as "deleted" — and several browser tabs
+share one Server Edition store, so a tab that had not loaded yet, whose load failed, or that never saw
+a project another tab created would drop what it never had. The store records what each client was
+handed (`knownBySender`) and keeps every other entry (`withUnspokenProjects`); a renderer sends no save
+before its boot load hydrated (`canSendWorkspaceSave`). Two traps in the keep path: it reads on a
+SCRATCH store, never through this store's own load — a load refreshes `lastWritten`/`revs`, which
+`isSelfWrite` and the folder leg's "unchanged" skip answer from, and refreshing them hid an unprocessed
+`git pull` from the watcher — and a kept project's folder file is never written.
+
 **A project with no folder is a real project — degrade explicitly, never silently.** "New project"
 creates a cwd-less canvas, so every folder-shaped feature meets one. Keep the affordance and
 disable it with its reason (`NEW_FILE_NO_CWD_HINT`,

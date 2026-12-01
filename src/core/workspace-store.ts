@@ -374,7 +374,7 @@ export class WorkspaceStore {
    * workspace and `saveNow` rebuilds the index from it, so a browser tab opened before a headless
    * adoption would otherwise delete the adopted entry on its next autosave. A renderer can only
    * delete a project it has loaded, so an entry no renderer has seen is never treated as deleted:
-   * the renderer save path re-appends it (`withPendingAdoptions`) until an OWNER client's load
+   * the renderer save path re-appends it (`withUnspokenProjects`) until an OWNER client's load
    * hands it out (a client that cannot save cannot be the one whose save would drop it).
    */
   private pendingAdoptions = new Set<string>()
@@ -1262,9 +1262,10 @@ export class WorkspaceStore {
   }
 
   /**
-   * A RENDERER's whole-workspace save (the `workspace:save` IPC). Exactly `save()`, plus the
-   * pending-adoption rule (see `pendingAdoptions`). The merge runs inside the chain step, never
-   * before the enqueue: an await ahead of it would let a later save overtake this one.
+   * A RENDERER's whole-workspace save (the `workspace:save` IPC). Exactly `save()`, except that it
+   * speaks only for the projects its client held (`knownBySender`, `pendingAdoptions`): every other
+   * indexed project is kept as it is (`withUnspokenProjects`). The merge runs inside the chain step,
+   * never before the enqueue: an await ahead of it would let a later save overtake this one.
    */
   private saveFromRenderer(workspace: Workspace, localOnly: boolean, senderId?: number): Promise<void> {
     // What this renderer can speak for is read NOW, at receipt, never inside the chain step: a save
@@ -1273,8 +1274,10 @@ export class WorkspaceStore {
     const known = new Set(senderId === undefined ? [] : this.knownBySender.get(senderId) ?? [])
     for (const p of workspace.projects) known.add(p.id)
     if (senderId !== undefined) this.rememberKnown(senderId, known)
-    const run = this.saveChain.then(async () =>
-      this.saveNow(await this.withUnspokenProjects(workspace, known, senderId), localOnly))
+    const run = this.saveChain.then(async () => {
+      const { workspace: merged, kept } = await this.withUnspokenProjects(workspace, known, senderId)
+      return this.saveNow(merged, localOnly, kept)
+    })
     this.saveChain = run.catch(() => {})
     return run
   }
@@ -1294,16 +1297,32 @@ export class WorkspaceStore {
    * loaded. Runs on `saveChain`. The copies come from a read-only load (no sideline, no overlay —
    * `saveNow` overlays the whole result), so a data-ref keeps its data file's canvas and a folder
    * ref its file's. An entry that cannot be read right now is left out, as before this rule.
+   *
+   * `kept` names the copies, so `saveNow` never writes their folder files: the client said nothing
+   * about them, and a file read here may hold an outside edit (a `git pull`) the watcher has not
+   * processed yet. Writing it back would number it from this store's older rev and record it as
+   * our own write, and the watcher would then never hand the edit to the tab that holds the project.
+   *
+   * The read runs on a SCRATCH store, never on this one. A load refreshes the store's record of
+   * every file it reads (`lastWritten`, `revs`, the index, the settings maps), and that record is
+   * what `saveNow` compares a candidate against and what `isSelfWrite` answers from. Refreshing it
+   * here made an unprocessed outside edit to a project the client DID carry look already known:
+   * the save then wrote the client's older canvas over it, and the watcher took that for our own
+   * write — no reload, no conflict bar, the edit gone.
    */
-  private async withUnspokenProjects(workspace: Workspace, known: Set<string>, senderId?: number): Promise<Workspace> {
+  private async withUnspokenProjects(
+    workspace: Workspace,
+    known: Set<string>,
+    senderId?: number
+  ): Promise<{ workspace: Workspace; kept: ReadonlySet<string> }> {
     const carried = new Set(workspace.projects.map((p) => p.id))
     const unspoken = (this.index?.entries ?? [])
       .map((e) => e.id)
       .filter((id) => !carried.has(id) && (!known.has(id) || this.pendingAdoptions.has(id)))
-    if (!unspoken.length) return workspace
+    if (!unspoken.length) return { workspace, kept: new Set() }
     let stored: Workspace
     try {
-      stored = await this.loadInner(false)
+      stored = await new WorkspaceStore(this.remoteIO).loadInner(false)
     } catch (err) {
       // The index cannot be read, so nothing can be carried — and nothing may be dropped either.
       throw Object.assign(new Error(`a save omitted projects its client never loaded, and the index could not be re-read to keep them: ${String(err)}`), { code: 'E_SAVE_UNSPOKEN' })
@@ -1314,11 +1333,14 @@ export class WorkspaceStore {
     if (kept.length) {
       console.warn(`[workspace] save from client ${senderId ?? '?'} omitted ${kept.length} project(s) it never loaded (${kept.map((p) => p.id).join(', ')}); kept`)
     }
-    if (!missing.length) return workspace
+    if (!missing.length) return { workspace, kept: new Set() }
     // A client holding none of the projects (or none it names as active) has no camera to keep:
     // its `''` would leave every later load with no active tab.
     const activeProjectId = carried.has(workspace.activeProjectId) ? workspace.activeProjectId : stored.activeProjectId
-    return { ...workspace, activeProjectId, projects: [...workspace.projects, ...missing] }
+    return {
+      workspace: { ...workspace, activeProjectId, projects: [...workspace.projects, ...missing] },
+      kept: new Set(missing.map((p) => p.id))
+    }
   }
 
   /** The parse of `lastWritten.get(file)`, cached per raw string (see `lastWrittenParsed`). Throws
@@ -1502,7 +1524,7 @@ export class WorkspaceStore {
     } catch { /* absent, unparsable or unwritable — nothing to keep, never block the save */ }
   }
 
-  private async saveNow(workspace: Workspace, localOnly = false): Promise<void> {
+  private async saveNow(workspace: Workspace, localOnly = false, kept: ReadonlySet<string> = new Set()): Promise<void> {
     if (!workspace.projects.length && !this.index) {
       // A store that never read the index may not replace a populated one with "no projects":
       // that is the boot-save wipe — load() failed transiently, the renderer hydrated zero
@@ -1616,6 +1638,9 @@ export class WorkspaceStore {
     const folderFilesWritten = new Set<string>()
     for (const [cwd, candidate] of files) {
       const projectId = projectIdForCwd.get(cwd) ?? cwd
+      // A project the saving client never held (`withUnspokenProjects`): its folder file is left to
+      // whoever does hold it, and to the watcher.
+      if (kept.has(projectId)) continue
       const file = projectFilePath(cwd)
       const prevParsed = this.parsedLastWritten(file)
       if (prevParsed && sameProjectContent(prevParsed, candidate)) continue

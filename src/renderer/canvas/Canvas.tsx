@@ -3312,17 +3312,18 @@ export function Canvas() {
         if (cancelled) return
         setNotice((n) => (n?.text === WORKSPACE_LOAD_RETRY_TEXT ? null : n))
         // One-time unification: fold legacy free-text node `tags` into board labels (idempotent —
-        // a project with no tagged nodes is returned unchanged). The unconditional save below then
-        // persists the conversion, so the next load is a no-op.
+        // a project with no tagged nodes is returned unchanged). The boot save below (it runs
+        // whenever the load returned projects) then persists the conversion, so the next load is a
+        // no-op.
         const projects = ws.projects.map(migrateProjectTags)
         useProjects.getState().hydrate({ ...ws, projects })
-        // The free-project limit state, read only now: core records the first-launch open count on
-        // the first read it answers with the workspace index loaded, which this load has guaranteed.
-        // Never rejects (a failed read stays dormant), and nothing here waits on it.
         hydratedRef.current = true
         // An edit marked dirty before this point had nothing to save (the store was empty) and its
         // save was refused; re-arm the debounce so the hydrated workspace is written as usual.
         if (dirtyRef.current) setResaveTick((v) => v + 1)
+        // The free-project limit state, read only now: core records the first-launch open count on
+        // the first read it answers with the workspace index loaded, which this load has guaranteed.
+        // Never rejects (a failed read stays dormant), and nothing here waits on it.
         void useProjectLimit.getState().hydrate()
         // Drop status entries whose node is in no project (past a grace window) — the table is
         // persisted and otherwise grows forever. `orphanStatusIds` refuses to judge an incomplete

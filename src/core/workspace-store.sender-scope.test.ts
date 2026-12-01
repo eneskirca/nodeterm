@@ -124,3 +124,66 @@ describe('a renderer save speaks only for the projects its client held', () => {
     expect(await indexIds()).toEqual(['p1', 'p2'])
   })
 })
+
+// Keeping a project the client never held must not touch what the store knows about the files.
+// `isSelfWrite` (the watcher's "this is our own write" test) and the folder leg's "unchanged, skip"
+// both compare against the bytes this store last wrote or read. The first version of the keep rule
+// re-read the whole index to find the kept project, and that re-read refreshed those bytes for EVERY
+// folder project: a git pull the watcher had not processed yet (300 ms debounce) then read as
+// already known, the stale tab's save wrote its old canvas over it, and the watcher took the result
+// for our own write: no reload, no conflict bar, the pulled change gone.
+describe('keeping an unheld project leaves every folder file to the watcher', () => {
+  const repo = (name: string) => path.join(fake.userDataDir, name)
+  const projectFile = (name: string) => path.join(repo(name), '.nodeterm', 'project.json')
+  const folder = (id: string, name: string): Project => ({ ...project(id), cwd: repo(name) })
+  // What a `git pull` does to a project file: new content, a rev from another machine's lineage.
+  const outsideEdit = async (name: string): Promise<string> => {
+    const file = JSON.parse(await fs.readFile(projectFile(name), 'utf-8'))
+    file.nodes.push(node('from-git-pull'))
+    file.rev += 5
+    const raw = JSON.stringify(file, null, 2) + '\n'
+    await fs.writeFile(projectFile(name), raw)
+    return raw
+  }
+  const nodeIds = async (name: string): Promise<string[]> =>
+    (JSON.parse(await fs.readFile(projectFile(name), 'utf-8')).nodes as Array<{ id: string }>).map((n) => n.id)
+
+  beforeEach(async () => {
+    await fs.mkdir(repo('repo-x'), { recursive: true })
+    await fs.mkdir(repo('repo-y'), { recursive: true })
+    await store.save(ws([project('p1'), folder('x', 'repo-x')]))
+    await store.load()
+  })
+
+  it('control: a tab holding every project leaves an unprocessed outside edit to the watcher', async () => {
+    const a = await load(TAB_A)
+    const pulled = await outsideEdit('repo-x')
+    await save(TAB_A, a)
+    expect(await nodeIds('repo-x')).toContain('from-git-pull')
+    expect(store.isSelfWrite(projectFile('repo-x'), pulled)).toBe(false)
+  })
+
+  it('a stale tab whose save keeps another tab\'s project does not overwrite a carried project\'s outside edit', async () => {
+    const a = await load(TAB_A)
+    const b = await load(TAB_B)
+    await save(TAB_B, ws([...b.projects, project('y')])) // a project tab A never sees
+    const pulled = await outsideEdit('repo-x')
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    await save(TAB_A, a) // carries x as it was before the pull, omits y
+    expect(await indexIds()).toEqual(['p1', 'x', 'y'])
+    expect(await nodeIds('repo-x')).toContain('from-git-pull')
+    expect(store.isSelfWrite(projectFile('repo-x'), pulled)).toBe(false)
+  })
+
+  it('a kept folder project is never written: its outside edit stays on disk and stays foreign', async () => {
+    const a = await load(TAB_A)
+    const b = await load(TAB_B)
+    await save(TAB_B, ws([...b.projects, folder('y', 'repo-y')])) // a project tab A never sees
+    const pulled = await outsideEdit('repo-y')
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    await save(TAB_A, a)
+    expect(await indexIds()).toEqual(['p1', 'x', 'y'])
+    expect(await fs.readFile(projectFile('repo-y'), 'utf-8')).toBe(pulled)
+    expect(store.isSelfWrite(projectFile('repo-y'), pulled)).toBe(false)
+  })
+})
