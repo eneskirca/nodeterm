@@ -324,6 +324,10 @@ describe('Eco still sees the live subagent after a new turn (issue #547)', () =>
       })),
       isOffscreen: () => true,
       isRemote: () => false,
+      isRelay: () => false,
+      isRemoteReady: () => false,
+      remoteReadySince: () => undefined,
+      isCoolingDown: () => false,
       isWired: () => true
     })
 

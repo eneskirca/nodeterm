@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import type { SshConnection } from '@shared/ssh'
-import type { RemoteCodexNoDaemon } from '@shared/types'
+import type { RemoteCodexNoDaemon, SshProjectStatus } from '@shared/types'
 
 /** Live connection coordinates for one connection scope, returned by `sshProject.connect`.
  *  A scope is an SSH PROJECT's id, or a host ATTACHMENT id — see `sshConnectionIdForProject`. */
@@ -106,6 +106,20 @@ interface SshConnState {
    *  fact about the binary on that machine, shared by every project and attachment pointed at it,
    *  and a repointed project changes its key rather than inheriting a stale answer. */
   codexNoDaemonByHost: Record<string, boolean>
+  /** Scope → the ControlMaster's last status event (`sshProject.onStatus`), seeded `connected` by
+   *  the first `setConn` of a scope no event has described yet (a reused master answers its connect
+   *  without one). Kept OUTSIDE `byProject`, which is written only by a connect result and outlives
+   *  a disconnect. Read where a decision outside Canvas needs the live answer (Eco's plan and its
+   *  exit / wake closures). */
+  statusByProject: Record<string, SshProjectStatus>
+  /** Scope → the watchdog reported the hook tunnel lost (`hookTunnelVerified: false`), cleared
+   *  when it reports it verified again. */
+  hookTunnelLostByProject: Record<string, boolean>
+  /** Scope → when the connection last BECAME ready: a status turning `connected`, or the tunnel
+   *  going from lost to verified. Hook evidence older than this predates a possible blind window. */
+  readySinceByProject: Record<string, number>
+  setStatus(projectId: string, status: SshProjectStatus): void
+  setHookTunnelLost(projectId: string, lost: boolean): void
   /** Record a host's `--no-daemon` answer (a `connected` status event, or a reused connect). */
   setRemoteCodexNoDaemon(answer: RemoteCodexNoDaemon): void
   /** True ONLY when that host's codex was probed and advertised `--no-daemon`. */
@@ -182,6 +196,33 @@ export const useSshConn = create<SshConnState>((set, get) => ({
   autoPermByProject: {},
   remoteClaudeVersionByProject: {},
   codexNoDaemonByHost: {},
+  statusByProject: {},
+  hookTunnelLostByProject: {},
+  readySinceByProject: {},
+  setStatus(projectId, status) {
+    set((s) =>
+      s.statusByProject[projectId] === status
+        ? s
+        : {
+            statusByProject: { ...s.statusByProject, [projectId]: status },
+            ...(status === 'connected'
+              ? { readySinceByProject: { ...s.readySinceByProject, [projectId]: Date.now() } }
+              : {})
+          }
+    )
+  },
+  setHookTunnelLost(projectId, lost) {
+    set((s) => {
+      const was = !!s.hookTunnelLostByProject[projectId]
+      if (was === lost) return s
+      return {
+        hookTunnelLostByProject: { ...s.hookTunnelLostByProject, [projectId]: lost },
+        ...(was && !lost
+          ? { readySinceByProject: { ...s.readySinceByProject, [projectId]: Date.now() } }
+          : {})
+      }
+    })
+  },
   setRemoteCodexNoDaemon({ hostKey, supported }) {
     set((s) =>
       s.codexNoDaemonByHost[hostKey] === supported
@@ -194,6 +235,10 @@ export const useSshConn = create<SshConnState>((set, get) => ({
   },
   setConn(projectId, info) {
     if (info.remoteCodexNoDaemon) get().setRemoteCodexNoDaemon(info.remoteCodexNoDaemon)
+    // A connect result means the master answered. Seed the status only when no event has described
+    // this scope yet: a later real event is fresher, and a result racing a newer `disconnected`
+    // must not overwrite it.
+    if (!(projectId in get().statusByProject)) get().setStatus(projectId, 'connected')
     set((s) => ({
       byProject: { ...s.byProject, [projectId]: info },
       // The full info supersedes the early path — keeping both would leave a stale socket string
@@ -269,7 +314,14 @@ export const useSshConn = create<SshConnState>((set, get) => ({
       delete next[scopeId]
       const conns = { ...s.byProject }
       delete conns[scopeId]
-      return { attachments: next, byProject: conns, earlyByProject: dropKey(s.earlyByProject, scopeId) }
+      return {
+        attachments: next,
+        byProject: conns,
+        earlyByProject: dropKey(s.earlyByProject, scopeId),
+        statusByProject: dropKey(s.statusByProject, scopeId),
+        hookTunnelLostByProject: dropKey(s.hookTunnelLostByProject, scopeId),
+        readySinceByProject: dropKey(s.readySinceByProject, scopeId)
+      }
     })
   },
   supportsAutoPermissionMode(projectId) {
@@ -306,7 +358,10 @@ export const useSshConn = create<SshConnState>((set, get) => ({
         byProject: next,
         earlyByProject: dropKey(s.earlyByProject, projectId),
         autoPermByProject: nextAuto,
-        remoteClaudeVersionByProject: nextVersion
+        remoteClaudeVersionByProject: nextVersion,
+        statusByProject: dropKey(s.statusByProject, projectId),
+        hookTunnelLostByProject: dropKey(s.hookTunnelLostByProject, projectId),
+        readySinceByProject: dropKey(s.readySinceByProject, projectId)
       }
     })
   },

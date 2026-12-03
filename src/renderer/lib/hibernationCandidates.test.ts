@@ -13,6 +13,10 @@ function inputs(over: Partial<HibernationCandidateInputs> = {}): HibernationCand
     isOffscreen: () => true,
     isWired: () => true,
     isRemote: () => false,
+    isRelay: () => false,
+    isRemoteReady: () => false,
+    remoteReadySince: () => undefined,
+    isCoolingDown: () => false,
     ...over
   }
 }
@@ -30,6 +34,10 @@ describe('buildHibernationCandidates', () => {
         hibernated: false,
         paused: false,
         remote: false,
+        relay: false,
+        remoteReady: false,
+        remoteReadySince: undefined,
+        coolingDown: false,
         recurring: false,
         liveSubagents: false,
         liveBackgroundTask: false,
@@ -129,22 +137,32 @@ describe('buildHibernationCandidates', () => {
     ).toBe(true)
   })
 
-  it('carries the REMOTE fact per node, so the plan can exclude it before the batch slice', () => {
+  it('carries the REMOTE facts per node, so the plan can decide before the batch slice', () => {
+    const ids = ['ssh-up', 'ssh-down', 'relay', 'local']
     const rows = buildHibernationCandidates(
       inputs({
-        nodes: [
-          { id: 'a', agentId: 'claude' },
-          { id: 'b', agentId: 'claude' }
-        ],
-        isRemote: (id) => id === 'a'
+        nodes: ids.map((id) => ({ id, agentId: 'claude' })),
+        statusById: Object.fromEntries(
+          ids.map((id) => [id, { state: 'done', sessionId: 'sid-' + id, lastEventAt: IDLE }])
+        ),
+        isRemote: (id) => id !== 'local',
+        isRelay: (id) => id === 'relay',
+        isRemoteReady: (id) => id === 'ssh-up' || id === 'relay',
+        remoteReadySince: (id) => (id === 'local' ? undefined : IDLE - 1)
       })
     )
-    expect(rows.map((r) => [r.id, r.remote])).toEqual([
-      ['a', true],
-      ['b', false]
+    expect(rows.map((r) => [r.id, r.remote, r.relay, r.remoteReady, r.remoteReadySince])).toEqual([
+      ['ssh-up', true, false, true, IDLE - 1],
+      ['ssh-down', true, false, false, IDLE - 1],
+      ['relay', true, true, true, IDLE - 1],
+      ['local', false, false, false, undefined]
     ])
-    // A remote node is refused however idle it looks — the whole point of asking at plan time.
-    expect(planHibernation([rows[0]], NOW, { enabled: true, idleMinutes: 30 })).toEqual([])
+    // An SSH node over a ready connection is taken; one that is not ready, and a relay node, are
+    // refused however idle they look — the whole point of asking at plan time.
+    expect(planHibernation(rows, NOW, { enabled: true, idleMinutes: 30 }).sort()).toEqual([
+      'local',
+      'ssh-up'
+    ])
   })
 
   it('carries wiring and visibility from the callbacks, per node', () => {
@@ -193,5 +211,28 @@ describe('buildHibernationCandidates', () => {
   it('an idle, offscreen, wired agent node with none of the guards IS planned', () => {
     // The positive control: without it, every refusal above could be passing for the wrong reason.
     expect(planHibernation(buildHibernationCandidates(inputs()), NOW, { enabled: true, idleMinutes: 30 })).toEqual(['a'])
+  })
+})
+
+describe('buildHibernationCandidates — refusal cooldown', () => {
+  it('carries the cooldown per node, and the plan skips a cooling node for the next one', () => {
+    const rows = buildHibernationCandidates(
+      inputs({
+        nodes: [
+          { id: 'a', agentId: 'claude' },
+          { id: 'b', agentId: 'claude' }
+        ],
+        statusById: {
+          a: { state: 'done', sessionId: 'sid-a', lastEventAt: IDLE - 1 },
+          b: { state: 'done', sessionId: 'sid-b', lastEventAt: IDLE }
+        },
+        isCoolingDown: (id) => id === 'a'
+      })
+    )
+    expect(rows.map((r) => [r.id, r.coolingDown])).toEqual([
+      ['a', true],
+      ['b', false]
+    ])
+    expect(planHibernation(rows, NOW, { enabled: true, idleMinutes: 30 })).toEqual(['b'])
   })
 })

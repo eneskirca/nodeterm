@@ -21,7 +21,7 @@ import {
 import { sanitizePasteText } from '../paste-injection'
 import { typedInputScript } from '../typed-input'
 import { canControlCanvas } from '../../shared/agents/config'
-import { COMBINED_PANE_MARKER, PANE_OWNER_FMT, PS_FOREGROUND_FLAGS } from '../agents/pane-owner'
+import { COMBINED_PANE_MARKER, PS_FOREGROUND_FLAGS, REMOTE_PANE_OWNER_FMT } from '../agents/pane-owner'
 import { VISIBLE_CAPTURE_FORMAT, capturePaneTarget } from '../capture-route'
 // Dependency-free (no node-pty): safe to import from these pure builders.
 
@@ -843,7 +843,7 @@ export function remotePaneOwnerCombinedArgs(
   assertPasteTarget(sessionId)
   const ps = PS_FOREGROUND_FLAGS.join(' ')
   const script =
-    `o=$(${sessionTmuxCmd(sessionId, `tmux -L ${SESSION_SOCKET_REF} display-message -p -t ${posixQuote(exactPaneTarget(sessionId))} '${PANE_OWNER_FMT}'`)}) || exit 9; ` +
+    `o=$(${sessionTmuxCmd(sessionId, `tmux -L ${SESSION_SOCKET_REF} display-message -p -t ${posixQuote(exactPaneTarget(sessionId))} '${REMOTE_PANE_OWNER_FMT}'`)}) || exit 9; ` +
     `printf '%s\\n' "${COMBINED_PANE_MARKER.trimEnd()} $o"; ` +
     'tty=${o#*|}; tty=${tty%%|*}; ' +
     `case "$tty" in /dev/*) ps ${ps} -t "$tty" 2>/dev/null || : ;; esac`

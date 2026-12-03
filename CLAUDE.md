@@ -1337,10 +1337,21 @@ Lifecycle, by intent:
 - **Agent hibernation ("Eco", 2026-08-12, OPT-IN default off)** → `settings.agentHibernationEnabled`
   (+ `agentHibernationIdleMinutes`, default 30; Settings → Agents): a 60 s renderer sweep
   (`Canvas`) exits the CLI of up to **2** agent nodes per pass that are hook-idle in state `done`,
-  fully offscreen (`isNodeWatched` — an open kanban card modal counts as watched), local, idle ≥
-  window, non-recurring, without live subagents (`planHibernation` +
-  `lib/hibernationCandidates.ts`, both pure/tested). tmux + shell survive; node shows a clickable
-  SLEEPING chip; wake (view / chip / modal open) verifies a SHELL owns the pane
+  fully offscreen (`isNodeWatched` — an open kanban card modal counts as watched), local or an
+  SSH-project node whose master is `connected` with a verified, not-lost hook tunnel
+  (`sshReadyForEco` over `useSshConn.statusByProject` / `hookTunnelLostByProject`; relay tabs never)
+  and whose `lastEventAt` postdates the connection's last return to ready
+  (`readySinceByProject`, stamped on every transition into `connected` and every lost→verified
+  tunnel edge — a `done` from before a blind window is no idle proof), idle ≥ window,
+  non-recurring, without live subagents, not cooling down from a refused exit
+  (`HIBERNATE_REFUSAL_COOLDOWN_MS`, in-memory per sweep effect, so repeatable refusals cannot hold
+  both batch slots) (`planHibernation` + `lib/hibernationCandidates.ts`, both pure/tested). An SSH
+  exit also refuses when the remote `#{session_attached}` (carried by the remote pane-owner read,
+  `REMOTE_PANE_OWNER_FMT`) shows a client besides the node's own painter — a phone attached over
+  its own SSH is invisible to `isNodeWatched` — or cannot be read. tmux + shell survive; node shows
+  a clickable SLEEPING chip; an SSH wake writes nothing while the master is known gone
+  (`disconnected` / `reconnecting` / `error`, `sshReadyToWake`), keeps the chip, and is re-asked when
+  the scope turns `connected` again; wake (view / chip / modal open) verifies a SHELL owns the pane
   (`isShellCommand` OR the persisted `hibernatedPane` the exit settled on — xonsh/elvish users) before
   the KILL_LINE'd, echo-verified `withPermissionMode(resumeCommand(...))`. Sweep/wake/menu-restart
   share ONE `guardConcurrentRestart` set. Load-bearing rules a refactor must not undo:
