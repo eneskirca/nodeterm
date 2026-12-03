@@ -230,7 +230,14 @@ import {
   LIVENESS_POLL_MS,
   LIVENESS_QUERY_MS
 } from '../terminal/agent-liveness'
-import { shouldAutoWake, shouldColdResume } from '../terminal/hibernation-policy'
+import {
+  remoteHibernationAllowed,
+  remoteSessionWatchedElsewhere,
+  shouldAutoWake,
+  shouldColdResume,
+  sshReadyForEco,
+  sshReadyToWake
+} from '../terminal/hibernation-policy'
 import { skipsColdResume, takeColdResumeSkip } from '../terminal/handed-off-resume'
 import { coldSelfHealVerdict } from '../terminal/cold-self-heal'
 import { WakeInputBuffer } from '../terminal/wake-input-buffer'
@@ -1154,15 +1161,21 @@ function setSessionReady(nodeId: string, ready: boolean): void {
 const offscreenNodes = new Set<string>()
 
 /**
- * Nodes whose session runs on ANOTHER machine (SSH project terminal, relay/remote-server tab).
- * Published by the node itself, because the answer is a union of two independent facts only it can
- * see (`offscreenRemoteRef`). Read by the hibernation sweep at PLAN time — see the policy's
- * `remote` field for why excluding these only at the exit was not enough.
+ * Nodes whose session runs on ANOTHER machine (SSH project terminal, relay/remote-server tab), with
+ * the two facts Eco needs to tell them apart: whether the core is a relay peer, and which SSH
+ * connection scope the pane runs over (null when it does not run in a remote tmux over a
+ * ControlMaster of this machine). Published by the node itself, because the answer is a union of
+ * independent facts only it can see (`offscreenRemoteRef`). Read by the hibernation sweep at PLAN
+ * time — see the policy's `remote` field for why deciding only at the exit was not enough.
  */
-const remoteNodes = new Set<string>()
+interface NodeRemote {
+  relay: boolean
+  sshScope: string | null
+}
+const remoteNodes = new Map<string, NodeRemote>()
 
-function setNodeRemote(nodeId: string, remote: boolean): void {
-  if (remote) remoteNodes.add(nodeId)
+function setNodeRemote(nodeId: string, remote: NodeRemote | null): void {
+  if (remote) remoteNodes.set(nodeId, remote)
   else remoteNodes.delete(nodeId)
 }
 
@@ -1170,6 +1183,32 @@ function setNodeRemote(nodeId: string, remote: boolean): void {
  *  reported is local until it says otherwise; the exit closure re-asks at fire time regardless). */
 export function isNodeRemote(nodeId: string): boolean {
   return remoteNodes.has(nodeId)
+}
+
+/** Is this node's core a relay / remote-server tab's peer? */
+export function isNodeRelay(nodeId: string): boolean {
+  return !!remoteNodes.get(nodeId)?.relay
+}
+
+/** Can Eco reach this SSH node's pane right now, with live hook evidence? (`sshReadyForEco`) */
+export function isNodeRemoteReady(nodeId: string): boolean {
+  return sshScopeReadyForEco(remoteNodes.get(nodeId)?.sshScope ?? null)
+}
+
+/** When this SSH node's connection last became ready (`readySinceByProject`); undefined otherwise. */
+export function nodeRemoteReadySince(nodeId: string): number | undefined {
+  const scope = remoteNodes.get(nodeId)?.sshScope
+  return scope ? useSshConn.getState().readySinceByProject[scope] : undefined
+}
+
+function sshScopeReadyForEco(scope: string | null): boolean {
+  if (!scope) return false
+  const s = useSshConn.getState()
+  return sshReadyForEco({
+    status: s.statusByProject[scope],
+    hookEndpointPath: s.byProject[scope]?.hookEndpointPath,
+    hookTunnelLost: s.hookTunnelLostByProject[scope]
+  })
 }
 
 /**
@@ -1938,15 +1977,27 @@ export function TerminalNode({
   // belongs here, at the one call site that means it. A ref because a project can BECOME an SSH
   // project long after the lifecycle run that would otherwise have captured the answer.
   const offscreenRemoteRef = useRef(false)
-  offscreenRemoteRef.current = remoteSession || offscreenCoreIsRemote(session.source)
+  const relaySession = offscreenCoreIsRemote(session.source)
+  const relaySessionRef = useRef(false)
+  relaySessionRef.current = relaySession
+  offscreenRemoteRef.current = remoteSession || relaySession
+  // The connection scope Eco asks about for an SSH-project terminal: the ControlMaster its remote
+  // tmux pane runs over. Null for a relay tab (its host dials, not this machine) and for a node that
+  // does not run in a remote tmux (a plain `ssh` pty), so neither can ever read as ready.
+  const ecoSshScopeRef = useRef<string | null>(null)
+  ecoSshScopeRef.current =
+    !relaySession && data.sshRemoteTmux && data.ssh
+      ? sshConnectionScope(data.ssh as SshConnection)
+      : null
   // …and published for the hibernation sweep, which needs the same answer at PLAN time (see the
-  // policy's `remote` field: excluding these only at the exit let two remote nodes occupy both
-  // batch slots forever). Re-published whenever it changes — a local project can become an SSH one.
+  // policy's `remote` field: deciding only at the exit let two remote nodes occupy both batch slots
+  // forever). Re-published whenever it changes — a local project can become an SSH one.
   const nodeIsRemote = offscreenRemoteRef.current
+  const ecoSshScope = ecoSshScopeRef.current
   useEffect(() => {
-    setNodeRemote(id, nodeIsRemote)
-    return () => setNodeRemote(id, false)
-  }, [id, nodeIsRemote])
+    setNodeRemote(id, nodeIsRemote ? { relay: relaySession, sshScope: ecoSshScope } : null)
+    return () => setNodeRemote(id, null)
+  }, [id, nodeIsRemote, relaySession, ecoSshScope])
   const canMoveIntoWorktree =
     !!parentWtPath &&
     !parentWtStale &&
@@ -2113,6 +2164,18 @@ export function TerminalNode({
         wakeInFlightRef.current = false
       })
   }
+  // An SSH wake refused because the master was down (`sshReadyToWake`) gets its retry here: when
+  // the connection comes back, a hibernated node the user is looking at asks again. Fired on the
+  // transition only — the first observed value belongs to the mount timer below.
+  const ecoScopeStatus = useSshConn((s) => (ecoSshScope ? s.statusByProject[ecoSshScope] : undefined))
+  const prevEcoScopeStatusRef = useRef<string | undefined | null>(null)
+  useEffect(() => {
+    const prev = prevEcoScopeStatusRef.current
+    prevEcoScopeStatusRef.current = ecoScopeStatus
+    if (prev === null || prev === ecoScopeStatus || ecoScopeStatus !== 'connected') return
+    const st = agentStatusStore.getState().byId[id]
+    if (isNodeWatched(id) && shouldAutoWake(st?.hibernated, st?.paused)) wakeRef.current()
+  }, [id, ecoScopeStatus, agentStatusStore])
   // Ask once shortly after mount, for the node that is ALREADY visible: its observer reports
   // `visible` with no preceding hidden verdict, and an environment without IntersectionObserver
   // reports nothing at all. Delayed because the spawn this wake writes into is still in flight at
@@ -4799,11 +4862,21 @@ export function TerminalNode({
         // SLEEPING on screen until clicked. Deliberately the SAME `isNodeWatched` the plan and the
         // nudge ask — a second copy of this question is how the modal clause went missing once.
         if (isNodeWatched(id)) return 'not-eligible'
-        // SSH / relay sessions are excluded in v1, exactly as the offscreen dispose excludes them
-        // (offscreen-policy.ts): the exit and its much later resume would race the ControlMaster /
-        // relay lifecycle, and a wake that cannot reach the host leaves a dead conversation behind.
-        // Read at CALL time — a local project can BECOME an SSH project long after this mount.
-        if (offscreenRemoteRef.current) return 'not-eligible'
+        // The plan's remote question, asked again with fresh facts: a relay session never, an SSH
+        // one only while its master is `connected` and its hook tunnel verified — either can drop
+        // between the plan and this turn. Read at CALL time — a local project can BECOME an SSH
+        // project long after this mount.
+        const ecoScope = ecoSshScopeRef.current
+        if (
+          !remoteHibernationAllowed({
+            remote: offscreenRemoteRef.current,
+            relay: relaySessionRef.current,
+            remoteReady: sshScopeReadyForEco(ecoScope),
+            remoteReadySince: ecoScope ? useSshConn.getState().readySinceByProject[ecoScope] : undefined,
+            lastEventAt: agentStatusStore.getState().byId[id]?.lastEventAt
+          })
+        )
+          return 'not-eligible'
         const st = agentStatusStore.getState().byId[id]
         // Already paused (shallow OR deep — deep has `hibernated` unset, so this is the only
         // thing that catches it): the plan already excludes this via `HibernationCandidate.paused`,
@@ -4830,7 +4903,8 @@ export function TerminalNode({
         // group, so it sees through both disguises the name-based read cannot: `node` for every
         // npm-installed CLI, and `ssh` for an agent on another machine. Refusing costs one sweep;
         // being wrong costs a conversation.
-        const exitVerdict = decideHibernateExit(await readPaneOwner(), agentId, paneBinaries())
+        const exitOwner = await readPaneOwner()
+        const exitVerdict = decideHibernateExit(exitOwner, agentId, paneBinaries())
         if (exitVerdict !== 'agent-owns-pane') {
           // Only the TERMINAL verdict is recorded. `'unreadable'` is a probe that failed (no tmux,
           // a pane mid-teardown, a lapsed deadline) and the next sweep re-asks; latching it would
@@ -4839,6 +4913,11 @@ export function TerminalNode({
           return 'not-eligible'
         }
         agentStatusStore.getState().setPaneUnverified(id, false)
+        // A phone attached to the host's tmux over its own SSH connection is a viewer no
+        // visibility check on this desktop can see. The remote read carries the session's client
+        // count; this desktop's share of it is the node's painter (shadows attach to the local
+        // socket only), so anything above one is somebody else. An unreadable count refuses.
+        if (ecoScope && remoteSessionWatchedElsewhere(exitOwner?.sessionClients, 1)) return 'not-eligible'
         const outcome = await performExitPhase({
           agentId,
           sessionId: agentSessionId,
@@ -4867,6 +4946,12 @@ export function TerminalNode({
         const st = agentStatusStore.getState().byId[id]
         const agentSessionId = st?.sessionId
         if (!agentId || !agentSessionId || !restartTarget()) return 'not-eligible'
+        // An SSH pane is reached through its ControlMaster: with the master down nothing is
+        // written, and the node keeps its hibernated / paused flag and its chip for a later wake.
+        const wakeScope = ecoSshScopeRef.current
+        if (wakeScope && !sshReadyToWake(useSshConn.getState().statusByProject[wakeScope])) {
+          return 'not-eligible'
+        }
         // Command FIRST, pane check LAST. Both of these awaits can take a moment (the claude
         // version probe behind `ensureActivePermissionMode` most of all), and whatever is asked
         // first is stale by the time the delivery runs — so the fact that must be freshest is the

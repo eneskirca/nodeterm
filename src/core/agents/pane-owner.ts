@@ -67,6 +67,7 @@ export interface PaneIdentity {
   tty: string
   command: string
   paneId?: string
+  sessionClients?: number
 }
 
 /**
@@ -74,6 +75,13 @@ export interface PaneIdentity {
  * `PANE_FMT`, for the same reason: one string, one parser, no second copy to drift.
  */
 export const PANE_OWNER_FMT = '#{pane_pid}|#{pane_tty}|#{pane_current_command}|#{pane_id}'
+
+/**
+ * The remote read's format: `PANE_OWNER_FMT` plus `#{session_attached}`, appended so the same
+ * parser reads both. Remote only, because that is the one place a viewer can be invisible to this
+ * desktop: a phone attached to the host's tmux directly over its own SSH connection.
+ */
+export const REMOTE_PANE_OWNER_FMT = `${PANE_OWNER_FMT}|#{session_attached}`
 
 /**
  * Parse `display-message -p '<PANE_OWNER_FMT>'`.
@@ -101,7 +109,17 @@ export function parsePaneOwner(stdout: string | null | undefined): PaneIdentity 
   // absent id as "cannot confirm", and that must mean what it says.
   const rawId = parts[3]?.trim()
   const paneId = rawId && /^%\d+$/.test(rawId) ? rawId : undefined
-  return { panePid, tty, command, ...(paneId ? { paneId } : {}) }
+  // `#{session_attached}` (REMOTE_PANE_OWNER_FMT only): a count, absent when not asked for or not
+  // a non-negative integer — absent reads as "unknown" to its one consumer, never as zero.
+  const rawClients = parts[4]?.trim()
+  const sessionClients = rawClients && /^\d+$/.test(rawClients) ? Number(rawClients) : undefined
+  return {
+    panePid,
+    tty,
+    command,
+    ...(paneId ? { paneId } : {}),
+    ...(sessionClients !== undefined ? { sessionClients } : {})
+  }
 }
 
 /**

@@ -4,9 +4,15 @@ import type { PaneOwner } from '../../shared/agents/pane-owner-predicate'
 import { decideWakeResume } from './wake-identity'
 import {
   planHibernation,
+  remoteHibernationAllowed,
   shouldAutoWake,
   shouldColdResume,
-  HIBERNATE_BATCH_MAX
+  sshReadyForEco,
+  sshReadyToWake,
+  remoteSessionWatchedElsewhere,
+  HIBERNATE_BATCH_MAX,
+  HIBERNATE_REFUSAL_COOLDOWN_MS,
+  HIBERNATE_SWEEP_MS
 } from './hibernation-policy'
 
 const base = (id: string, over: object = {}) => ({
@@ -19,6 +25,9 @@ const base = (id: string, over: object = {}) => ({
   hibernated: false,
   paused: false,
   remote: false,
+  relay: false,
+  remoteReady: false,
+  coolingDown: false,
   recurring: false,
   liveSubagents: false,
   liveBackgroundTask: false,
@@ -27,6 +36,8 @@ const base = (id: string, over: object = {}) => ({
   ...over
 })
 const cfg = { enabled: true, idleMinutes: 30 }
+/** An SSH-project node over a ready connection whose idle evidence postdates its return to ready. */
+const SSH_READY = { remote: true, relay: false, remoteReady: true, remoteReadySince: 0 }
 const NOW = 100 * 60_000
 
 describe('planHibernation', () => {
@@ -129,26 +140,154 @@ describe('planHibernation', () => {
     ).toEqual([])
   })
 
-  it('excludes REMOTE sessions here, not only at the exit — the batch is a slice', () => {
-    expect(planHibernation([base('a', { remote: true })], NOW, cfg)).toEqual([])
-    // The reason it must be excluded at PLAN time: two remote nodes at the head of the oldest-idle
-    // order would fill both slots on every pass, and the local node behind them would never be
-    // reached — Eco silently doing nothing on the machine it was enabled for.
+  it('takes an SSH session over a ready connection like a local one', () => {
+    expect(planHibernation([base('a', SSH_READY)], NOW, cfg)).toEqual(['a'])
+  })
+
+  it('excludes an SSH session whose connection is not ready, and every relay session', () => {
+    // Not ready = master not connected, or hook tunnel unverified / lost (`sshReadyForEco`).
+    expect(planHibernation([base('a', { ...SSH_READY, remoteReady: false })], NOW, cfg)).toEqual([])
+    // A relay tab's CLI belongs to the paired machine, ready or not.
+    expect(planHibernation([base('a', { ...SSH_READY, relay: true })], NOW, cfg)).toEqual([])
+  })
+
+  it('SSH ready but lastEventAt older than the last reconnect ⇒ not eligible', () => {
+    // The `done` was recorded before a window in which hooks may not have arrived (a tunnel lost
+    // and repaired, a laptop asleep, a reconnect): it says nothing about what the pane did since.
+    const readySince = 5 * 60_000
+    expect(
+      planHibernation([base('a', { ...SSH_READY, remoteReadySince: readySince, lastEventAt: readySince - 1 })], NOW, cfg)
+    ).toEqual([])
+    // An event at or after the return to ready is evidence again.
+    expect(
+      planHibernation([base('a', { ...SSH_READY, remoteReadySince: readySince, lastEventAt: readySince })], NOW, cfg)
+    ).toEqual(['a'])
+    // Unknown ready time is not a pass.
+    expect(planHibernation([base('a', { ...SSH_READY, remoteReadySince: undefined })], NOW, cfg)).toEqual([])
+  })
+
+  it('every other guard still applies to a ready SSH session', () => {
+    for (const over of [
+      { state: 'working' },
+      { state: 'waiting' },
+      { recurring: true },
+      { liveSubagents: true },
+      { liveBackgroundTask: true },
+      { lastEventAt: undefined },
+      { paused: true },
+      { paneUnverified: true },
+      { coolingDown: true },
+      { hibernated: true },
+      { offscreen: false },
+      { wired: false }
+    ]) {
+      expect(planHibernation([base('a', { ...SSH_READY, ...over })], NOW, cfg), JSON.stringify(over)).toEqual(
+        []
+      )
+    }
+  })
+
+  it('decides REMOTE readiness here, not only at the exit — the batch is a slice', () => {
+    // Remote nodes that will refuse at fire time sit at the head of the oldest-idle order. Left in
+    // the plan they would fill both slots on every pass and nothing behind them would be reached.
     expect(
       planHibernation(
         [
-          base('r1', { remote: true, lastEventAt: 0 }),
-          base('r2', { remote: true, lastEventAt: 1 }),
-          base('local', { lastEventAt: 2 })
+          base('ssh-down', { ...SSH_READY, remoteReady: false, lastEventAt: 0 }),
+          base('relay', { ...SSH_READY, relay: true, lastEventAt: 1 }),
+          base('ssh-stale', { ...SSH_READY, remoteReadySince: 3, lastEventAt: 2 }),
+          base('local', { lastEventAt: 4 }),
+          base('ssh-up', { ...SSH_READY, lastEventAt: 5 })
         ],
         NOW,
         cfg
       )
-    ).toEqual(['local'])
+    ).toEqual(['local', 'ssh-up'])
+  })
+
+  it('a node whose last exit was refused sits out its cooldown and does not starve the batch', () => {
+    // `unreadable` / `exit-timeout` are remembered nowhere else and can repeat on every attempt
+    // (over SSH a pane-owner read can fail each time); the oldest such nodes would otherwise take
+    // both slots on every pass.
+    expect(
+      planHibernation(
+        [
+          base('refused-1', { ...SSH_READY, coolingDown: true, lastEventAt: 0 }),
+          base('refused-2', { coolingDown: true, lastEventAt: 1 }),
+          base('next', { lastEventAt: 2 }),
+          base('after', { ...SSH_READY, lastEventAt: 3 })
+        ],
+        NOW,
+        cfg
+      )
+    ).toEqual(['next', 'after'])
+    expect(HIBERNATE_REFUSAL_COOLDOWN_MS).toBeGreaterThanOrEqual(HIBERNATE_SWEEP_MS)
   })
 
   it('empty candidate list → empty', () => {
     expect(planHibernation([], NOW, cfg)).toEqual([])
+  })
+})
+
+describe('remoteHibernationAllowed — the plan and the exit closure ask the same question', () => {
+  const r = { remoteReadySince: 10, lastEventAt: 10 }
+  it('local always, relay never, SSH only when ready with fresh idle evidence', () => {
+    expect(remoteHibernationAllowed({ remote: false, relay: false, remoteReady: false })).toBe(true)
+    expect(remoteHibernationAllowed({ remote: true, relay: false, remoteReady: true, ...r })).toBe(true)
+    expect(remoteHibernationAllowed({ remote: true, relay: false, remoteReady: false, ...r })).toBe(false)
+    expect(remoteHibernationAllowed({ remote: true, relay: true, remoteReady: true, ...r })).toBe(false)
+    expect(
+      remoteHibernationAllowed({ remote: true, relay: false, remoteReady: true, ...r, lastEventAt: 9 })
+    ).toBe(false)
+    expect(
+      remoteHibernationAllowed({ remote: true, relay: false, remoteReady: true, ...r, lastEventAt: undefined })
+    ).toBe(false)
+  })
+})
+
+describe('sshReadyForEco — a connected master AND a verified, live hook tunnel', () => {
+  const ready = { status: 'connected' as const, hookEndpointPath: '/h/endpoint', hookTunnelLost: false }
+
+  it('ready only with all three facts', () => {
+    expect(sshReadyForEco(ready)).toBe(true)
+    expect(sshReadyForEco({ status: 'connected', hookEndpointPath: '/h/endpoint' })).toBe(true)
+  })
+
+  it('a master that is not connected (or never reported) is not ready, whatever the tunnel said', () => {
+    for (const status of ['connecting', 'disconnected', 'reconnecting', 'error', undefined] as const) {
+      expect(sshReadyForEco({ ...ready, status }), String(status)).toBe(false)
+    }
+  })
+
+  it('a tunnel that never verified, or was reported lost since, is not ready', () => {
+    expect(sshReadyForEco({ ...ready, hookEndpointPath: undefined })).toBe(false)
+    expect(sshReadyForEco({ ...ready, hookTunnelLost: true })).toBe(false)
+  })
+})
+
+describe('sshReadyToWake — the wake refuses only a master known to be gone', () => {
+  it('disconnected / reconnecting / error keep the node asleep', () => {
+    for (const status of ['disconnected', 'reconnecting', 'error'] as const) {
+      expect(sshReadyToWake(status), status).toBe(false)
+    }
+  })
+  it('connected, connecting and an unreported status go on to the pane check', () => {
+    for (const status of ['connected', 'connecting', undefined] as const) {
+      expect(sshReadyToWake(status), String(status)).toBe(true)
+    }
+  })
+})
+
+describe('remoteSessionWatchedElsewhere — a client this desktop does not own', () => {
+  it('only our own painter attached ⇒ nobody else', () => {
+    expect(remoteSessionWatchedElsewhere(1, 1)).toBe(false)
+    expect(remoteSessionWatchedElsewhere(0, 1)).toBe(false)
+  })
+  it('a second client (a phone attached over its own SSH) ⇒ watched', () => {
+    expect(remoteSessionWatchedElsewhere(2, 1)).toBe(true)
+  })
+  it('an unreadable count ⇒ treated as watched', () => {
+    expect(remoteSessionWatchedElsewhere(undefined, 1)).toBe(true)
   })
 })
 
