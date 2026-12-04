@@ -213,6 +213,10 @@ export function buildRelayApi(
     boardDispatch: stub.boardDispatch,
     stationOutcome: stub.stationOutcome,
     stationHandover: stub.stationHandover,
+    // Project secrets belong to THIS machine's own projects and its person; a relay tab's projects
+    // are the host's. `...local` would aim a host project id at this machine's holder, so the inert
+    // stub answers `unsupported` (docs/project-secrets.md).
+    projectSecrets: stub.projectSecrets,
     // Share with team drives THIS machine's ssh for one of THIS machine's SSH projects; a relay
     // tab's projects are the host's, so `...local` would aim a host project id at the local ssh
     // manager. The stub answers E_UNSUPPORTED instead.
