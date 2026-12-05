@@ -12,6 +12,8 @@
 # server refuses a non-loopback bind without it). It sets the Secure cookie flag by itself when
 # the proxy forwards X-Forwarded-Proto: https. Do NOT publish the container port directly on a
 # public interface.
+#
+# The image builds for linux/amd64 and linux/arm64. Keep it free of architecture-specific steps.
 
 # ---- build: renderer + server bundle (needs devDependencies, no native builds) ----
 FROM node:22-bookworm AS build
