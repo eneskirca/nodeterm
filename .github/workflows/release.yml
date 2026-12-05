@@ -166,12 +166,34 @@ jobs:
   # parallel with the self-hosted mac job — it must never queue behind notarization.
   # Publishes AppImage + deb + rpm + latest-linux.yml to the SAME tag's GitHub Release; the
   # nodeterm.dev update feed serves latest-linux.yml alongside the mac files.
+  #
+  # One leg for each CPU architecture, on a runner of that architecture: electron-builder does
+  # not cross-compile the native modules (node-pty, smart-whisper). The arm64 leg writes
+  # latest-linux-arm64.yml, the file electron-updater reads on Linux arm64. `publish` needs this
+  # job, so it waits for both legs.
   release-linux:
     # PINNED, and for a different reason than ci.yml's: this job builds the AppImage, deb and rpm,
     # so the build host sets the glibc floor every Linux user is held to. v0.4.4 and v0.4.5 were
     # built on 24.04; letting `ubuntu-latest` carry this to 26.04 would raise that floor silently,
     # in a release whose notes promise nothing of the kind. Raise it on purpose, in its own change.
-    runs-on: ubuntu-24.04
+    # Keep both legs on the same Ubuntu release: x64 and arm64 users get the same glibc floor.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+            feed: latest-linux.yml
+            appimage: nodeterm-VERSION.AppImage
+            deb: node-terminal_VERSION_amd64.deb
+            rpm: node-terminal-VERSION.x86_64.rpm
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            feed: latest-linux-arm64.yml
+            appimage: nodeterm-VERSION-arm64.AppImage
+            deb: node-terminal_VERSION_arm64.deb
+            rpm: node-terminal-VERSION.aarch64.rpm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
 
@@ -193,26 +215,48 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # The arch flag is required: package.json lists no arch for the Linux targets. The check
+      # before it stops a leg on a runner of another arch, where the native modules compile for
+      # the wrong CPU.
       - name: Build Linux packages
         run: |
+          test "$(node -p process.arch)" = "${{ matrix.arch }}" || { echo "::error::runner is not ${{ matrix.arch }}"; exit 1; }
           npm run make-icon
           npm run build
-          npx electron-builder --linux --publish never
+          npx electron-builder --linux --${{ matrix.arch }} --publish never
 
-      # Both jobs target the release for the same tag; softprops updates an existing
-      # release rather than failing, so mac/linux artifact sets merge. (A same-instant
-      # creation race is theoretically possible — rerunning the failed job resolves it.)
-      # prerelease: a half-built release must never become "latest" — the `publish` job
-      # flips it once both platform jobs are done.
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          prerelease: true
-          files: |
-            dist/*.AppImage
-            dist/*.deb
-            dist/*.rpm
-            dist/latest-linux.yml
+      # Download links and the update feed depend on these file names. A missing name fails
+      # here, before the upload.
+      - name: Verify expected artifacts
+        run: |
+          ls -la dist
+          version=$(node -p "require('./package.json').version")
+          for f in "${{ matrix.appimage }}" "${{ matrix.deb }}" "${{ matrix.rpm }}" "${{ matrix.feed }}"; do
+            f="dist/${f/VERSION/$version}"
+            test -f "$f" || { echo "::error::$f missing"; exit 1; }
+          done
+
+      # The same sequence as the mac job. Both legs can try to create the release at the same
+      # time, and this sequence tolerates that. Each leg uploads only its own feed file, so one
+      # leg cannot replace the feed of the other. The release is a PRERELEASE until `publish`
+      # promotes it.
+      - name: Upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "$tag" --verify-tag --prerelease --notes "" || true
+          n=1
+          until gh release upload "$tag" dist/*.AppImage dist/*.deb dist/*.rpm "dist/${{ matrix.feed }}" --clobber --repo "$GITHUB_REPOSITORY"; do
+            if [ "$n" -ge 5 ]; then
+              echo "::error::asset upload failed after $n attempts"
+              exit 1
+            fi
+            echo "::warning::asset upload attempt $n failed (transient network?); retrying in 30s…"
+            n=$((n + 1))
+            sleep 30
+          done
 
   # Windows build: UNSIGNED BETA (#454), on a plain GitHub runner. Publishes the NSIS
   # installer + zip + latest.yml as assets on the same tag's GitHub Release. latest.yml is a
@@ -424,6 +468,8 @@ jobs:
           FEED: https://nodeterm.dev/updates
           STRICT: latest-mac.yml latest-linux.yml
           ADVISORY: latest.yml
+          # The Linux arm64 feed. Advisory until the mirror serves it. Then move it to STRICT.
+          ADVISORY_LINUX_ARM64: latest-linux-arm64.yml
           WIN_RESULT: ${{ needs.release-win.result }}
           # ~2.4× the 5 min lag measured on v0.4.4, and a cap on the JOB, not on each file.
           BUDGET_MINUTES: 12
@@ -460,6 +506,7 @@ jobs:
             if [ "$level" = error ]; then fail=1; fi
           }
           for f in $STRICT; do check "$f" error; done
+          for f in $ADVISORY_LINUX_ARM64; do check "$f" warning; done
           if [ "$WIN_RESULT" = success ]; then
             for f in $ADVISORY; do check "$f" warning; done
           else
