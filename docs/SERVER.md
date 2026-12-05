@@ -423,6 +423,16 @@ docker run -d -p 8443:8443 \
   nodeterm-server
 ```
 
+The image builds for `linux/amd64` and `linux/arm64`. A plain `docker build` targets the
+architecture of the build host. To build both and push one multi-arch tag, use buildx:
+
+```bash
+docker buildx build --platform linux/amd64,linux/arm64 -t <registry>/nodeterm-server --push .
+```
+
+A cross-architecture build compiles node-pty under QEMU emulation, so it is slow. The repo CI does
+not build or publish this image.
+
 On Dokploy specifically: create an app from this repo (Dockerfile build), attach a volume at
 `/data`, set `NODETERM_SERVER_PASSWORD` and `NODETERM_PUBLIC_ORIGIN=https://<your domain>`, and
 point a domain at container port `8443` — Traefik terminates TLS (and forwards
