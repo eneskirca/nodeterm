@@ -261,6 +261,13 @@ describe('whisper binary + threads (issue #1267)', () => {
     }
   })
 
+  it('picks the baseline on linux arm64, whose cpuinfo has a Features line and no flags line', () => {
+    const info = 'processor\t: 0\nBogoMIPS\t: 50.00\nFeatures\t: fp asimd evtstrm aes crc32 atomics asimdhp\n'
+    const flags = parseCpuFlags(info)
+    expect(flags.size).toBe(0)
+    expect(pickWhisperBinary({ platform: 'linux', arch: 'arm64', cpuFlags: flags })).toBe('smart-whisper')
+  })
+
   it('falls back to the baseline when the flags are unknown or the platform has no variant', () => {
     expect(pickWhisperBinary({ platform: 'linux', arch: 'x64', cpuFlags: null })).toBe('smart-whisper')
     expect(pickWhisperBinary({ platform: 'linux', arch: 'arm64', cpuFlags: avx2 })).toBe('smart-whisper')
