@@ -49,6 +49,19 @@ ok()   { printf '%s %s\n' "$(mark "$color_out" 32 ✓)" "$1"; }
 warn() { printf '%s %s\n' "$(mark "$color_err" 33 ⚠)" "$1" >&2; }
 fail() { printf '%s %s\n' "$(mark "$color_err" 31 ✗)" "$1" >&2; exit 1; }
 
+# ---- host architecture -----------------------------------------------------------------------
+# Prints the nodejs.org dist arch for this host: x64, arm64, arm32-userland or unsupported.
+node_dist_arch() {
+  case "$(uname -m)" in
+    x86_64|amd64) echo x64 ;;
+    aarch64|arm64)
+      # Raspberry Pi OS 32-bit runs a 32-bit userland on a 64-bit kernel. uname reports aarch64
+      # there, but an arm64 binary does not run.
+      if [ "$(getconf LONG_BIT 2>/dev/null)" = "32" ]; then echo arm32-userland; else echo arm64; fi ;;
+    *) echo unsupported ;;
+  esac
+}
+
 # ---- preflight: OS + required tools ----------------------------------------------------------
 [ "$(uname -s)" = "Linux" ] || fail "The headless host targets Linux (systemd). For macOS run the desktop app; for containers use the Dockerfile (see docs/SERVER.md)."
 
@@ -85,10 +98,10 @@ ensure_node() {
     Darwin) os="darwin" ;;
     *) fail "Automatic Node provisioning supports Linux and macOS only (found $(uname -s)). Install Node.js >= ${MIN_NODE_MAJOR} manually and re-run." ;;
   esac
-  case "$(uname -m)" in
-    x86_64|amd64)  arch="x64" ;;
-    aarch64|arm64) arch="arm64" ;;
-    *) fail "Automatic Node provisioning supports x64 and arm64 only (found $(uname -m)). Install Node.js >= ${MIN_NODE_MAJOR} manually and re-run." ;;
+  arch="$(node_dist_arch)"
+  case "$arch" in
+    arm32-userland) fail "This host runs a 32-bit userland on a 64-bit ARM kernel. Automatic Node provisioning needs a 64-bit OS (for example Raspberry Pi OS 64-bit). Install Node.js >= ${MIN_NODE_MAJOR} manually and re-run." ;;
+    unsupported) fail "Automatic Node provisioning supports x64 and arm64 only (found $(uname -m)). Install Node.js >= ${MIN_NODE_MAJOR} manually and re-run." ;;
   esac
 
   # The official tarballs are glibc-linked; musl (Alpine) can't run them.
