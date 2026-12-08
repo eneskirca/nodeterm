@@ -7111,6 +7111,7 @@ export function TerminalNode({
             <Suspense fallback={<ChatPanelFallback />}>
               <ChatPanel
                 nodeId={id}
+                terminalFontSize={data.terminalFontSize}
                 sessionId={transcript.sessionId}
                 sessionFallback={transcript.fallback}
                 cwd={data.cwd as string | undefined}
@@ -7142,6 +7143,7 @@ export function TerminalNode({
           ) : (
             <TerminalMarkdownView
               nodeId={id}
+              terminalFontSize={data.terminalFontSize}
               capture={captureFull}
               hint={mdChip ? `${mdChip} to exit` : 'Exit'}
             />

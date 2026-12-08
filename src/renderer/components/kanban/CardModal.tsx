@@ -859,6 +859,7 @@ export function CardModal({ session, projectId, projectName, projectColor, colum
                           <ChatPanel
                             key={session.id}
                             nodeId={session.id}
+                            terminalFontSize={session.spawn.terminalFontSize}
                             sessionId={transcript.sessionId}
                             sessionFallback={transcript.fallback}
                             cwd={session.spawn.cwd}
@@ -892,6 +893,7 @@ export function CardModal({ session, projectId, projectName, projectColor, colum
                         <TerminalMarkdownView
                           key={session.id}
                           nodeId={session.id}
+                          terminalFontSize={session.spawn.terminalFontSize}
                           capture={captureFull}
                           hint={mdChip ? `${mdChip} to exit` : 'Exit'}
                         />
