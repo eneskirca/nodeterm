@@ -11,7 +11,7 @@ project doubles as a **Trello-style board of live Claude Code sessions**. Built 
 people with ADHD and scattered workflows: a spatial layout instead of a stack of
 hidden tabs.
 
-[![Platform](https://img.shields.io/badge/platform-macOS%20(arm64%20%2B%20x64)%20·%20Linux%20(x64)%20·%20Windows%20(x64%2C%20beta)-black)](https://nodeterm.dev)
+[![Platform](https://img.shields.io/badge/platform-macOS%20(arm64%20%2B%20x64)%20·%20Linux%20(x64%20%2B%20arm64)%20·%20Windows%20(x64%2C%20beta)-black)](https://nodeterm.dev)
 [![Built with Electron](https://img.shields.io/badge/built%20with-Electron-47848F?logo=electron&logoColor=white)](https://www.electronjs.org/)
 [![License](https://img.shields.io/badge/license-BUSL--1.1-blue)](./LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/eneskirca/nodeterm?style=flat)](https://github.com/eneskirca/nodeterm/stargazers)
@@ -209,12 +209,23 @@ detects your platform. Everything is also listed at
   (electron-updater), so `brew upgrade` is rarely needed for it. If you installed from the
   old `nodeterm/tap`, you can drop it with `brew untap nodeterm/tap`: the short name
   `nodeterm` already resolves to the official cask.
-- **Linux (x64)** — self-updating **AppImage**, a `.deb` for Debian/Ubuntu
+- **Linux (x64 and arm64)** — self-updating **AppImage**, a `.deb` for Debian/Ubuntu
   (`sudo apt install ./node-terminal_*.deb`), or an `.rpm` for Fedora/RHEL
   (`sudo dnf install ./node-terminal-*.rpm`). Updates are manual for both packages: the app
   tells you when a new version is out and links the download. The AppImage needs FUSE 2,
   which Fedora does not install by default: `sudo dnf install fuse-libs` if it exits with
   a `libfuse.so.2` error.
+
+  Download the file for your architecture (`uname -m`):
+
+  | | x64 (`x86_64`) | arm64 (`aarch64`) |
+  |---|---|---|
+  | AppImage | `nodeterm-<version>.AppImage` | `nodeterm-<version>-arm64.AppImage` |
+  | `.deb` | `node-terminal_<version>_amd64.deb` | `node-terminal_<version>_arm64.deb` |
+  | `.rpm` | `node-terminal-<version>.x86_64.rpm` | `node-terminal-<version>.aarch64.rpm` |
+
+  arm64 needs a 64-bit OS. 32-bit ARM is not supported. CI builds and tests the arm64
+  packages. They were not tested on physical ARM hardware.
 - **Windows (x64) — beta** — `nodeterm-Setup-<version>.exe` (per-user installer) or a
   portable `-win.zip`. Early support, so know what you are getting: the installer is
   **unsigned** (SmartScreen will ask — *More info → Run anyway*), **updates are manual**
@@ -310,7 +321,7 @@ npm start          # preview the production build
 npm run typecheck  # fastest correctness gate
 npm test           # vitest unit + integration suite
 npm run dist       # local UNSIGNED .dmg into dist/ (smoke test)
-npm run dist:linux # AppImage + .deb + .rpm into dist/ (on a Linux host; .rpm needs rpmbuild)
+npm run dist:linux # AppImage + .deb + .rpm into dist/ for the host architecture (on a Linux host; .rpm needs rpmbuild)
 npm run dist:win   # unsigned NSIS installer + zip into dist/ (on a Windows host)
 npm run server:dev # build + run the browser Server Edition (needs Node 22 + tmux)
 ```

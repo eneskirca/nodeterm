@@ -11152,6 +11152,17 @@ under `…/nodeterm` and never found the desktop's data; `scripts/uninstall.test
   and cannot carry the comment, so it is written here: **do not alphabetize or otherwise re-sort
   that array.**
 
+- **Linux arm64 is a second leg of `release-linux`, on `ubuntu-24.04-arm`.** The arm64 names are
+  `nodeterm-<version>-arm64.AppImage`, `node-terminal_<version>_arm64.deb`,
+  `node-terminal-<version>.aarch64.rpm`, and the feed is `latest-linux-arm64.yml` (the name
+  electron-updater reads when `process.arch` is not x64). The x64 names do not change.
+  **`build.linux.target` lists no `arch`**: electron-builder adds a target's arch list to the
+  command-line arch flag (`computeArchToTargetNamesMap`), so a list makes each leg build both
+  architectures, one with native modules for the wrong CPU. Each leg passes `--x64` or `--arm64`;
+  `npm run dist:linux` builds the host architecture. `ci.yml`'s `quality-linux-arm64` job runs the
+  full suite on arm64 for every pull request. Not verified on ARM hardware. The nodeterm.dev mirror
+  must serve `latest-linux-arm64.yml`; `verify-feed` only warns until it does.
+
 **Building on a GCC 14+ distro needs `CFLAGS=-D_GNU_SOURCE`** (Fedora, Arch, recent openSUSE; the
 CI runners are old enough not to care). smart-whisper's vendored `whisper.cpp/ggml/src/ggml.c`
 calls `CPU_ZERO`, `CPU_SET_S`, `pthread_getaffinity_np` and `getcpu` without ever defining
