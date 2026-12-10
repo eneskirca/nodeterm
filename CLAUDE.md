@@ -180,6 +180,19 @@ optional.** It carries TWO version-pinned native patches for node-pty 1.1.0, one
 
 Both patches run before electron-rebuild compiles the module.
 
+**node-pty's Windows output Worker is OURS to stop** (`core/windows-conout-worker.ts`). node-pty 1.1.0
+drains every Windows terminal's output on a `worker_threads` Worker that keeps a named-pipe server
+listening, so it never ends by itself, and node-pty only terminates it on two narrow kill paths. A
+shell that exits by itself, a taskkilled tree (the host's kill) and a `kill()` of a quiet shell under
+the bundled ConPTY all left it running: about 11-12 MB and one thread per terminal, never returned.
+A session host that had run ~550 terminals over three days reached 6.3 GB and died with "JavaScript
+heap out of memory" while starting the next Worker, taking every session with it. Both pty `onExit`
+handlers (session host `wireSession`, `PtyManager`'s direct pty) call `releaseWindowsConoutWorker`;
+onExit is the output socket closing, so nothing can still need the Worker. Pinned at source level
+and by `src/session-host/conout-worker-leak.windows.test.ts`, which counts live Workers after real
+ConPTY terminals end by each path (windows-latest CI runs it), with a control that turns red when a
+node-pty upgrade starts stopping the Worker itself.
+
 `src/main/node-pty-patch.test.ts` asserts both markers are present in those sources, so a node-pty
 upgrade that silently drops either patch fails loudly. **If that test is red, your `node_modules`
 is unpatched, not your code** — run `npm run rebuild`. It deliberately does not measure descriptors
