@@ -204,7 +204,7 @@
     "smart-whisper": "^0.8.1",
     "ssh2": "^1.17.0",
     "tweetnacl": "^1.0.3",
-    "ws": "^8.22.0",
+    "ws": "^8.23.0",
     "zustand": "^5.0.16"
   },
   "devDependencies": {
