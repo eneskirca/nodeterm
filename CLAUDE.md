@@ -8610,6 +8610,14 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
   forwarded desktop ⌘0 (resolved from focus via `data-font-zoom-node` on the xterm host) dispatch
   `nodeterm:terminal-font-zoom`; Canvas applies it (`nextTerminalFontSizeOverride`, `markDirty`).
   The toolbar / dock +/− buttons stay CANVAS zoom (they have no focused terminal to act on).
+  **The ⌘M faces zoom with it** (`terminal/useMarkdownFontZoom.ts`): with the setting on, ⌘+ / ⌘−
+  / ⌘0 in the chat view or the output view (canvas node AND card modal) step the SAME
+  `data.terminalFontSize` through the same event — before, the xterm was covered and blurred there,
+  so the chord did nothing, and a card modal's chat could not be enlarged at all. The face scales
+  `--md-font-size` by `override / settings.fontSize` (`scaledMarkdownFontSize`, clamped to the
+  Markdown range) and sets NO style for a node without an override, so an untouched node stays on
+  the global Markdown size exactly. The face root carries `FONT_ZOOM_NODE_ATTR`, so the forwarded
+  desktop ⌘0 resolves the node from the composer's focus too.
   Two review fixes: main forwards ⌘0 WITH `{meta, control}` and the renderer resets only on the
   platform chord (`forwardedResetMatches` — a mac Ctrl+0 keeps its old meaning); and under
   `terminalGpuRendering: 'shared'` a node whose size differs from the global one is held OFF the
