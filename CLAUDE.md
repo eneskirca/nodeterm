@@ -6986,6 +6986,18 @@ bridges enter live state only via `appendBridgeEdges`) and the server
 
 - **Grok billing failures** retain per-view HTTP status or a safe timeout/network/invalid-response category in `ProviderUsage.diagnostics`. The default view still runs after a credits failure; recovered limits keep their diagnostic. Only two successful empty views imply no quota. Never include raw exceptions, URLs or response bodies, or refresh/write credentials. Desktop and Server share the core reader and popover; provider-only errors must keep the pill visible.
 
+- **Antigravity usage asks `agy`, never its token** (`core/usage/antigravity-usage.ts`). agy keeps
+  its sign-in in the OS keyring, not `~/.gemini/oauth_creds.json`, so the Gemini reader never saw
+  an Antigravity-only account. The reader runs `agy -p /usage --output-format json`, which agy
+  answers without a turn, quota spend or saved conversation (measured on 1.5.20: ~1.5 s, a weekly
+  and a 5-hour bucket per model group, an untouched bucket's reset at the Unix epoch = no reset).
+  **`--log-file <devnull>` is load-bearing**: each agy run writes a new `cli-<ts>.log` and agy keeps
+  only ~30, so a 15-minute poll would push the user's own session logs out within a day. Not
+  installed / spawn refused / exit 2 (API-key mode) / signed out ⇒ `unavailable`; timeout or an
+  unrecognised answer ⇒ `error` (the service keeps the last good numbers). Group names are Google's
+  text and are reduced to one short line. Third-party buckets (`3p-*` ids, the "Claude and GPT
+  models" group) are dropped: only Antigravity's own Gemini quota is shown. Local only; Server Edition reads the host's own agy.
+  Service tests that mock `child_process` must also mock this reader.
 - **Usage failure readouts** — an empty Claude snapshot with `status: error` says "Could not
   read usage." in both the single-account and multi-account popovers, including beside healthy
   provider rows. Nonempty snapshots retain their last-known bars on error; no error-specific
