@@ -246,7 +246,11 @@ describe('Eco stays inert for a restored clock', () => {
     subagents: [],
     isOffscreen: () => true,
     isWired: () => true,
-    isRemote: () => false
+    isRemote: () => false,
+    isRelay: () => false,
+    isRemoteReady: () => false,
+    remoteReadySince: () => undefined,
+    isCoolingDown: () => false
   }
   const cfg = { enabled: true, idleMinutes: 30 }
 

@@ -52,6 +52,9 @@ import {
   disposeParkedTerminal,
   disposeAllParkedTerminals,
   isNodeRemote,
+  isNodeRelay,
+  isNodeRemoteReady,
+  nodeRemoteReadySince,
   isNodeWatched,
   setWatchedNode,
   setRemotelyViewedNodes,
@@ -471,7 +474,8 @@ import {
 import {
   planHibernation,
   shouldAutoWake,
-  HIBERNATE_SWEEP_MS
+  HIBERNATE_SWEEP_MS,
+  HIBERNATE_REFUSAL_COOLDOWN_MS
 } from '../terminal/hibernation-policy'
 import { buildHibernationCandidates } from '../lib/hibernationCandidates'
 import { applyLoopDismiss } from '../lib/loopCard'
@@ -17360,14 +17364,18 @@ export function Canvas() {
    * difference between Eco mode and a silently cancelled job, and an inline `.map()` is where a
    * rule like that rots untested.
    *
-   * Nothing is retried and nothing is remembered: an outcome other than `'exited'` simply leaves
-   * the node alone, and the next sweep re-asks with fresh facts. The batch cap lives in the policy.
+   * Nothing is retried: an outcome other than `'exited'` leaves the node alone, remembered only as
+   * an in-memory cooldown (`refusedUntil`) so a refusal that repeats cannot hold a batch slot on
+   * every pass; after it the sweep re-asks with fresh facts. The batch cap lives in the policy.
    */
   const hibernationEnabled = useSettings((s) => s.settings.agentHibernationEnabled)
   useEffect(() => {
     if (!hibernationEnabled) return
     let stopped = false
     let sweeping = false
+    // Node id → until when a refused exit keeps it out of the plan (`coolingDown`). In memory
+    // only: a refusal is about this run's panes and connections.
+    const refusedUntil = new Map<string, number>()
     const sweep = async (): Promise<void> => {
       // One sweep at a time. Each exit waits on a real pane (up to RESTART_EXIT_TIMEOUT_MS), so a
       // slow pass can outlive its interval; overlapping passes would only be refused by the
@@ -17394,9 +17402,14 @@ export function Canvas() {
           // observer can see (it co-attaches the same tmux session over a canvas nobody is
           // looking at). The node's exit closure re-asks the SAME function at fire time.
           isOffscreen: (nodeId) => !isNodeWatched(nodeId),
-          // Remote (SSH / relay) sessions are excluded in v1 — here rather than only at the exit,
-          // or two of them could occupy both batch slots on every pass (see the policy).
+          // Relay sessions are excluded, SSH ones admitted only over a connected master with a
+          // verified hook tunnel — decided here rather than only at the exit, or two that will
+          // refuse could occupy both batch slots on every pass (see the policy).
           isRemote: isNodeRemote,
+          isRelay: isNodeRelay,
+          isRemoteReady: isNodeRemoteReady,
+          remoteReadySince: nodeRemoteReadySince,
+          isCoolingDown: (nodeId) => (refusedUntil.get(nodeId) ?? 0) > Date.now(),
           // Wired = mounted with a live terminal that registered its hibernate pair. An
           // offscreen-DISPOSED node (Phase 2) has already given its buffer back and has no pane
           // to quit, so it drops out here.
@@ -17418,7 +17431,10 @@ export function Canvas() {
           const fns = agentHibernateFns(nodeId)
           if (!fns) continue // unmounted between the plan and its turn
           try {
-            if ((await fns.exit()) === 'exited') {
+            const outcome = await fns.exit()
+            if (outcome !== 'exited') refusedUntil.set(nodeId, Date.now() + HIBERNATE_REFUSAL_COOLDOWN_MS)
+            if (outcome === 'exited') {
+              refusedUntil.delete(nodeId)
               useAgentStatus.getState().setHibernated(nodeId, true)
               if (persistAcrossRestart) useAgentStatus.getState().setPaused(nodeId, true)
               // A batch can take ~12 s, and the user may have arrived during it. The node's own
@@ -17433,10 +17449,11 @@ export function Canvas() {
             }
             // 'exit-timeout' / 'not-eligible': the CLI is still running and NOTHING is recorded —
             // marking it hibernated would put a SLEEPING chip on a live session and suppress the
-            // wake's only trigger. The next sweep re-evaluates.
+            // wake's only trigger. The node sits out the cooldown, then a sweep re-evaluates it.
           } catch (err) {
             // The writes go unguarded down to the socket; one node's throw must not abandon the
             // rest of the pass (nor the interval).
+            refusedUntil.set(nodeId, Date.now() + HIBERNATE_REFUSAL_COOLDOWN_MS)
             console.warn('[hibernate] exit failed for', nodeId, err)
           }
         }
@@ -17596,9 +17613,13 @@ export function Canvas() {
     return window.nodeTerminal.sshProject.onStatus((e) => {
       if (e.hookTunnelVerified !== undefined) {
         setLostHookTunnels((prev) => ({ ...prev, [e.projectId]: !e.hookTunnelVerified }))
+        useSshConn.getState().setHookTunnelLost(e.projectId, !e.hookTunnelVerified)
         return // A health probe must never trigger terminal reconnection.
       }
       setSshStatus((prev) => ({ ...prev, [e.projectId]: e.status }))
+      // The same two facts, readable outside this component: Eco's sweep and the nodes' own
+      // exit / wake closures ask them at the moment they act (hibernation-policy.ts).
+      useSshConn.getState().setStatus(e.projectId, e.status)
       // Keep the cause for the banner. Cleared on any non-error status so a stale reason can
       // never be shown next to a healthy connection.
       setSshError((prev) => ({ ...prev, [e.projectId]: e.status === 'error' ? e.error : undefined }))
