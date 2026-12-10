@@ -55,6 +55,11 @@ export interface NormalizedAgentEvent {
   // the node to a green "done" over a blocked session. Cleared by the next genuine turn, any
   // other tool activity, an interrupt, or a session boundary (see reduceEntry).
   awaitingInput?: boolean
+  // waiting only, never from a hook: core read the pane of an agent that has sent NO hook since it
+  // started and found the CLI's own dialog on screen (the folder-trust question, core/agents/
+  // dialog-watch.ts). Such dialogs fire no hook, so without this the node read AGENT STATUS
+  // UNCONFIRMED for as long as nobody looked. Unverified: a screen read is not a hook POST.
+  atDialog?: boolean
   /** Claude picker lifecycle, correlated with its transcript tool_result. */
   questionId?: string
   answeredQuestionId?: string

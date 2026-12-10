@@ -32,6 +32,15 @@ export type ClaudeScreen =
 
 // eslint-disable-next-line no-control-regex
 const ANSI = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g
+/** Cursor forward (`CSI n C`). The Windows session host's capture is a repaint of its emulator,
+ *  and it draws the gap between words as a cursor move, not as spaces (measured on Claude Code
+ *  2.1.332's trust question: `Enter\x1b[1Cto\x1b[1Cconfirm`). Stripped like any other escape it
+ *  glued the words together, so no footer matched and every dialog read as `no-prompt`. Each one
+ *  becomes the spaces it skips, before the other escapes go. */
+// eslint-disable-next-line no-control-regex
+const CURSOR_FORWARD = /\x1b\[(\d*)C/g
+const plainText = (s: string): string =>
+  s.replace(CURSOR_FORWARD, (_, n: string) => ' '.repeat(Math.min(Number(n || '1') || 1, 512))).replace(ANSI, '')
 
 /** A full-width rule of the input box (`─`, U+2500). */
 const isRule = (line: string): boolean => /^─{20,}/.test(line.trim())
@@ -113,7 +122,7 @@ function dialogText(lines: readonly string[], footer: number): string {
 }
 
 export function readClaudeScreen(screen: string): ClaudeScreen {
-  const lines = screen.replace(ANSI, '').split(/\r?\n/).map((l) => l.trimEnd())
+  const lines = plainText(screen).split(/\r?\n/).map((l) => l.trimEnd())
   if (lines.every((l) => l === '')) return { kind: 'unknown' }
   const box = inputBox(lines)
   const bottom = nonBlankFromBottom(lines)

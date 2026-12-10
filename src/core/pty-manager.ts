@@ -259,6 +259,7 @@ import { terminatePaneOwner } from '../session-host/terminate-owner'
 import type { ProjectSpawnOverrides, ProjectSpawnOverridesReader } from './project-spawn-overrides'
 import { buildRelayLaunch, relayLaunchAgentKnown, relayLaunchDialect, relayLaunchPreflight, type RelayLaunchContext, type RelayLaunchRequest } from './relay-launch'
 import { RELAY_KEY_GAP_MS, rawKeyBytes, tmuxKeyArgs, type RelayKey } from './relay-keys'
+import { parseControlKeys } from '../shared/control-keys'
 
 // How often we snapshot a live tmux session's scrollback to disk, so a machine reboot (which
 // kills the tmux server) can still replay recent output on cold restart. A final snapshot also
@@ -1180,6 +1181,9 @@ export class PtyManager {
   /** persistKey -> the agent id its pane was created for (this app run). `sendText` asks it so an
    *  agent in SEPARATE_SUBMIT_AGENTS gets its Enter as a second write (see `sendText`). */
   private agentByKey = new Map<string, string>()
+  /** persistKey -> when this process first created (or attached to) its agent session. Read by the
+   *  dialog watch (core/agents/dialog-watch.ts); dropped when the session ends. */
+  private agentSince = new Map<string, number>()
   /** persistKey (node id) → live sessionId. The index that makes `pty:create` idempotent:
    *  a second client asking for the same node subscribes to the running session. */
   private byPersistKey = new Map<string, string>()
@@ -2307,6 +2311,7 @@ export class PtyManager {
       this.paneCommand(persistKey, opts?.resolveUnmounted === true ? { resolveUnmounted: true } : undefined)
     )
     platform().handle(IPC.ptySendPaneKeys, (persistKey: string, data: string) => this.sendPaneKeys(persistKey, data))
+    platform().handle(IPC.ptySendNamedKeys, (persistKey: string, spec: string) => this.sendNamedKeys(persistKey, spec))
     platform().handle(IPC.ptyPaneCwd, (persistKey: string) => this.paneCwd(persistKey))
     // Registered HERE, beside its name-only sibling, rather than in either shell: core owns both
     // reads, so the desktop and the Server Edition are served by one line and cannot drift.
@@ -2603,6 +2608,7 @@ export class PtyManager {
     const key = options.persistKey
     if (!key) return this.spawnNew(clientId, options)
     if (options.agentId) this.agentByKey.set(key, options.agentId)
+    if (options.agentId && !this.agentSince.has(key)) this.agentSince.set(key, Date.now())
     // SECURITY — the choke point for the node id. Every session spawn (local tmux, plain shell,
     // SSH remote) goes through here, `pty:create` validates its payload nowhere, and node ids come
     // from `.nodeterm/project.json` — a file that travels in a cloned/shared repo and is written on
@@ -4181,6 +4187,28 @@ export class PtyManager {
       }
       return true
     })
+  }
+
+  /** The agent sessions this process created this run, with when (the dialog watch's input). */
+  agentSessions(): { nodeId: string; agentId: string; since: number }[] {
+    const out: { nodeId: string; agentId: string; since: number }[] = []
+    for (const [nodeId, since] of this.agentSince) {
+      const agentId = this.agentByKey.get(nodeId)
+      if (agentId) out.push({ nodeId, agentId, since })
+    }
+    return out
+  }
+
+  /**
+   * Canvas control's `write --key`: the spec (a comma list, @shared/control-keys) is parsed HERE
+   * again, whatever the caller checked, and only the closed key set reaches `sendKeys`. False =
+   * refused, or not every key was delivered. Never rejects.
+   */
+  async sendNamedKeys(persistKey: string, spec: string): Promise<boolean> {
+    if (typeof persistKey !== 'string' || !persistKey) return false
+    const parsed = parseControlKeys(spec)
+    if ('error' in parsed) return false
+    return this.sendKeys(persistKey, parsed.keys).catch(() => false)
   }
 
   /**
@@ -7753,6 +7781,7 @@ export class PtyManager {
       }
     }
     this.zellijKeys.delete(persistKey)
+    this.agentSince.delete(persistKey)
     for (const listener of this.sessionEndedListeners) {
       try {
         listener(persistKey)

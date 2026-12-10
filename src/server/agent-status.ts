@@ -83,6 +83,8 @@ export function wireAgentStatus(
   codexContextTail: ContextTail
   cursorContextTail: ContextTail
   antigravityContextTail: ContextTail
+  /** The hook-event path itself, for in-process producers (the dialog watch). */
+  emit: (e: NormalizedAgentEvent) => void
 } {
   const hooks = opts.hooks ?? hookServer
   // nodeId → the agent session id of whichever hook-capable CLI runs in that node (claude's, and
@@ -544,6 +546,7 @@ export function wireAgentStatus(
     geminiContextTail,
     codexContextTail,
     cursorContextTail,
-    antigravityContextTail
+    antigravityContextTail,
+    emit
   }
 }

@@ -119,6 +119,7 @@ const api: NodeTerminalApi = {
     paneCommand: (persistKey, opts) => ipcRenderer.invoke(IPC.ptyPaneCommand, persistKey, opts),
     paneCwd: (persistKey) => ipcRenderer.invoke(IPC.ptyPaneCwd, persistKey),
     sendPaneKeys: (nodeId, data) => ipcRenderer.invoke(IPC.ptySendPaneKeys, nodeId, data),
+    sendNamedKeys: (nodeId, spec) => ipcRenderer.invoke(IPC.ptySendNamedKeys, nodeId, spec),
     launchHeadless: (req) => ipcRenderer.invoke(IPC.ptyLaunchHeadless, req),
     paneOwner: (persistKey, opts) => ipcRenderer.invoke(IPC.ptyPaneOwner, persistKey, opts),
     executeLaunch: (persistKey, request) => ipcRenderer.invoke(IPC.ptyExecuteLaunch, persistKey, request),
@@ -736,7 +737,9 @@ const api: NodeTerminalApi = {
     setSkillSharing: (id, enabled) =>
       ipcRenderer.invoke(IPC.claudeAccountsSetSkillSharing, id, enabled),
     copySession: (sessionId, sourceAccountId, targetAccountId, ctx) =>
-      ipcRenderer.invoke(IPC.claudeAccountsCopySession, sessionId, sourceAccountId, targetAccountId, ctx)
+      ipcRenderer.invoke(IPC.claudeAccountsCopySession, sessionId, sourceAccountId, targetAccountId, ctx),
+    trustCheck: (cwd, accountId) => ipcRenderer.invoke(IPC.claudeAccountsTrustCheck, cwd, accountId),
+    trustGrant: (cwd, accountId) => ipcRenderer.invoke(IPC.claudeAccountsTrustGrant, cwd, accountId)
   },
   codexAccounts: {
     add: (ctx) => ipcRenderer.invoke(IPC.codexAccountsAdd, ctx),
