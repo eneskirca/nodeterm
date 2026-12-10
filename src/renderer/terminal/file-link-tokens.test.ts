@@ -147,6 +147,27 @@ describe('paths with spaces', () => {
     expect(paths('/a/b   c/d.ts')).toEqual(['/a/b', 'c/d.ts'])
   })
 
+  it('stops a spaced path at a command-line option', () => {
+    // A slash command at a line end used to be offered whole, and a ⌘-click on it reported
+    // "File not found: /gsd-autonomous --from 5 --to 5". An option word is never a path segment.
+    expect(paths('/gsd-autonomous --from 5 --to 5')).toEqual(['/gsd-autonomous'])
+    // The same line as a wrapped row joined without its space, the toast's other reading.
+    expect(paths('/gsd-autonomous --from 5--to 5')).toEqual(['/gsd-autonomous'])
+    expect(paths('run /usr/local/bin/tool -v --quiet')).toEqual(['/usr/local/bin/tool'])
+    expect(paths('/opt/My App/bin/run --flag x')).toEqual(['/opt/My App/bin/run', '/opt/My', 'App/bin/run'])
+  })
+
+  it('keeps a path whose dash-prefixed word ends it, carries a separator or completes a file name', () => {
+    // An option word may still end a path, or continue one when it carries a separator or completes
+    // a file name; the existence check decides between the readings, as before.
+    expect(paths('/tmp/report -final.pdf')[0]).toBe('/tmp/report -final.pdf')
+    expect(paths('/Users/me/My -Project/src/a.ts')[0]).toBe('/Users/me/My -Project/src/a.ts')
+    expect(paths('/Users/me/My Folder -old')[0]).toBe('/Users/me/My Folder -old')
+    // A lone dash, or a dash before a digit, is a name, not an option.
+    expect(paths('/Users/me/report - copy')[0]).toBe('/Users/me/report - copy')
+    expect(paths('/Users/me/take -1 b')[0]).toBe('/Users/me/take -1 b')
+  })
+
   it('carries a line suffix on a spaced path', () => {
     expect(matchFileTokens('/Users/me/My Docs/a.ts:12:3 error')[0]).toMatchObject({
       text: '/Users/me/My Docs/a.ts:12:3',
