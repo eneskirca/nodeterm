@@ -40,7 +40,9 @@ export function parseCpuFlags(cpuinfo: string): Set<string> {
 
 /** Which smart-whisper binary to load (issue #1267). The SIMD build exists only on linux x64; on a
  * CPU without its flags — or when the flags could not be read — the baseline is the only safe
- * answer, since a wrong guess is a SIGILL, not an error. Pure — tested. */
+ * answer, since a wrong guess is a SIGILL, not an error. Linux arm64 uses the baseline: NEON is
+ * in the aarch64 base instruction set, so ggml needs no extra flags for it.
+ * Pure — tested. */
 export function pickWhisperBinary(input: {
   platform: string
   arch: string
