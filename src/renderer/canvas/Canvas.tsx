@@ -16319,6 +16319,94 @@ export function Canvas() {
             })
             return
           }
+          case 'deny':
+          case 'approve': {
+            // Answer a node's HELD permission request (core/agents/approve-verb.ts). Main already
+            // checked the caller is verified and in the node's project, and replaced whatever ticket
+            // the caller sent with the one the status mirror holds (`pendingId`, `summary`).
+            const target = args.node
+            const pendingId = args.pendingId
+            if (!target || !pendingId) {
+              reply({ ok: false, error: `${verb}: no permission request to answer` })
+              return
+            }
+            const targetNode = ctlNodes().find((n) => n.id === target)
+            if (!targetNode) {
+              reply({ ok: false, error: `${verb}: node ${target} is not in this agent's project` })
+              return
+            }
+            const targetTitle = (targetNode.data.title as string) || target
+            const summary = (args.summary ?? '').trim()
+            const decision = verb === 'approve' ? ('allow' as const) : ('deny' as const)
+            const runAnswer = async (): Promise<void> => {
+              const ok = await window.nodeTerminal
+                .answerPermission({ nodeId: target, pendingId, decision })
+                .catch(() => false)
+              if (!ok) {
+                reply({
+                  ok: false,
+                  error:
+                    `${verb}: the request on ${target} could not be answered — it may have been answered ` +
+                    'already or timed out. Read the node before trying again.'
+                })
+                return
+              }
+              if (ctlProject) {
+                useBoardLog.getState().append(sessionForProject(ctlProject.id).api, ctlProject.id, {
+                  kind: 'event',
+                  nodeId: target,
+                  event: {
+                    type: 'permission-answered',
+                    from: sourceNodeId,
+                    to: verb === 'approve' ? 'approved' : 'denied',
+                    title: summary.split('\n')[0]?.slice(0, 120) ?? ''
+                  }
+                })
+              }
+              reply({ ok: true, message: `${verb === 'approve' ? 'approved' : 'denied'} the request on ${target}` })
+            }
+            // Denying only refuses a tool, so it is not confirmed.
+            if (verb === 'deny') {
+              await runAnswer()
+              return
+            }
+            const approveWaiver = controlConfirmDecision(verb, ctlProject?.id)
+            if (approveWaiver.via) {
+              setNotice({
+                kind: 'info',
+                text: waivedNotice(
+                  `Agent "${srcTitle}" approved a permission request on "${targetTitle}"`,
+                  approveWaiver.via,
+                  ctlProject?.name
+                )
+              })
+              await runAnswer()
+              return
+            }
+            if (isDestructiveVerb(verb) && confirmBusy()) {
+              reply({ ok: false, error: 'a confirmation is already pending — try again' })
+              return
+            }
+            setControlWaiveChoice('ask')
+            setConfirm({
+              message:
+                `Agent "${srcTitle}" wants to approve this request from "${targetTitle}":\n\n` +
+                `${summary || '(the request did not say what it is for — read the node first)'}`,
+              confirmLabel: 'Approve',
+              requestedBy: srcTitle,
+              waiveVerb: isWaivableVerb(verb) ? verb : undefined,
+              waiveProjectId: ctlProject?.id,
+              waiveProjectName: ctlProject?.name,
+              expiresAt: confirmExpiresAt(Date.now()),
+              onExpire: () => reply({ ok: false, error: 'expired before the user answered' }),
+              onConfirm: async () => {
+                setConfirm(null)
+                await runAnswer()
+              },
+              onCancel: () => reply({ ok: false, error: 'denied by user' })
+            })
+            return
+          }
           case 'run': {
             // #925, the CLI twin of a QUEUED node's Run now. `--node` resolves ONLY in the
             // caller's own project: live when it is on screen, else its off-canvas serialized copy

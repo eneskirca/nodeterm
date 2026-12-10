@@ -47,7 +47,9 @@ export const DESTRUCTIVE_VERBS: ReadonlySet<string> = new Set([
   'write',
   'close',
   'open-project',
-  'settings'
+  'settings',
+  // `approve` raises a confirm (core/agents/approve-verb.ts). `deny` does not and is not listed.
+  'approve'
 ])
 
 /**

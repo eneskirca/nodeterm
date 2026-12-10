@@ -4409,7 +4409,8 @@ export function TerminalNode({
               // which this machine's probe never saw.
               approvalCaps: await ensureCodexLaunchCaps(
                 capabilityAgentId(agentId),
-                data.ssh || data.sshRemoteTmux || session.source === 'relay'
+                data.ssh || data.sshRemoteTmux || session.source === 'relay',
+                ownerProjectId ?? undefined
               ),
               // The launch-command override rides the relaunch too, so a wrapper user's node comes
               // back through its wrapper after a reboot — the moment env/account setup matters.
@@ -4477,7 +4478,8 @@ export function TerminalNode({
                     sharedIdentity: shared,
                     approvalCaps: await ensureCodexLaunchCaps(
                 capabilityAgentId(agentId),
-                data.ssh || data.sshRemoteTmux || session.source === 'relay'
+                data.ssh || data.sshRemoteTmux || session.source === 'relay',
+                ownerProjectId ?? undefined
               ),
                     launchCmdOverride: agentLaunchOverride(agentId, ownerProjectId)
                   },
@@ -4739,7 +4741,8 @@ export function TerminalNode({
             permissionMode: await ensureActivePermissionMode(target),
             approvalCaps: await ensureCodexLaunchCaps(
                 capabilityAgentId(target),
-                data.ssh || data.sshRemoteTmux || session.source === 'relay'
+                data.ssh || data.sshRemoteTmux || session.source === 'relay',
+                ownerProjectId ?? undefined
               ),
             model: selectedModel ?? undefined,
             // The launch-command override rides the restart too (the global layer is undefined for
@@ -4895,7 +4898,8 @@ export function TerminalNode({
             permissionMode: await ensureActivePermissionMode(agentId),
             approvalCaps: await ensureCodexLaunchCaps(
                 capabilityAgentId(agentId),
-                data.ssh || data.sshRemoteTmux || session.source === 'relay'
+                data.ssh || data.sshRemoteTmux || session.source === 'relay',
+                ownerProjectId ?? undefined
               ),
             sharedIdentity: false,
             // The launch-command override lives on the user's own PATH (or is an absolute path),

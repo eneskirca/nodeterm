@@ -812,6 +812,14 @@ nt_run_shared() {
     case "$nt_arg" in
       --ask-for-approval|-a) nt_drop_next=1; continue ;;
       --ask-for-approval=*|-a=*) continue ;;
+      # The per-project reviewer override (src/shared/agents/codex-reviewer.ts) is a config
+      # override of the approval path, the class \`-c approval_policy=never\` measured refused here.
+      # Dropped for the same reason; the managed thread takes the reviewer from its config.toml.
+      -c|--config)
+        case "\${1-}" in
+          approvals_reviewer=*) nt_drop_next=1; continue ;;
+        esac ;;
+      -c=approvals_reviewer=*|--config=approvals_reviewer=*) continue ;;
       # Measured on 0.159.2: "ERROR: --no-daemon cannot be used with --remote." The launch line
       # carries it for the plain-codex exits below (nt_exec_plain); the managed thread IS a remote
       # client of the scrubbed shared daemon, so it must not.
