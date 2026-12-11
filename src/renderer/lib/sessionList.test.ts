@@ -28,6 +28,12 @@ const lookupFromMap =
   (_projectId, nodeId) =>
     byId[nodeId]
 
+// The fan-out lookup the sidebar passes: these node ids have a working background subagent.
+const fanoutOf =
+  (...ids: string[]) =>
+  (_projectId: string, nodeId: string): boolean =>
+    ids.includes(nodeId)
+
 const node = (id: string, over: Partial<ProjectInput['nodes'][number]> = {}) => ({
   id,
   kind: 'terminal' as const,
@@ -505,7 +511,7 @@ describe('groupSignalCounts', () => {
     const st = lookupFromMap({ x: { unread: false, state: 'done', lastEventAt: 5 } })
     const [before] = buildSessionList(quiet, null, 'p1', st, '')
     expect(before.ungrouped[0].statusKind).toBe('done')
-    const [after] = buildSessionList(quiet, null, 'p1', st, '', new Set(['x']))
+    const [after] = buildSessionList(quiet, null, 'p1', st, '', fanoutOf('x'))
     expect(after.ungrouped[0].statusKind).toBe('working')
     expect(projectSignalCounts(after)).toEqual({ attention: 0, unread: 0, working: 1 })
   })
@@ -560,7 +566,7 @@ describe('buildStatusList', () => {
 
   it('moves a parent with a working background subagent from Idle to Running', () => {
     // d1's own turn ended and was read (Idle); its subagent is still working.
-    const sections = buildStatusList(proj, null, 'p1', lookupFromMap(status), '', new Set(['d1']))
+    const sections = buildStatusList(proj, null, 'p1', lookupFromMap(status), '', fanoutOf('d1'))
     const running = sections.find((s) => s.kind === 'working')!
     expect(running.rows.map((r) => r.id).sort()).toEqual(['d1', 'w1'])
     expect(running.rows.find((r) => r.id === 'd1')!.stateLabel).toBe('Running')
@@ -568,16 +574,41 @@ describe('buildStatusList', () => {
     expect(idleIds).not.toContain('d1')
   })
 
-  it('an unread parent with a working subagent is Running too, like any live session', () => {
+  it('an unread parent stays under Unread until it has been read, then reads Running', () => {
+    // Its own turn ended with a result the user has not seen: the Unread row and badge keep that.
     const unread = { ...status, d1: { ...status.d1, unread: true } }
-    const sections = buildStatusList(proj, null, 'p1', lookupFromMap(unread), '', new Set(['d1']))
-    expect(sections.find((s) => s.kind === 'working')!.rows.map((r) => r.id)).toContain('d1')
-    const unreadIds = sections.find((s) => s.kind === 'unread')?.rows.map((r) => r.id) ?? []
-    expect(unreadIds).not.toContain('d1')
+    const before = buildStatusList(proj, null, 'p1', lookupFromMap(unread), '', fanoutOf('d1'))
+    expect(before.find((s) => s.kind === 'unread')!.rows.map((r) => r.id)).toContain('d1')
+    const runningIds = before.find((s) => s.kind === 'working')?.rows.map((r) => r.id) ?? []
+    expect(runningIds).not.toContain('d1')
+    // Read (the user opened it): Running while the subagents work.
+    const after = buildStatusList(proj, null, 'p1', lookupFromMap(status), '', fanoutOf('d1'))
+    expect(after.find((s) => s.kind === 'working')!.rows.map((r) => r.id)).toContain('d1')
+  })
+
+  it("shows no age for a row lifted to Running: its clock is its finished turn's", () => {
+    const sections = buildStatusList(proj, null, 'p1', lookupFromMap(status), '', fanoutOf('d1'))
+    const d1 = sections.find((s) => s.kind === 'working')!.rows.find((r) => r.id === 'd1')!
+    expect(d1.statusUpdatedAt).toBeUndefined()
+    expect(d1.statusClock).toBeUndefined()
+    // A session that is itself working keeps its own clock.
+    const w1 = sections.find((s) => s.kind === 'working')!.rows.find((r) => r.id === 'w1')!
+    expect(w1.statusUpdatedAt).toBe(400)
+  })
+
+  it('asks the lookup with the row project and its current agent session', () => {
+    const calls: [string, string, string | undefined][] = []
+    const withSession = { ...status, d1: { ...status.d1, sessionId: 'sess-d1' } }
+    buildStatusList(proj, null, 'p1', lookupFromMap(withSession), '', (p, n, sid) => {
+      calls.push([p, n, sid])
+      return false
+    })
+    expect(calls).toContainEqual(['p1', 'd1', 'sess-d1'])
+    expect(calls).toContainEqual(['p2', 'w1', undefined])
   })
 
   it('never lifts a parent that needs the user out of Need attention', () => {
-    const sections = buildStatusList(proj, null, 'p1', lookupFromMap(status), '', new Set(['a1']))
+    const sections = buildStatusList(proj, null, 'p1', lookupFromMap(status), '', fanoutOf('a1'))
     expect(sections.find((s) => s.kind === 'attention')!.rows.map((r) => r.id)).toContain('a1')
   })
 

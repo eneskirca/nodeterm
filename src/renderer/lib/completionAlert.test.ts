@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { fanoutStillWorking, parentsWithWorkingFanout } from './completionAlert'
+import {
+  fanoutStillWorking,
+  fanoutWorksFor,
+  parseWorkingFanoutSig,
+  workingFanoutSig
+} from './completionAlert'
 import { useAgentNodes } from '../state/agentNodes'
 import { WORKING_STALE_MS } from '@shared/agents/stale'
 
@@ -82,28 +87,50 @@ describe('the real store feeds it the shape it expects', () => {
   })
 })
 
-describe('parentsWithWorkingFanout — every parent the quiet gate would answer true for', () => {
-  it('names exactly the parents that hold a working card', () => {
-    const set = parentsWithWorkingFanout(
-      cards(
-        { parentNodeId: 'n1', state: 'working' },
-        { parentNodeId: 'n1', state: 'done' },
-        { parentNodeId: 'n2', state: 'done' },
-        { parentNodeId: 'n3', state: 'working' }
-      )
-    )
-    expect([...set].sort()).toEqual(['n1', 'n3'])
-  })
+describe('working fan-out for the sessions sidebar', () => {
+  const fanoutOf = (cs: { parentNodeId: string; state?: string; sessionId?: string }[]) =>
+    parseWorkingFanoutSig(workingFanoutSig(cs))
 
-  it('agrees with fanoutStillWorking for every parent, including a card with no state', () => {
+  it('agrees with fanoutStillWorking per parent when no session is known', () => {
     const cs = cards(
       { parentNodeId: 'n1', state: 'working' },
       { parentNodeId: 'n2' },
       { parentNodeId: 'n3', state: 'done' }
     )
-    const set = parentsWithWorkingFanout(cs)
+    const fanout = fanoutOf(cs)
     for (const id of ['n1', 'n2', 'n3', 'n4']) {
-      expect(set.has(id)).toBe(fanoutStillWorking(cs, id))
+      expect(fanoutWorksFor(fanout, id, undefined)).toBe(fanoutStillWorking(cs, id))
     }
+  })
+
+  it('counts only cards launched from the session running now', () => {
+    const fanout = fanoutOf([{ parentNodeId: 'n1', state: 'working', sessionId: 'old' }])
+    expect(fanoutWorksFor(fanout, 'n1', 'old')).toBe(true)
+    // A new CLI in the same pane (a missed SessionEnd): the old card is not its work.
+    expect(fanoutWorksFor(fanout, 'n1', 'new')).toBe(false)
+    // A card that recorded no session still counts, like fanoutStillWorking.
+    expect(fanoutWorksFor(fanoutOf([{ parentNodeId: 'n1', state: 'working' }]), 'n1', 'new')).toBe(true)
+  })
+
+  it('keeps its signature when a card finishes but the parent still has a working one', () => {
+    const before = workingFanoutSig([
+      { parentNodeId: 'n1', state: 'working', sessionId: 's' },
+      { parentNodeId: 'n1', state: 'working', sessionId: 's' }
+    ])
+    const after = workingFanoutSig([
+      { parentNodeId: 'n1', state: 'done', sessionId: 's' },
+      { parentNodeId: 'n1', state: 'working', sessionId: 's' }
+    ])
+    expect(after).toBe(before)
+    expect(workingFanoutSig([{ parentNodeId: 'n1', state: 'done' }])).toBe('')
+  })
+
+  it('reads the live card store, session included', () => {
+    useAgentNodes.setState({ byId: {} })
+    useAgentNodes.getState().start('c1', { parentNodeId: 'p', sessionId: 's1' })
+    const fanout = parseWorkingFanoutSig(workingFanoutSig(Object.values(useAgentNodes.getState().byId)))
+    expect(fanoutWorksFor(fanout, 'p', 's1')).toBe(true)
+    expect(fanoutWorksFor(fanout, 'p', 's2')).toBe(false)
+    useAgentNodes.setState({ byId: {} })
   })
 })
