@@ -30,6 +30,8 @@ import { useSettings } from '../state/settings'
 import { useAgentStatusLookup } from '../session/agent-status-lookup'
 import { isRemoteProjectId } from '../session/session'
 import { useSessionNaming } from '../state/sessionNaming'
+import { useAgentNodes } from '../state/agentNodes'
+import { parentsWithWorkingFanout } from '../lib/completionAlert'
 import { ProjectBranch } from './ProjectBranch'
 import { useDragAutoScroll } from '../lib/dragAutoScroll'
 
@@ -152,6 +154,14 @@ export function SessionsSidebar(props: SessionsSidebarProps): JSX.Element | null
   const projectIds = useMemo(() => projects.map((p) => p.id), [projects])
   const statusFor = useAgentStatusLookup(projectIds)
   const namingById = useSessionNaming((s) => s.byId)
+  // A session whose own turn ended while its background subagents still work reads Running, not
+  // Idle: its hook state alone says `done`. Same "positively working" rule as the completion alert's
+  // quiet gate, so the row and the chime agree on whether the fan-out is finished.
+  const subagentCards = useAgentNodes((s) => s.byId)
+  const workingFanout = useMemo(
+    () => parentsWithWorkingFanout(Object.values(subagentCards)),
+    [subagentCards]
+  )
 
   const [filter, setFilter] = useState('')
   const [statusNow, setStatusNow] = useState(() => Date.now())
@@ -190,17 +200,19 @@ export function SessionsSidebar(props: SessionsSidebarProps): JSX.Element | null
   // case), and the O(projects × nodes) rebuild re-ran on every agent hook event otherwise.
   const groups = useMemo(
     () =>
-      open ? buildSessionList(projects, liveActiveNodes, activeProjectId, statusFor, filter) : [],
-    [open, projects, liveActiveNodes, activeProjectId, statusFor, filter]
+      open
+        ? buildSessionList(projects, liveActiveNodes, activeProjectId, statusFor, filter, workingFanout)
+        : [],
+    [open, projects, liveActiveNodes, activeProjectId, statusFor, filter, workingFanout]
   )
   // Status-grouped sections (only computed in status mode — flattens all projects' sessions by
   // live agent status so attention floats to the top). Same inputs as `groups`.
   const statusSections = useMemo(
     () =>
       open && grouping === 'status'
-        ? buildStatusList(projects, liveActiveNodes, activeProjectId, statusFor, filter)
+        ? buildStatusList(projects, liveActiveNodes, activeProjectId, statusFor, filter, workingFanout)
         : [],
-    [open, grouping, projects, liveActiveNodes, activeProjectId, statusFor, filter]
+    [open, grouping, projects, liveActiveNodes, activeProjectId, statusFor, filter, workingFanout]
   )
   /**
    * The list came back with nothing in it — in EITHER grouping mode. "Nothing here" and "nothing

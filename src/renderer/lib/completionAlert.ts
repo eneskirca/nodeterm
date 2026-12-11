@@ -75,3 +75,19 @@ export function fanoutStillWorking(
   }
   return false
 }
+
+/**
+ * Every parent that `fanoutStillWorking` would answer `true` for, in one pass over the cards.
+ *
+ * The sessions sidebar reads it to keep a parent under Running while its background subagents work
+ * (its own turn has ended, so its hook state alone says `done`). Same rule as the quiet gate, for
+ * the same reason: only a card this store positively holds in `working` counts, and the 20-minute
+ * `sweepStaleWorking` decay bounds a card whose end never arrives.
+ */
+export function parentsWithWorkingFanout(cards: Iterable<FanoutCard>): Set<string> {
+  const parents = new Set<string>()
+  for (const c of cards) {
+    if (c.state === 'working') parents.add(c.parentNodeId)
+  }
+  return parents
+}

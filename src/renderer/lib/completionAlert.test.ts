@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { fanoutStillWorking } from './completionAlert'
+import { fanoutStillWorking, parentsWithWorkingFanout } from './completionAlert'
 import { useAgentNodes } from '../state/agentNodes'
 import { WORKING_STALE_MS } from '@shared/agents/stale'
 
@@ -79,5 +79,31 @@ describe('the real store feeds it the shape it expects', () => {
     useAgentNodes.getState().sweepStaleWorking(startedAt + WORKING_STALE_MS + 1)
     expect(fanoutStillWorking(values(), P)).toBe(false)
     reset()
+  })
+})
+
+describe('parentsWithWorkingFanout — every parent the quiet gate would answer true for', () => {
+  it('names exactly the parents that hold a working card', () => {
+    const set = parentsWithWorkingFanout(
+      cards(
+        { parentNodeId: 'n1', state: 'working' },
+        { parentNodeId: 'n1', state: 'done' },
+        { parentNodeId: 'n2', state: 'done' },
+        { parentNodeId: 'n3', state: 'working' }
+      )
+    )
+    expect([...set].sort()).toEqual(['n1', 'n3'])
+  })
+
+  it('agrees with fanoutStillWorking for every parent, including a card with no state', () => {
+    const cs = cards(
+      { parentNodeId: 'n1', state: 'working' },
+      { parentNodeId: 'n2' },
+      { parentNodeId: 'n3', state: 'done' }
+    )
+    const set = parentsWithWorkingFanout(cs)
+    for (const id of ['n1', 'n2', 'n3', 'n4']) {
+      expect(set.has(id)).toBe(fanoutStillWorking(cs, id))
+    }
   })
 })

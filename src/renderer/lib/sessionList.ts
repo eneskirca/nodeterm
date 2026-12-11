@@ -219,7 +219,16 @@ export function groupSignalCounts(group: GroupBucket): SignalCounts {
   return signalCounts(groupSessionRows(group))
 }
 
-export function sessionStatusKind(state: AgentNodeStatus['state']): StatusKind {
+/**
+ * `fanoutWorking`: this session has a background subagent card still in `working`
+ * (`parentsWithWorkingFanout`). Claude ends the parent's turn while its async subagents run, so its
+ * own state reads `done` (or nothing, after a reload) although work is still going on. Such a
+ * session is Running. A question or approval (`waiting` / `blocked`) still wins: the user must act.
+ */
+export function sessionStatusKind(
+  state: AgentNodeStatus['state'],
+  fanoutWorking = false
+): StatusKind {
   switch (state) {
     case 'working':
       return 'working'
@@ -227,13 +236,14 @@ export function sessionStatusKind(state: AgentNodeStatus['state']): StatusKind {
     case 'blocked':
       return 'attention'
     case 'done':
+      if (fanoutWorking) return 'working'
       // A finished turn is NOT an attention signal: the `unread` mark already carries "there is
       // something new for you here" (see SessionRow), and escalating every completed turn to the
       // red attention bell + project badge double-counts that. `done` is its own status — a
       // finished check in project mode, its own section in status mode.
       return 'done'
     default:
-      return 'unknown'
+      return fanoutWorking ? 'working' : 'unknown'
   }
 }
 
@@ -371,11 +381,12 @@ function statusClockOf(
 function toRow(
   n: SessionNodeInput,
   status: AgentNodeStatus | undefined,
-  project?: Pick<ProjectInput, 'id' | 'name' | 'color' | 'icon'>
+  project?: Pick<ProjectInput, 'id' | 'name' | 'color' | 'icon'>,
+  fanoutWorking = false
 ): SessionRowVM {
   // Workflow state and read state are deliberately independent. `done` means the agent finished a
   // turn and is waiting for a new user prompt; `unread` only controls notification/read affordances.
-  const statusKind = sessionStatusKind(status?.state)
+  const statusKind = sessionStatusKind(status?.state, fanoutWorking)
   return {
     id: n.id,
     title: n.title,
@@ -442,12 +453,16 @@ function projectsMatchingNeedle(projects: ProjectInput[], needle: string): Set<s
   return ids
 }
 
+const NO_WORKING_FANOUT: ReadonlySet<string> = new Set()
+
 export function buildSessionList(
   projects: ProjectInput[],
   liveActiveNodes: SessionNodeInput[] | null,
   activeProjectId: string,
   statusFor: AgentStatusLookup,
-  filter: string
+  filter: string,
+  /** Node ids with a background subagent still working (`parentsWithWorkingFanout`). */
+  workingFanout: ReadonlySet<string> = NO_WORKING_FANOUT
 ): SessionGroup[] {
   const needle = filter.trim().toLowerCase()
   const nameMatched = projectsMatchingNeedle(projects, needle)
@@ -490,7 +505,7 @@ export function buildSessionList(
     const buildBucket = (gn: SessionNodeInput): GroupBucket | null => {
       const sessions = terminals
         .filter((n) => n.parentId === gn.id)
-        .map((n) => toRow(n, statusFor(p.id, n.id)))
+        .map((n) => toRow(n, statusFor(p.id, n.id), undefined, workingFanout.has(n.id)))
         .filter(keep)
       const children = (childGroups.get(gn.id) ?? [])
         .map(buildBucket)
@@ -511,7 +526,7 @@ export function buildSessionList(
 
     const ungrouped = terminals
       .filter((n) => !n.parentId || !groupById.has(n.parentId))
-      .map((n) => toRow(n, statusFor(p.id, n.id)))
+      .map((n) => toRow(n, statusFor(p.id, n.id), undefined, workingFanout.has(n.id)))
       .filter(keep)
 
     return {
@@ -562,7 +577,9 @@ export function buildStatusList(
   liveActiveNodes: SessionNodeInput[] | null,
   activeProjectId: string,
   statusFor: AgentStatusLookup,
-  filter: string
+  filter: string,
+  /** Node ids with a background subagent still working (`parentsWithWorkingFanout`). */
+  workingFanout: ReadonlySet<string> = NO_WORKING_FANOUT
 ): StatusSection[] {
   const needle = filter.trim().toLowerCase()
   // Status mode drops project walls, so #543's rule is applied PER ROW instead of per group:
@@ -609,7 +626,7 @@ export function buildStatusList(
       const node = isActive && liveById.has(n.id) ? liveById.get(n.id)! : n
       if (seen.has(node.id)) continue
       seen.add(node.id)
-      const row = toRow(node, statusFor(p.id, node.id), p)
+      const row = toRow(node, statusFor(p.id, node.id), p, workingFanout.has(node.id))
       if (keep(row, p.id)) tagged.push({ row, pidx })
     }
   })
@@ -623,7 +640,7 @@ export function buildStatusList(
       for (const n of liveActiveNodes) {
         if (n.kind !== 'terminal' || seen.has(n.id) || ownerById.has(n.id)) continue
         seen.add(n.id)
-        const row = toRow(n, statusFor(active.id, n.id), active)
+        const row = toRow(n, statusFor(active.id, n.id), active, workingFanout.has(n.id))
         if (keep(row, active.id)) tagged.push({ row, pidx: activePidx })
       }
     }
