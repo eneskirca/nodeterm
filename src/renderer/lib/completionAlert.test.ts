@@ -3,7 +3,8 @@ import {
   fanoutStillWorking,
   fanoutWorksFor,
   parseWorkingFanoutSig,
-  workingFanoutSig
+  workingFanoutSig,
+  workingFanoutSigOf
 } from './completionAlert'
 import { useAgentNodes } from '../state/agentNodes'
 import { WORKING_STALE_MS } from '@shared/agents/stale'
@@ -123,6 +124,14 @@ describe('working fan-out for the sessions sidebar', () => {
     ])
     expect(after).toBe(before)
     expect(workingFanoutSig([{ parentNodeId: 'n1', state: 'done' }])).toBe('')
+  })
+
+  it('computes the signature once per card map', () => {
+    const byId = { c1: { parentNodeId: 'n1', state: 'working', sessionId: 's' } }
+    const first = workingFanoutSigOf(byId)
+    byId.c1.state = 'done' // the store never does this; it proves the second read is cached
+    expect(workingFanoutSigOf(byId)).toBe(first)
+    expect(workingFanoutSigOf({ ...byId })).toBe('')
   })
 
   it('reads the live card store, session included', () => {

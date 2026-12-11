@@ -98,6 +98,22 @@ export function workingFanoutSig(cards: Iterable<FanoutCard>): string {
   return [...lines].sort().join('\n')
 }
 
+const sigByCards = new WeakMap<object, string>()
+
+/**
+ * `workingFanoutSig` of a card map, computed once per map. The store replaces `byId` only when a
+ * card changes; a subagent's streamed output updates other fields, so a selector over this does no
+ * work per output chunk.
+ */
+export function workingFanoutSigOf(byId: Record<string, FanoutCard>): string {
+  let sig = sigByCards.get(byId)
+  if (sig === undefined) {
+    sig = workingFanoutSig(Object.values(byId))
+    sigByCards.set(byId, sig)
+  }
+  return sig
+}
+
 /** Parent node id → the sessions its working cards were launched from ('' = not recorded). */
 export type WorkingFanout = ReadonlyMap<string, ReadonlySet<string>>
 
