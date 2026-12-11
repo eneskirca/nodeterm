@@ -19,6 +19,8 @@ import {
   type SessionGroup
 } from './sessionList'
 import type { AgentNodeStatus } from '../state/agentStatus'
+import { useAgentNodes } from '../state/agentNodes'
+import { fanoutWorksFor, parseWorkingFanoutSig, workingFanoutSigOf } from './completionAlert'
 import type { AgentStatusLookup } from '../session/agent-status-lookup'
 
 // The builders ask a per-PROJECT lookup (a node id can be in two projects that read different
@@ -836,5 +838,28 @@ describe('a node id shared by two projects (bug D)', () => {
     // projects, so the closed SSH project is not in it).
     const working = buildStatusList([team], null, TEAM, lookup, '').find((s) => s.kind === 'working')!
     expect(working.rows.map((r) => [r.projectId, r.id])).toEqual([[TEAM, NODE]])
+  })
+})
+
+describe('the sidebar chain: card store → signature → lookup → status list', () => {
+  it('goes Idle → Running when a subagent starts and back to Idle when the last one ends', () => {
+    useAgentNodes.setState({ byId: {} })
+    const proj: ProjectInput[] = [{ id: 'p1', name: 'Alpha', color: '#111', nodes: [node('n1')] }]
+    const st = lookupFromMap({ n1: { unread: false, state: 'done', sessionId: 's1', lastEventAt: 1 } })
+    // What SessionsSidebar does: a signature of the live card map, parsed into the lookup.
+    const sectionOf = (): string | undefined => {
+      const fanout = parseWorkingFanoutSig(workingFanoutSigOf(useAgentNodes.getState().byId))
+      const sections = buildStatusList(proj, null, 'p1', st, '', (_p, n, sid) => fanoutWorksFor(fanout, n, sid))
+      return sections.find((sec) => sec.rows.some((r) => r.id === 'n1'))?.kind
+    }
+    expect(sectionOf()).toBe('idle')
+    useAgentNodes.getState().start('c1', { parentNodeId: 'n1', sessionId: 's1' })
+    useAgentNodes.getState().start('c2', { parentNodeId: 'n1', sessionId: 's1' })
+    expect(sectionOf()).toBe('working')
+    useAgentNodes.getState().finish('c1', {})
+    expect(sectionOf()).toBe('working')
+    useAgentNodes.getState().finish('c2', {})
+    expect(sectionOf()).toBe('idle')
+    useAgentNodes.setState({ byId: {} })
   })
 })
