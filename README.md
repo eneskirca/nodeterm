@@ -225,7 +225,9 @@ detects your platform. Everything is also listed at
   | `.rpm` | `node-terminal-<version>.x86_64.rpm` | `node-terminal-<version>.aarch64.rpm` |
 
   arm64 needs a 64-bit OS. 32-bit ARM is not supported. CI builds and tests the arm64
-  packages. They were not tested on physical ARM hardware.
+  packages. The AppImage was run on one physical arm64 machine (Apple M2 Pro, Arch Linux ARM).
+  The `.deb` and `.rpm` were not installed on physical ARM hardware, and no package was run on
+  a Raspberry Pi.
 - **Windows (x64) — beta** — `nodeterm-Setup-<version>.exe` (per-user installer) or a
   portable `-win.zip`. Early support, so know what you are getting: the installer is
   **unsigned** (SmartScreen will ask — *More info → Run anyway*), **updates are manual**
