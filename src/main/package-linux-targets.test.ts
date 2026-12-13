@@ -16,9 +16,9 @@ describe('package.json build.linux', () => {
   const build = JSON.parse(fs.readFileSync(PKG, 'utf8')).build
   const targets: unknown[] = build.linux.target
 
-  it('lists AppImage first, then deb and rpm', () => {
+  it('lists AppImage first, then deb, rpm and pacman', () => {
     // The first target is the one the update feed names. Only the AppImage can install an update.
-    expect(targets).toEqual(['AppImage', 'deb', 'rpm'])
+    expect(targets).toEqual(['AppImage', 'deb', 'rpm', 'pacman'])
   })
 
   it('lists no arch on a target', () => {
@@ -30,6 +30,17 @@ describe('package.json build.linux', () => {
     // without ${arch} makes the two architectures write the same file name.
     expect(build.artifactName).toBeUndefined()
     expect(build.linux.artifactName).toBeUndefined()
-    for (const key of ['appImage', 'deb', 'rpm']) expect(build[key]?.artifactName).toBeUndefined()
+    for (const key of ['appImage', 'deb', 'rpm', 'pacman']) {
+      expect(build[key]?.artifactName).toBeUndefined()
+    }
+  })
+
+  it('names pacman dependencies that the Arch repositories have', () => {
+    // The electron-builder default list names http-parser and libappindicator-gtk3. Arch has
+    // neither package, so pacman refuses to install a package that depends on them.
+    const depends: string[] = build.pacman.depends
+    expect(depends).not.toContain('http-parser')
+    expect(depends).not.toContain('libappindicator-gtk3')
+    for (const dep of ['gtk3', 'nss', 'alsa-lib', 'libxss', 'libxtst']) expect(depends).toContain(dep)
   })
 })
