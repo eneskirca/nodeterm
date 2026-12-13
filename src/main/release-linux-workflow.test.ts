@@ -47,7 +47,9 @@ describe('release.yml release-linux', () => {
       feed: 'latest-linux.yml',
       appimage: 'nodeterm-VERSION.AppImage',
       deb: 'node-terminal_VERSION_amd64.deb',
-      rpm: 'node-terminal-VERSION.x86_64.rpm'
+      rpm: 'node-terminal-VERSION.x86_64.rpm',
+      // The pacman pattern has no arch for x64 (FpmTarget, `${name}-${version}-${arch}.${ext}`).
+      pacman: 'node-terminal-VERSION.pacman'
     })
   })
 
@@ -59,7 +61,8 @@ describe('release.yml release-linux', () => {
       feed: 'latest-linux-arm64.yml',
       appimage: 'nodeterm-VERSION-arm64.AppImage',
       deb: 'node-terminal_VERSION_arm64.deb',
-      rpm: 'node-terminal-VERSION.aarch64.rpm'
+      rpm: 'node-terminal-VERSION.aarch64.rpm',
+      pacman: 'node-terminal-VERSION-aarch64.pacman'
     })
     expect(job).toContain('runs-on: ${{ matrix.runner }}')
   })
@@ -73,7 +76,7 @@ describe('release.yml release-linux', () => {
 
   it('fails the leg when an expected file is missing', () => {
     expect(job).toContain(
-      'for f in "${{ matrix.appimage }}" "${{ matrix.deb }}" "${{ matrix.rpm }}" "${{ matrix.feed }}"; do'
+      'for f in "${{ matrix.appimage }}" "${{ matrix.deb }}" "${{ matrix.rpm }}" "${{ matrix.pacman }}" "${{ matrix.feed }}"; do'
     )
     expect(job).toContain('test -f "$f"')
   })
@@ -81,11 +84,22 @@ describe('release.yml release-linux', () => {
   it('uploads only the feed file of its own leg', () => {
     const upload = job.split('\n').find((l) => l.includes('gh release upload'))
     expect(upload).toBeDefined()
-    expect(upload).toContain('dist/*.AppImage dist/*.deb dist/*.rpm "dist/${{ matrix.feed }}"')
+    expect(upload).toContain(
+      'dist/*.AppImage dist/*.deb dist/*.rpm dist/*.pacman "dist/${{ matrix.feed }}"'
+    )
     expect(upload).toContain('--clobber')
     // A broad glob lets one leg replace the feed file of the other.
     expect(job).not.toContain('dist/*.yml')
     expect(job).not.toContain('softprops')
+  })
+
+  it('installs the tools the rpm and pacman targets run', () => {
+    // electron-builder bundles fpm. fpm runs the system rpmbuild for rpm and bsdtar for pacman.
+    const install = job.split('\n').find((l) => l.includes('apt-get install'))
+    expect(install).toBeDefined()
+    expect(install).toMatch(/\brpm\b/)
+    expect(install).toMatch(/\blibarchive-tools\b/)
+    expect(job.indexOf('apt-get install')).toBeLessThan(job.indexOf('npx electron-builder'))
   })
 
   it('one failed leg does not cancel the other', () => {

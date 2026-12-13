@@ -71,7 +71,8 @@
       "target": [
         "AppImage",
         "deb",
-        "rpm"
+        "rpm",
+        "pacman"
       ],
       "category": "Development",
       "icon": "build/icons",
@@ -81,6 +82,20 @@
         }
       },
       "maintainer": "enes <eneskirca@gmail.com>"
+    },
+    "pacman": {
+      "depends": [
+        "alsa-lib",
+        "at-spi2-core",
+        "gtk3",
+        "libnotify",
+        "libsecret",
+        "libxss",
+        "libxtst",
+        "nss",
+        "util-linux-libs",
+        "xdg-utils"
+      ]
     },
     "mac": {
       "category": "public.app-category.developer-tools",

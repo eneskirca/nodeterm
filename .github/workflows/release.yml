@@ -187,12 +187,14 @@ jobs:
             appimage: nodeterm-VERSION.AppImage
             deb: node-terminal_VERSION_amd64.deb
             rpm: node-terminal-VERSION.x86_64.rpm
+            pacman: node-terminal-VERSION.pacman
           - arch: arm64
             runner: ubuntu-24.04-arm
             feed: latest-linux-arm64.yml
             appimage: nodeterm-VERSION-arm64.AppImage
             deb: node-terminal_VERSION_arm64.deb
             rpm: node-terminal-VERSION.aarch64.rpm
+            pacman: node-terminal-VERSION-aarch64.pacman
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
@@ -209,8 +211,9 @@ jobs:
       # electron-builder ships its own fpm, but the rpm target shells out to the system
       # rpmbuild ("Need executable 'rpmbuild' to convert dir to rpm"). Installed explicitly
       # rather than relying on whatever the runner image happens to carry.
-      - name: Install rpmbuild
-        run: sudo apt-get update && sudo apt-get install -y rpm
+      # rpm: the rpm target runs the system rpmbuild. libarchive-tools: the pacman target runs bsdtar.
+      - name: Install rpmbuild and bsdtar
+        run: sudo apt-get update && sudo apt-get install -y rpm libarchive-tools
 
       - name: Install dependencies
         run: npm ci
@@ -231,7 +234,7 @@ jobs:
         run: |
           ls -la dist
           version=$(node -p "require('./package.json').version")
-          for f in "${{ matrix.appimage }}" "${{ matrix.deb }}" "${{ matrix.rpm }}" "${{ matrix.feed }}"; do
+          for f in "${{ matrix.appimage }}" "${{ matrix.deb }}" "${{ matrix.rpm }}" "${{ matrix.pacman }}" "${{ matrix.feed }}"; do
             f="dist/${f/VERSION/$version}"
             test -f "$f" || { echo "::error::$f missing"; exit 1; }
           done
@@ -248,7 +251,7 @@ jobs:
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "$tag" --verify-tag --prerelease --notes "" || true
           n=1
-          until gh release upload "$tag" dist/*.AppImage dist/*.deb dist/*.rpm "dist/${{ matrix.feed }}" --clobber --repo "$GITHUB_REPOSITORY"; do
+          until gh release upload "$tag" dist/*.AppImage dist/*.deb dist/*.rpm dist/*.pacman "dist/${{ matrix.feed }}" --clobber --repo "$GITHUB_REPOSITORY"; do
             if [ "$n" -ge 5 ]; then
               echo "::error::asset upload failed after $n attempts"
               exit 1
