@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
+import os from 'os'
 import {
   AGY_USAGE_ARGS,
+  agyLogSink,
   agyUsageEnv,
   fetchAntigravityUsage,
   groupLabel,
@@ -160,6 +162,26 @@ describe('fetchAntigravityUsage', () => {
     expect(seen).toContain('--log-file')
     expect(usage).toMatchObject({ provider: 'antigravity', status: 'ok', account: null })
     expect(usage.limits).toHaveLength(2)
+  })
+
+  it('sends the log to NUL on Windows, never to os.devNull (\\\\.\\nul)', async () => {
+    // Measured (Windows 11, agy 1.5.30): with `\\.\nul` agy fails to mkdir a log directory and
+    // prints its whole start-up log on stderr; `NUL` gives the same JSON with an empty stderr.
+    let seen: string[] = []
+    await fetchAntigravityUsage({
+      findAgy: () => 'C:\\Users\\me\\AppData\\Local\\agy\\bin\\agy.exe',
+      platform: 'win32',
+      run: async (exe, args) => {
+        seen = [exe, ...args]
+        return ok(JSON.stringify(MEASURED))
+      }
+    })
+    const at = seen.indexOf('--log-file')
+    expect(at).toBeGreaterThan(-1)
+    expect(seen[at + 1]).toBe('NUL')
+    expect(agyLogSink('win32')).toBe('NUL')
+    expect(agyLogSink('darwin')).toBe(os.devNull)
+    expect(agyLogSink('linux')).toBe(os.devNull)
   })
 
   it('hides the row when agy is not installed, without running anything', async () => {

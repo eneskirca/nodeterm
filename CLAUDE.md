@@ -6991,10 +6991,13 @@ bridges enter live state only via `appendBridgeEdges`) and the server
   an Antigravity-only account. The reader runs `agy -p /usage --output-format json`, which agy
   answers without a turn, quota spend or saved conversation (measured on 1.5.20: ~1.5 s, a weekly
   and a 5-hour bucket per model group, an untouched bucket's reset at the Unix epoch = no reset).
-  **`--log-file <devnull>` is load-bearing**: each agy run writes a new `cli-<ts>.log` and agy keeps
-  only ~30, so a 15-minute poll would push the user's own session logs out within a day. Not
-  installed / spawn refused / exit 2 (API-key mode) / signed out ⇒ `unavailable`; timeout or an
-  unrecognised answer ⇒ `error` (the service keeps the last good numbers). Group names are Google's
+  **`--log-file <null device>` is load-bearing**: each agy run writes a new `cli-<ts>.log` and agy
+  keeps only ~30, so usage reads would push the user's own session logs out (read on demand under
+  the 5-minute debounce, never polled). On Windows it is `NUL`, never `os.devNull` (`\\.\nul`): agy
+  then fails to make a log dir and dumps its start-up log on stderr, where the signed-out check
+  would read it (`agyLogSink`). Not installed / spawn refused / exit 2 (API-key mode) / signed out ⇒
+  `unavailable`; timeout or an unrecognised answer ⇒ `error`, and the service keeps the last good
+  numbers (`HOLDS_LAST_GOOD`, the same hold Codex rows get). Group names are Google's
   text and are reduced to one short line. Third-party buckets (`3p-*` ids, the "Claude and GPT
   models" group) are dropped: only Antigravity's own Gemini quota is shown. Local only; Server Edition reads the host's own agy.
   Service tests that mock `child_process` must also mock this reader.

@@ -11,8 +11,9 @@
 // Asking the CLI keeps every credential decision with it: it reads its own keyring entry (no
 // Keychain prompt for us), it refreshes an expired token itself, and it knows which account mode
 // (personal, enterprise, API key) applies. The cost is one process start per read — measured
-// 1.4–1.8 s wall, ~0.3 s CPU on an M-series Mac with agy 1.5.20 — on the usage service's own
-// 15-minute poll, never more often than its 5-minute debounce.
+// 1.4–1.8 s wall, ~0.3 s CPU on an M-series Mac with agy 1.5.20. Nothing polls it: the usage
+// service asks the non-Claude providers on demand (on mount, when the popover opens or closes),
+// under its 5-minute debounce, and a forced refresh (⟳) bypasses that debounce.
 //
 // MEASURED shape (agy 1.5.20, personal account, 2026-11-29; fixture in antigravity-usage.test.ts):
 //
@@ -23,9 +24,13 @@
 //     {"name":"Claude and GPT models","buckets":[ … "reset_time":"1970-01-01T00:00:00Z" … ]}]}}}
 //
 // Three rules:
-//   * `--log-file <devnull>`: every agy run writes a new `cli-<timestamp>.log` and agy keeps only
-//     the newest ~30, so a poll every 15 minutes would push the user's own session logs out within
-//     a day. Measured: with the override the log directory and its `cli.log` link are untouched.
+//   * `--log-file <null device>`: every agy run writes a new `cli-<timestamp>.log` and agy keeps
+//     only the newest ~30, so reading usage would push the user's own session logs out. Measured:
+//     with the override the log directory and its `cli.log` link are untouched. On Windows the
+//     null device must be spelled `NUL`, NOT Node's `os.devNull` (`\\.\nul`): agy tries to
+//     `mkdir` the parent of `\\.\nul`, fails, and dumps its whole start-up log (~15 KB) on stderr
+//     (measured, Windows 11, agy 1.5.30) — where NO_ACCOUNT_RE would then read a failed read as
+//     "signed out". `NUL` gave the same JSON with an empty stderr (`agyLogSink`).
 //   * The model-group names are text from Google's response, so they are reduced to one short
 //     plain line before they become a label.
 //   * A bucket nobody has touched reports a reset time of the Unix epoch; that is "no reset
@@ -199,6 +204,15 @@ const defaultRunner: AgyRunner = (executable, args) =>
 /** Wording agy uses when there is no account quota to read: signed out, or an API key. */
 const NO_ACCOUNT_RE = /not logged in|sign in|log in|login|GEMINI_API_KEY|api key/i
 
+/**
+ * Where agy's log goes: the platform's null device, spelled the way agy (a Go binary) accepts it.
+ * On Windows that is `NUL`; `os.devNull` (`\\.\nul`) makes agy fail to create a log directory
+ * and print its whole start-up log on stderr instead (see the module comment).
+ */
+export function agyLogSink(platform: NodeJS.Platform = process.platform): string {
+  return platform === 'win32' ? 'NUL' : os.devNull
+}
+
 export interface AntigravityUsageDeps {
   findAgy?: () => string | null
   run?: AgyRunner
@@ -217,7 +231,8 @@ export async function fetchAntigravityUsage(deps: AntigravityUsageDeps = {}): Pr
   try {
     const agy = (deps.findAgy ?? findAgy)()
     if (!agy) return snapshot([], 'unavailable')
-    const inv = directExecutableInvocation(agy, AGY_USAGE_ARGS(deps.logFile ?? os.devNull), {
+    const logFile = deps.logFile ?? agyLogSink(deps.platform ?? process.platform)
+    const inv = directExecutableInvocation(agy, AGY_USAGE_ARGS(logFile), {
       platform: deps.platform
     })
     if (!inv) return snapshot([], 'unavailable')
