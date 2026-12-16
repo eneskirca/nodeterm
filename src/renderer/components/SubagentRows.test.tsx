@@ -10,8 +10,9 @@ import { act, Profiler } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { NodeTerminalApi, Project } from '@shared/types'
-import { SubagentRows } from './SubagentRows'
+import { SIDEBAR_FOLD_ABOVE, SubagentRows } from './SubagentRows'
 import { useAgentNodes } from '../state/agentNodes'
+import { useSubagentFold } from '../state/subagentFold'
 import { SessionsSidebar, type SessionsSidebarProps } from './SessionsSidebar'
 import { useProjects } from '../state/projects'
 import { useSettings } from '../state/settings'
@@ -35,6 +36,8 @@ afterEach(async () => {
   await act(async () => root.unmount())
   host.remove()
   for (const p of ['p1', 'p2', 'n-agent', 'n-plain']) useAgentNodes.getState().clearForParent(p)
+  // A fold choice is kept per node for the app run; a test must not hand one to the next.
+  useSubagentFold.setState({ choice: {} })
 })
 
 describe('SubagentRows', () => {
@@ -162,6 +165,248 @@ describe('SubagentRows', () => {
     expect(host.querySelector('.card-subagents__count')!.textContent).toBe('1 working · 2 done')
     await act(async () => header.click())
     expect(host.querySelectorAll('.subagent-row')).toHaveLength(3)
+  })
+})
+
+// Issue #1479: an orchestrator's list grew by a row per call, until the card modal's terminal had no
+// height left and one session's rows filled the sidebar. What jsdom can hold is the STRUCTURE (the
+// rows sit in a capped list under a row that folds it), each surface's default, and the rules in
+// the stylesheet that bound it. The heights themselves were measured in a real browser engine; the
+// numbers are in the pull request that added these tests.
+describe('a long subagent list stays bounded (issue #1479)', () => {
+  /** `total` cards under `parent`, started in order; the LAST `working` stay working. */
+  function fanOut(parent: string, total: number, working: number): void {
+    for (let i = 0; i < total; i++) start(`${parent}-${i}`, parent, 'Explore', `Task ${i + 1}`, i + 1)
+    for (let i = 0; i < total - working; i++) useAgentNodes.getState().finish(`${parent}-${i}`, {})
+  }
+  const header = (sel: string): HTMLButtonElement => host.querySelector<HTMLButtonElement>(sel)!
+
+  describe("the card modal's list", () => {
+    it('opens folded when nothing is working, and open when something is', async () => {
+      fanOut('p1', 30, 0)
+      await act(async () => root.render(<SubagentRows parentNodeId="p1" variant="list" />))
+      expect(header('.card-subagents__header').getAttribute('aria-expanded')).toBe('false')
+      expect(host.querySelector('.card-subagents__list')).toBeNull()
+      expect(host.querySelectorAll('.subagent-row')).toHaveLength(0)
+      // The heading still says what is in it.
+      expect(host.querySelector('.card-subagents__count')!.textContent).toBe('30 done')
+
+      // Another card's list, on the same mounted component: its own default, not the last one's.
+      fanOut('p2', 30, 6)
+      await act(async () => root.render(<SubagentRows parentNodeId="p2" variant="list" />))
+      expect(header('.card-subagents__header').getAttribute('aria-expanded')).toBe('true')
+      expect(host.querySelectorAll('.card-subagents__list .subagent-row')).toHaveLength(30)
+      expect(host.querySelector('.card-subagents__count')!.textContent).toBe('6 working · 24 done')
+    })
+
+    it('is decided when the card opens and does not follow the state after that', async () => {
+      // Every change of this section's height resizes the live terminal under it.
+      fanOut('p1', 3, 1)
+      await act(async () => root.render(<SubagentRows parentNodeId="p1" variant="list" />))
+      expect(header('.card-subagents__header').getAttribute('aria-expanded')).toBe('true')
+      await act(async () => useAgentNodes.getState().finish('p1-2', {}))
+      expect(host.querySelector('.card-subagents__count')!.textContent).toBe('3 done')
+      expect(header('.card-subagents__header').getAttribute('aria-expanded')).toBe('true')
+
+      // …and a list that opened folded stays folded when a subagent starts.
+      fanOut('p2', 3, 0)
+      await act(async () => root.render(<SubagentRows parentNodeId="p2" variant="list" />))
+      expect(header('.card-subagents__header').getAttribute('aria-expanded')).toBe('false')
+      await act(async () => start('p2-new', 'p2', 'Plan', 'A new one', 99))
+      expect(host.querySelector('.card-subagents__count')!.textContent).toBe('1 working · 3 done')
+      expect(header('.card-subagents__header').getAttribute('aria-expanded')).toBe('false')
+    })
+
+    it("keeps the person's click for that node: across the card closing, and apart from the sidebar's", async () => {
+      fanOut('p1', 8, 2)
+      await act(async () => root.render(<SubagentRows parentNodeId="p1" variant="list" />))
+      await act(async () => header('.card-subagents__header').click())
+      expect(header('.card-subagents__header').getAttribute('aria-expanded')).toBe('false')
+      // The card closes and opens again: still folded, though two are working.
+      await act(async () => root.render(null))
+      await act(async () => root.render(<SubagentRows parentNodeId="p1" variant="list" />))
+      expect(header('.card-subagents__header').getAttribute('aria-expanded')).toBe('false')
+      // The sidebar's rows for the same node were not touched by it…
+      await act(async () => root.render(<SubagentRows parentNodeId="p1" />))
+      expect(header('.ss-subagents__header').getAttribute('aria-expanded')).toBe('true')
+      // …nor was another node's list.
+      fanOut('p2', 8, 2)
+      await act(async () => root.render(<SubagentRows parentNodeId="p2" variant="list" />))
+      expect(header('.card-subagents__header').getAttribute('aria-expanded')).toBe('true')
+    })
+
+    it('"Clear finished" takes the finished cards, and leaves the working ones and an open one', async () => {
+      fanOut('p1', 6, 2)
+      useAgentNodes.getState().toggleExpanded('p1-0') // the person is reading this finished one
+      await act(async () => root.render(<SubagentRows parentNodeId="p1" variant="list" />))
+      const clear = host.querySelector<HTMLButtonElement>('.card-subagents__clear')!
+      expect(clear.textContent).toBe('Clear finished')
+      // Beside the fold row's button, never inside it (a button in a button is not a control).
+      expect(clear.closest('.card-subagents__header')).toBeNull()
+      await act(async () => clear.click())
+      expect(Object.keys(useAgentNodes.getState().byId).sort()).toEqual(['p1-0', 'p1-4', 'p1-5'])
+      expect(host.querySelectorAll('.subagent-row')).toHaveLength(3)
+      expect(host.querySelector('.card-subagents__count')!.textContent).toBe('2 working · 1 done')
+      // The click did not fold the list…
+      expect(header('.card-subagents__header').getAttribute('aria-expanded')).toBe('true')
+      // …and with only a pinned card left there is nothing it could take, so it is not offered.
+      expect(host.querySelector('.card-subagents__clear')).toBeNull()
+      useAgentNodes.getState().toggleExpanded('p1-0')
+    })
+
+    it('offers no "Clear finished" while every subagent is still working', async () => {
+      fanOut('p1', 3, 3)
+      await act(async () => root.render(<SubagentRows parentNodeId="p1" variant="list" />))
+      expect(host.querySelector('.card-subagents__clear')).toBeNull()
+    })
+  })
+
+  describe("the sidebar's rows", () => {
+    it(`draws up to ${SIDEBAR_FOLD_ABOVE} rows as it always did: no fold row, no inner list`, async () => {
+      fanOut('p1', SIDEBAR_FOLD_ABOVE, 0)
+      await act(async () => root.render(<SubagentRows parentNodeId="p1" />))
+      expect(host.querySelector('.ss-subagents__header')).toBeNull()
+      expect(host.querySelector('.ss-subagents__list')).toBeNull()
+      // All finished, and still listed: a short list does not fold.
+      expect([...host.querySelector('.ss-subagents')!.children].map((c) => c.className)).toEqual(
+        Array.from({ length: SIDEBAR_FOLD_ABOVE }, () => 'subagent-row subagent-row--done')
+      )
+    })
+
+    it('puts a longer list in the capped list, under a summary row in the board chip\'s words', async () => {
+      fanOut('p1', 30, 6)
+      await act(async () => root.render(<SubagentRows parentNodeId="p1" />))
+      const block = host.querySelector('.ss-subagents')!
+      expect(block.getAttribute('role')).toBe('group')
+      expect(header('.ss-subagents__header').getAttribute('aria-expanded')).toBe('true')
+      expect(host.querySelector('.ss-subagents__count')!.textContent).toBe('30 subagents · 6 working')
+      expect(host.querySelector('.ss-subagents__working')!.textContent).toBe('6 working')
+      // Every row is in the list that scrolls; none sits beside it, where it would add height.
+      expect(host.querySelectorAll('.ss-subagents__list > .subagent-row')).toHaveLength(30)
+      expect(host.querySelectorAll('.subagent-row')).toHaveLength(30)
+      expect([...block.children].map((c) => c.className)).toEqual(['ss-subagents__header', 'ss-subagents__list'])
+    })
+
+    it('folds a long list once nothing in it is working, and opens it when one starts', async () => {
+      fanOut('p1', 12, 1)
+      await act(async () => root.render(<SubagentRows parentNodeId="p1" />))
+      expect(host.querySelectorAll('.subagent-row')).toHaveLength(12)
+      await act(async () => useAgentNodes.getState().finish('p1-11', {}))
+      expect(header('.ss-subagents__header').getAttribute('aria-expanded')).toBe('false')
+      expect(host.querySelectorAll('.subagent-row')).toHaveLength(0)
+      // One line is left, and it carries no "working".
+      expect(host.querySelector('.ss-subagents__count')!.textContent).toBe('12 subagents')
+      await act(async () => start('p1-new', 'p1', 'Plan', 'A new one', 99))
+      expect(header('.ss-subagents__header').getAttribute('aria-expanded')).toBe('true')
+      expect(host.querySelectorAll('.ss-subagents__list > .subagent-row')).toHaveLength(13)
+    })
+
+    it("a click on the summary row wins over the state from then on, and outlives a remount", async () => {
+      fanOut('p1', 12, 3)
+      await act(async () => root.render(<SubagentRows parentNodeId="p1" />))
+      await act(async () => header('.ss-subagents__header').click())
+      expect(header('.ss-subagents__header').getAttribute('aria-expanded')).toBe('false')
+      expect(host.querySelectorAll('.subagent-row')).toHaveLength(0)
+      // Another subagent starts: the person folded it, so it stays folded and the count says so.
+      await act(async () => start('p1-new', 'p1', 'Plan', 'A new one', 99))
+      expect(header('.ss-subagents__header').getAttribute('aria-expanded')).toBe('false')
+      expect(host.querySelector('.ss-subagents__count')!.textContent).toBe('13 subagents · 4 working')
+      // The sidebar changes its grouping (the rows remount): the choice is still there.
+      await act(async () => root.render(null))
+      await act(async () => root.render(<SubagentRows parentNodeId="p1" />))
+      expect(header('.ss-subagents__header').getAttribute('aria-expanded')).toBe('false')
+      await act(async () => header('.ss-subagents__header').click())
+      expect(host.querySelectorAll('.ss-subagents__list > .subagent-row')).toHaveLength(13)
+    })
+
+    it('a click on the summary row is not a click on the session row above it', async () => {
+      fanOut('p1', 12, 3)
+      const onRowClick = vi.fn()
+      await act(async () =>
+        root.render(
+          <div onClick={onRowClick}>
+            <SubagentRows parentNodeId="p1" />
+          </div>
+        )
+      )
+      await act(async () => header('.ss-subagents__header').click())
+      expect(onRowClick).not.toHaveBeenCalled()
+    })
+  })
+
+  it('a capped list opens at its first working row, by scrolling the list itself', async () => {
+    // jsdom lays nothing out: give the rows the offsets a 24px row has, from a shared offset parent.
+    const top = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetTop')
+    Object.defineProperty(HTMLElement.prototype, 'offsetTop', {
+      configurable: true,
+      get(this: HTMLElement) {
+        if (!this.classList.contains('subagent-row')) return 100 // the list, under a heading
+        return 100 + [...this.parentElement!.children].indexOf(this) * 24
+      }
+    })
+    const intoView = vi.fn()
+    Element.prototype.scrollIntoView = intoView
+    try {
+      for (const variant of ['list', 'sidebar'] as const) {
+        fanOut('p1', 30, 6)
+        await act(async () => root.render(<SubagentRows parentNodeId="p1" variant={variant} />))
+        const list = host.querySelector<HTMLElement>(variant === 'list' ? '.card-subagents__list' : '.ss-subagents__list')!
+        expect(list.scrollTop, variant).toBe(24 * 24) // 24 finished rows above the first working one
+        // A row finishing does not move a list the person may be scrolling.
+        list.scrollTop = 48
+        await act(async () => useAgentNodes.getState().finish('p1-24', {}))
+        expect(list.scrollTop, variant).toBe(48)
+        await act(async () => root.render(null))
+        useAgentNodes.getState().clearForParent('p1')
+      }
+      // Never `scrollIntoView`: it would scroll the sidebar (and the page) along with the list.
+      expect(intoView).not.toHaveBeenCalled()
+    } finally {
+      if (top) Object.defineProperty(HTMLElement.prototype, 'offsetTop', top)
+      delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView
+    }
+  })
+
+  it('the stylesheet caps both lists, lets them scroll, and makes the card modal\'s list give way before the terminal', () => {
+    const css = readFileSync(path.join(__dirname, '../styles.css'), 'utf8').replace(/\r\n/g, '\n').replace(/\/\*[\s\S]*?\*\//g, '')
+    const decl = (selector: string): Record<string, string> => {
+      const bodies = [...css.matchAll(/([^{}]*)\{([^{}]*)\}/g)].filter((m) => m[1].trim() === selector).map((m) => m[2])
+      expect(bodies, selector).toHaveLength(1)
+      return Object.fromEntries(
+        bodies[0].split(';').map((d) => d.split(':').map((p) => p.trim())).filter((d) => d.length === 2 && d[0]).map(([k, v]) => [k, v])
+      )
+    }
+    const px = (v: string | undefined): number => (v && /^\d+(\.\d+)?px$/.test(v) ? parseFloat(v) : NaN)
+
+    // Each list: a height it cannot pass, and its own scroll.
+    for (const selector of ['.card-subagents__list', '.ss-subagents__list']) {
+      const list = decl(selector)
+      expect(px(list['max-height']), selector).toBeGreaterThan(40)
+      expect(px(list['max-height']), selector).toBeLessThanOrEqual(200)
+      expect(list['overflow-y'], selector).toBe('auto')
+    }
+    // The sidebar's list hands the wheel on to the sidebar at its ends.
+    expect(decl('.ss-subagents__list')['overscroll-behavior']).toBeUndefined()
+
+    // The card modal: the body asks for a real height (a basis, where `flex: 1` asked for none)…
+    const body = decl('.kanban-modal__body')
+    const [, grow, shrink, basis] = /^(\d+) (\d+) (\S+)$/.exec(body.flex ?? '') ?? []
+    expect(Number(grow)).toBe(1)
+    expect(px(basis)).toBeGreaterThanOrEqual(160)
+    // …and still shrinks rather than overflowing the modal when even that cannot be had.
+    expect(body['min-height']).toBe('0')
+    // The section gives way first (its shrink factor dwarfs the body's), down to its fold row.
+    const section = decl('.card-subagents')
+    const [, sGrow, sShrink, sBasis] = /^(\d+) (\d+) (\S+)$/.exec(section.flex ?? '') ?? []
+    expect(Number(sGrow)).toBe(0)
+    expect(sBasis).toBe('auto')
+    expect(Number(sShrink)).toBeGreaterThanOrEqual(100 * Number(shrink))
+    expect(section.overflow).toBe('hidden')
+    expect(section['min-height']).toMatch(/var\(--card-subagents-head\)/)
+    // …which works only if the list inside can lose its height.
+    const list = decl('.card-subagents__list')
+    expect(list['min-height']).toBe('0')
+    expect(list.flex).toBe('0 1 auto')
   })
 })
 
