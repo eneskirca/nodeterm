@@ -516,6 +516,24 @@ export class SshProjectManager {
   }
 
   /**
+   * Projects whose hook tunnel failed its last liveness probe and has not answered since. Told to
+   * the renderer on the FIRST failure (`hookTunnelSuspect`), one strike before the banner and
+   * without one: `hookTunnelHealth` stays silent for a loss the repair heals, which is right for
+   * a warning and wrong for evidence. Hook events posted while the tunnel was dead are gone for
+   * good, so a node can keep reading `done` across a turn that started in that window, and Eco
+   * would ask a working (or permission-blocked) CLI to exit. Edges only, like the banner's.
+   */
+  private suspectHookTunnels = new Set<string>()
+
+  private hookTunnelSuspect(projectId: string, suspect: boolean): void {
+    if (suspect) {
+      if (this.suspectHookTunnels.has(projectId)) return
+      this.suspectHookTunnels.add(projectId)
+    } else if (!this.suspectHookTunnels.delete(projectId)) return
+    this.emitStatus({ projectId, status: 'connected', hookTunnelSuspect: suspect })
+  }
+
+  /**
    * Re-verify a REUSED master's reverse hook tunnel, and rebuild it if it stopped answering
    * (issue #735 — remote sessions stuck on "Unknown", no notifications, no unread dots).
    *
@@ -547,6 +565,7 @@ export class SshProjectManager {
         this.tunnelRepair.delete(projectId)
         this.tunnelProbeFailures.delete(projectId)
         this.hookTunnelHealth(projectId, true)
+        this.hookTunnelSuspect(projectId, false)
         // Free once this run has confirmed the host (the check's own cadence); otherwise this is
         // where a host the connect-time check could not confirm gets looked at again.
         if (existing.remoteHome && existing.hookEndpointPath) {
@@ -556,6 +575,9 @@ export class SshProjectManager {
       }
       const failures = (this.tunnelProbeFailures.get(projectId) ?? 0) + 1
       this.tunnelProbeFailures.set(projectId, failures)
+      // Before the repair, and whatever it ends in: the window in which hook events were lost is
+      // already open (see `hookTunnelSuspect`).
+      this.hookTunnelSuspect(projectId, true)
       // Logged on every failure, not only the reported ones: this line is the only field evidence
       // of WHY a tunnel stopped answering (dead listener vs slow master vs refused ssh).
       console.warn(`[ssh-project] hook tunnel probe failed for ${projectId} (#${failures}): ${probe.detail}`)
@@ -580,6 +602,7 @@ export class SshProjectManager {
       existing.hookEndpointPath = res.endpointPath
       this.tunnelProbeFailures.delete(projectId)
       this.hookTunnelHealth(projectId, true)
+      this.hookTunnelSuspect(projectId, false)
       // The agent tools are gated on a verified tunnel, so a host whose tunnel failed at connect
       // never got them; and a tunnel that died may have died with a master another desktop
       // rebuilt. Look now.
@@ -1133,7 +1156,10 @@ export class SshProjectManager {
           entry.codexCliPath = codexRuntime?.codex
           entry.setupDone = true
           this.emitStatus({ projectId, status: 'connected' })
-          if (hookEndpointPath) this.hookTunnelHealth(projectId, true)
+          if (hookEndpointPath) {
+            this.hookTunnelHealth(projectId, true)
+            this.hookTunnelSuspect(projectId, false)
+          }
           // The tunnel is live again on a master we just established (the reuse branch returned long
           // before this line), so this is exactly the moment the hook events lost while it was down
           // can be reconstructed from the host.

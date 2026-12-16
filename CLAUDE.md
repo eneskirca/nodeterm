@@ -1342,7 +1342,10 @@ Lifecycle, by intent:
   (`sshReadyForEco` over `useSshConn.statusByProject` / `hookTunnelLostByProject`; relay tabs never)
   and whose `lastEventAt` postdates the connection's last return to ready
   (`readySinceByProject`, stamped on every transition into `connected` and every lost→verified
-  tunnel edge — a `done` from before a blind window is no idle proof), idle ≥ window,
+  tunnel edge — a `done` from before a blind window is no idle proof; the store flag goes up at
+  the FIRST failed tunnel probe, `SshProjectStatusEvent.hookTunnelSuspect` from main, one strike
+  before the banner and with no banner, because a loss the repair heals at once is never reported
+  as lost yet drops the hook events posted across it), idle ≥ window,
   non-recurring, without live subagents, not cooling down from a refused exit
   (`HIBERNATE_REFUSAL_COOLDOWN_MS`, in-memory per sweep effect, so repeatable refusals cannot hold
   both batch slots) (`planHibernation` + `lib/hibernationCandidates.ts`, both pure/tested). An SSH

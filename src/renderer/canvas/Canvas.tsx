@@ -17616,6 +17616,14 @@ export function Canvas() {
         useSshConn.getState().setHookTunnelLost(e.projectId, !e.hookTunnelVerified)
         return // A health probe must never trigger terminal reconnection.
       }
+      if (e.hookTunnelSuspect !== undefined) {
+        // For Eco alone, and no banner: the probe failed once, or answered again. The store flag
+        // goes up one strike before the banner would, and coming back down re-stamps the scope's
+        // ready time, so a `done` recorded before a loss the repair healed silently is not idle
+        // evidence either.
+        useSshConn.getState().setHookTunnelLost(e.projectId, e.hookTunnelSuspect)
+        return // Same rule: a health probe must never trigger terminal reconnection.
+      }
       setSshStatus((prev) => ({ ...prev, [e.projectId]: e.status }))
       // The same two facts, readable outside this component: Eco's sweep and the nodes' own
       // exit / wake closures ask them at the moment they act (hibernation-policy.ts).

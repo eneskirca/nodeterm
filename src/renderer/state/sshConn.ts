@@ -112,8 +112,9 @@ interface SshConnState {
    *  a disconnect. Read where a decision outside Canvas needs the live answer (Eco's plan and its
    *  exit / wake closures). */
   statusByProject: Record<string, SshProjectStatus>
-  /** Scope → the watchdog reported the hook tunnel lost (`hookTunnelVerified: false`), cleared
-   *  when it reports it verified again. */
+  /** Scope → the hook tunnel cannot be trusted right now: its liveness probe failed and has not
+   *  answered since (`hookTunnelSuspect`, from the first failure), or the watchdog reported it lost
+   *  (`hookTunnelVerified: false`, from the second). Cleared when it answers again. */
   hookTunnelLostByProject: Record<string, boolean>
   /** Scope → when the connection last BECAME ready: a status turning `connected`, or the tunnel
    *  going from lost to verified. Hook evidence older than this predates a possible blind window. */
