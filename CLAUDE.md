@@ -9620,6 +9620,19 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
     share ONE rule, `cardBadge`, so a chip cannot select cards whose badge says something else. They
     narrow session cards only (like local labels); they AND with the label filter and OR within
     themselves.
+  - **The card's top row: the status badge never gives way** (issue #1493). `SessionCard`'s row is
+    `[kanban-card__main][kind][badge][unread]`. The badge and the unread dot are the row's own
+    children and never shrink; everything that gives way lives in `kanban-card__main` (the title,
+    96px floor) and its `kanban-card__chips` cluster, which drops below the title when it does not
+    fit beside it and may run on under the badge up to the row's width (`100cqw`; the row is a size
+    container, so a child of the row must not be `position: fixed` — the chips' menus and dialogs
+    are portals). **A new chip goes INSIDE `kanban-card__chips`, never at the row's level**: as a
+    row child that cannot shrink it pushes the badge past the card's edge again (that row was one
+    unshrinkable line, and a coordinator with a subagent and two ports showed no RUNNING / NEEDS YOU
+    at all). `SessionCard.badge-layout.test.tsx` pins the structure with the real chips,
+    `styles.kanban.test.ts` the rules; jsdom measures no layout, so a change here is checked in a
+    real browser at the 288px column with every chip on. Both boards draw this one component; the
+    canvas node header is a separate layout and was not changed.
   - **Board-log folding is a VIEW** (`lib/boardLogCollapse.ts`, `BoardLogFeed`): consecutive events
     by the same author (name AND colour) of the same type within two minutes of the run's NEWEST row
     render as one "×N" row that expands in place; the jsonl is never rewritten. The window is
