@@ -388,7 +388,12 @@ function toRow(
   // turn and is waiting for a new user prompt; `unread` only controls notification/read affordances.
   // A working background subagent lifts a finished session to Running only once its result has been
   // read: an unread one stays under Unread, with its badge, until the user has looked.
-  const lifted = fanoutWorking && !status?.unread
+  // Nor a session whose state is unknown and whose last hook event was a question or an approval
+  // (after a reload the running cards are replayed, the session's own state is not): it is most
+  // likely still waiting, and Running would bury the one hint the row has left, its "seen" clock.
+  const lastSaid = status?.state === undefined ? status?.lastSeen?.state : undefined
+  const askedWhenLastSeen = lastSaid === 'waiting' || lastSaid === 'blocked'
+  const lifted = fanoutWorking && !status?.unread && !askedWhenLastSeen
   const statusKind = sessionStatusKind(status?.state, lifted)
   // The status clocks belong to the session's own state. A row lifted to Running by its subagents
   // has no clock for THAT state, so it shows no age rather than the age of its finished turn.

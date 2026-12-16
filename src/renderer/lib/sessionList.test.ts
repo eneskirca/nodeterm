@@ -649,6 +649,30 @@ describe('buildStatusList', () => {
     expect(sections.find((s) => s.kind === 'working')!.rows.map((r) => r.id)).toContain('fresh')
   })
 
+  it('does not lift a row last seen asking the user before a reload', () => {
+    // After a reload the host replays the running subagent cards, but the session's own state is
+    // unknown until its next hook. One whose last event was an approval is most likely still
+    // waiting: it keeps its Unknown row and its "seen" clock instead of reading Running.
+    const asked = (state: 'blocked' | 'waiting'): Record<string, AgentNodeStatus> => ({
+      ...status,
+      i1: { unread: false, lastSeen: { at: 50, state, restored: true } }
+    })
+    for (const state of ['blocked', 'waiting'] as const) {
+      const sections = buildStatusList(proj, null, 'p1', lookupFromMap(asked(state)), '', fanoutOf('i1'))
+      const row = sections.find((s) => s.kind === 'unknown')!.rows.find((r) => r.id === 'i1')!
+      expect(row.statusClock).toBe('restored')
+      expect(row.lastSeenState).toBe(state)
+      expect(row.statusUpdatedAt).toBe(50)
+    }
+    // Last seen finished (the reported case, after a reload): Running while its subagents work.
+    const finished: Record<string, AgentNodeStatus> = {
+      ...status,
+      i1: { unread: false, lastSeen: { at: 50, state: 'done', restored: true } }
+    }
+    const sections = buildStatusList(proj, null, 'p1', lookupFromMap(finished), '', fanoutOf('i1'))
+    expect(sections.find((s) => s.kind === 'working')!.rows.map((r) => r.id)).toContain('i1')
+  })
+
   it('never lifts a parent that needs the user out of Need attention', () => {
     const sections = buildStatusList(proj, null, 'p1', lookupFromMap(status), '', fanoutOf('a1'))
     expect(sections.find((s) => s.kind === 'attention')!.rows.map((r) => r.id)).toContain('a1')
