@@ -11,9 +11,15 @@ Owner decisions: hook-fed; its own mini panel with a "Go" button that opens the 
 
 One BrowserWindow: `{frame:false, transparent:true, hasShadow:false, resizable:false,
 alwaysOnTop:true, focusable:false, skipTaskbar:true}` + `setAlwaysOnTop(true,'screen-saver')` +
-`setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true})` + `setIgnoreMouseEvents(true,
-{forward:true})`. Its own renderer entry `hud.html` (add to electron.vite.config.ts
-`renderer.input`) sharing the existing preload plus a small HUD-specific API.
+`setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true,skipTransformProcessType:true})` +
+`setIgnoreMouseEvents(true,{forward:true})`. Its own renderer entry `hud.html` (add to
+electron.vite.config.ts `renderer.input`) sharing the existing preload plus a small HUD-specific API.
+
+- **`skipTransformProcessType` is load-bearing (issue #1470).** Without it, Electron answers
+  `visibleOnFullScreen` by turning the whole app into a UI element (`Browser::DockHide()`): the
+  Dock tile, the menu bar and the app-switcher entry go away. The window is `type:'panel'`, which
+  joins every Space and full-screen Spaces by its own window class, so the app's process type
+  never needs to change. Pinned by `src/main/notch-hud.dock.test.ts`.
 
 - **Geometry** is the pure `hudGeometry` (`notch-hud-geometry.ts`, unit-tested); the controller
   only feeds it `screen.getPrimaryDisplay()` — the PRIMARY display's LIVE bounds on every call,
