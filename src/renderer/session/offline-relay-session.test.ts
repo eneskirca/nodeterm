@@ -495,7 +495,7 @@ describe('source pins', () => {
     }
     const sites = [
       between('const disposeRelayTabForProject = useCallback(', '}, [teamTabs])'),
-      between('.then((tab): HostedMountOutcome | null => {', 'if (reconnectProjectId) {'),
+      between('.then((tab): HostedMountOutcome | null => {', 'if (reconnectProjectId || replaced.length > 0) {'),
       between('mount: (connectionId, req, hooks) => {', 'return confirmAndMount('),
       between('const reconnectRelay = useCallback(', 'void reconnectRelayTab(projectId, {')
     ]
@@ -505,13 +505,13 @@ describe('source pins', () => {
     }
   })
 
-  // Canvas's first-connect `addProject` (the host shared nothing to adopt) must make a RELAY tab:
-  // a plain `useProjects.getState().addProject(name)` is a local project — saved to this machine's
-  // workspace with the host's node ids, and LOCAL again once its relay session is gone.
+  // Canvas's first-connect `addProject` (the last resort: its placer answered no tab) must make a
+  // RELAY tab: a plain `useProjects.getState().addProject(name)` is a local project — saved to this
+  // machine's workspace with the host's node ids, and LOCAL again once its relay session is gone.
   it('Canvas creates the Team Access fallback tab with addRelayTab', () => {
     const canvas = read('../canvas/Canvas.tsx')
     const a = canvas.indexOf('const mountRemoteMirror = useCallback(')
-    const b = canvas.indexOf('adoptProject: reconnectProjectId', a)
+    const b = canvas.indexOf('setActiveProject: (id) => useProjects.getState().setActive(id),', a)
     expect(a).toBeGreaterThan(-1)
     expect(b).toBeGreaterThan(a)
     const deps = canvas.slice(a, b)
