@@ -126,6 +126,14 @@ describe('working fan-out for the sessions sidebar', () => {
     expect(workingFanoutSig([{ parentNodeId: 'n1', state: 'done' }])).toBe('')
   })
 
+  it('is the same for the same working pairs in any card order', () => {
+    // The card map's key order follows start order; the signature must not, or two maps that hold
+    // the same working sessions would rebuild the sidebar list.
+    const a = { parentNodeId: 'n1', state: 'working', sessionId: 's1' }
+    const b = { parentNodeId: 'n2', state: 'working', sessionId: 's2' }
+    expect(workingFanoutSig([a, b])).toBe(workingFanoutSig([b, a]))
+  })
+
   it('computes the signature once per card map', () => {
     const byId = { c1: { parentNodeId: 'n1', state: 'working', sessionId: 's' } }
     const first = workingFanoutSigOf(byId)
