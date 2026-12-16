@@ -374,6 +374,22 @@ export interface PtyCreateResult {
    */
   coAttachMouse?: boolean
   /**
+   * This create JOINED a live session whose output stream has BRACKETED PASTE enabled right now, so
+   * the fresh xterm must be told (`CO_ATTACH_PASTE_SEQ`) — issue #1480. xterm frames a paste
+   * (`ESC[200~ … ESC[201~`) only while its OWN copy of the mode is on, and a view that subscribes
+   * mid-stream (the kanban card modal, a second window, a reloaded page) never saw the enable:
+   * tmux writes `ESC[?2004h` to a client once, at attach, and re-sends it for nothing. Unframed,
+   * every newline of a multi-line paste reaches the agent in the pane as an Enter.
+   *
+   * Unlike the two flags around it this is NOT gated on tmux: it is what core read off the stream
+   * itself (`core/paste-mode-tracker.ts`), so it is equally right for a tmux or Zellij client (the
+   * multiplexer's constant — it strips the frame for a pane that did not ask), for a remote login
+   * shell on a host without tmux, and for a local plain shell (the shell's own request). Absent =
+   * the stream has it off, or a core older than this field: the joiner pastes unframed, as before.
+   * Never set on a spawn — that client reads the enable off its own stream.
+   */
+  coAttachPaste?: boolean
+  /**
    * A TMUX-BACKED joiner must switch its fresh xterm to the ALTERNATE buffer before painting.
    * tmux emits `\e[?1049h` to a client only at that client's own attach; a joiner (a renderer
    * reload re-joins the same still-alive tmux client, and the kanban card modal is always a
