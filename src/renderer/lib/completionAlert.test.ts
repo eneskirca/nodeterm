@@ -134,6 +134,17 @@ describe('working fan-out for the sessions sidebar', () => {
     expect(workingFanoutSig([a, b])).toBe(workingFanoutSig([b, a]))
   })
 
+  it('an id that holds the separators cannot name another node as working', () => {
+    // Node ids come from a hand-editable project file, session ids from a hook payload.
+    const forgedByNode = fanoutOf([{ parentNodeId: 'x\nvictim', state: 'working' }])
+    expect(fanoutWorksFor(forgedByNode, 'victim', undefined)).toBe(false)
+    expect(fanoutWorksFor(forgedByNode, 'x\nvictim', undefined)).toBe(true)
+    const forgedBySession = fanoutOf([{ parentNodeId: 'x', state: 'working', sessionId: 's\nvictim\t' }])
+    expect(fanoutWorksFor(forgedBySession, 'victim', undefined)).toBe(false)
+    expect(fanoutWorksFor(forgedBySession, 'x', 's\nvictim\t')).toBe(true)
+    expect(fanoutWorksFor(forgedBySession, 'x', 's')).toBe(false)
+  })
+
   it('computes the signature once per card map', () => {
     const byId = { c1: { parentNodeId: 'n1', state: 'working', sessionId: 's' } }
     const first = workingFanoutSigOf(byId)

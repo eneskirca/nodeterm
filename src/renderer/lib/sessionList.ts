@@ -221,7 +221,7 @@ export function groupSignalCounts(group: GroupBucket): SignalCounts {
 
 /**
  * `fanoutWorking`: this session has a background subagent card still in `working`
- * (`parentsWithWorkingFanout`). Claude ends the parent's turn while its async subagents run, so its
+ * (`fanoutWorksFor`). Claude ends the parent's turn while its async subagents run, so its
  * own state reads `done` (or nothing, after a reload) although work is still going on. Such a
  * session is Running. A question or approval (`waiting` / `blocked`) still wins: the user must act.
  */
