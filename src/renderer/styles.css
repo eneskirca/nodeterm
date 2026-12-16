@@ -10838,6 +10838,35 @@ button.group-node__setup:disabled {
    node, indented under its session row. Absent for a node with none, so a session row keeps its
    height. The same row, under a heading, is the kanban card modal's list (`.card-subagents`). */
 .ss-subagents { display: flex; flex-direction: column; gap: 1px; margin: 0 0 4px 24px; }
+/* A LONG list (more than `SIDEBAR_FOLD_ABOVE` rows, issue #1479): a summary row that folds it, and
+   the rows in a list capped at ~6.5 rows with its own scroll, so one orchestrator's fan-out cannot
+   push every other session out of the sidebar. Six rows fit whole (the shortest long list does not
+   scroll); from seven on, the half row says there is more. No
+   `overscroll-behavior` here, unlike the card modal's list: at either end the wheel must carry on
+   into the sidebar, or the pointer resting on this list would trap the sidebar's own scroll. */
+.ss-subagents__header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  padding: 2px 8px 2px 5px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+}
+.ss-subagents__header:hover { background: rgba(var(--tint-rgb), 0.08); color: var(--text); }
+.ss-subagents__chevron { flex: 0 0 auto; line-height: 0; }
+.ss-subagents__chevron svg { width: 11px; height: 11px; }
+.ss-subagents__count { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ss-subagents__working { color: var(--agent-working); font-weight: 600; }
+.ss-subagents__list { display: flex; flex-direction: column; gap: 1px; max-height: 139px; overflow-y: auto; }
 .subagent-row {
   display: flex;
   align-items: center;
@@ -12703,20 +12732,43 @@ button.pull-checks__name {
   font-size: 11px;
 }
 /* The card modal's subagent list — the same rows as the sidebar's, laid out like the pull
-   requests strip below it. */
+   requests strip below it.
+
+   It must never cost the terminal its height (issue #1479): one row per subagent, uncapped, left
+   the modal's body 0px tall after thirty calls. Two things hold that, and they work as a pair with
+   `.kanban-modal__body`'s `flex: 1 1 200px`:
+   - the list is capped and scrolls on its own (`.card-subagents__list`);
+   - on a modal too short for the cap AND the body's 200px, THIS section gives way first: its
+     shrink factor dwarfs the body's, so the list loses its height before the terminal loses any.
+     It stops at the fold row (`min-height`: `--card-subagents-head` is that row, plus this box's
+     own padding and rule, since every box here is border-box), and only then does the body go
+     under 200px. Nothing here can make the modal overflow.
+   `overflow: hidden` is what lets a flex item be smaller than its content at all. */
 .card-subagents {
+  --card-subagents-head: 16px;
   display: flex;
   flex-direction: column;
   gap: 1px;
+  flex: 0 1000 auto;
+  min-height: calc(var(--card-subagents-head) + 15px);
+  overflow: hidden;
   padding: 6px 16px 8px;
   border-bottom: 1px solid rgba(var(--tint-rgb), 0.08);
+}
+/* The fold row: the toggle (chevron, heading, counts) and, beside it, "Clear finished". */
+.card-subagents__head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 0 0 var(--card-subagents-head);
+  margin-bottom: 2px;
 }
 .card-subagents__header {
   display: flex;
   align-items: center;
   gap: 4px;
-  width: 100%;
-  margin-bottom: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
   padding: 0;
   border: none;
   background: transparent;
@@ -12731,16 +12783,33 @@ button.pull-checks__name {
 .card-subagents__chevron svg { width: 11px; height: 11px; }
 .card-subagents__title { font-weight: 600; }
 .card-subagents__count { margin-left: auto; font-size: 10px; font-weight: 600; letter-spacing: 0.02em; }
+.card-subagents__clear {
+  flex: 0 0 auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: rgba(var(--tint-rgb), 0.55);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.card-subagents__clear:hover { color: var(--text); }
 /* Capped at ~5 rows: a run with dozens of subagents scrolls here instead of taking the modal's
-   whole height and squeezing the card body out of view. */
+   whole height and squeezing the card body out of view. `min-height: 0` + shrink: on a short modal
+   the section hands its squeeze to this list (see `.card-subagents`). */
 .card-subagents__list {
   display: flex;
   flex-direction: column;
   gap: 1px;
+  flex: 0 1 auto;
+  min-height: 0;
   max-height: 132px;
   overflow-y: auto;
   overscroll-behavior: contain;
 }
+/* A row in a capped list keeps its height and the LIST scrolls; a flex item is free to shrink. */
+.card-subagents__list > .subagent-row,
+.ss-subagents__list > .subagent-row { flex: 0 0 auto; }
 .card-subagents .subagent-row { padding: 3px 6px; font-size: 12px; }
 .github-issue-source {
   flex: 0 0 auto;
@@ -13953,8 +14022,13 @@ button.pull-checks__name {
   background: rgba(var(--tint-rgb), 0.14);
   color: var(--text-strong);
 }
+/* The card's own pane. A 200px BASIS, not `flex: 1` (basis 0): with room to spare the result is the
+   same (the body takes all the free height), but on a short modal a basis of 0 meant the body was
+   the first thing to reach nothing. With a basis, the sections above that can shrink do so first
+   (`.card-subagents`, issue #1479). `min-height: 0` stays: when even that is not enough the body
+   shrinks rather than overflowing the modal, which would clip the terminal's last rows. */
 .kanban-modal__body {
-  flex: 1;
+  flex: 1 1 200px;
   min-height: 0;
   display: flex;
 }
@@ -18025,7 +18099,7 @@ body.focus-mode .dock:hover {
 /* Hovers that painted `--panel-header` (= the fill again, a dark slab on glass — N5). The hover
    lift is not in the solver's highlight list, so its ink is --text-strong like every other
    highlight (--text on it measured 4.11 dark / 4.04 light, code review 5 #1). */
-:root[data-nt-glass='on'] :is(.dock-btn:not(.dock-add):hover:not(:disabled), .dock-zoom:hover, .ss-row:hover, .subagent-row:hover) {
+:root[data-nt-glass='on'] :is(.dock-btn:not(.dock-add):hover:not(:disabled), .dock-zoom:hover, .ss-row:hover, .subagent-row:hover, .ss-subagents__header:hover) {
   background: var(--glass-lift-hover);
   color: var(--text-strong);
 }

@@ -5139,6 +5139,22 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   card's file on the host; Mobile N/A (no subagent cards). `src/shared/chat-fixtures/claude/` is a
   new fixture directory the iOS repo's copy will see, with nothing to implement there (the phone
   never sets `subagentFile`).
+  **Both lists are bounded (issue #1479, 2026-12).** One row per card with no cap left the card
+  modal's terminal 0px tall after thirty calls, and one session's rows pushed the others out of the
+  sidebar. Now the rows sit in a capped list with its own scroll (`.card-subagents__list` 132px,
+  `.ss-subagents__list` 139px) under a row that folds it; the modal also offers "Clear finished"
+  (`clearFinishedForParent`, the turn boundary's own clear: pinned cards stay). Rules: (1) the card
+  modal's terminal comes first: `.kanban-modal__body` is `flex: 1 1 200px` and `.card-subagents`
+  shrinks a thousand times faster down to its fold row, so a section added above the body must not
+  be able to take those 200px either (cap it, or let it shrink); (2) the modal's fold is decided
+  when the card opens (folded unless one is working) and never follows the state, because every
+  height change there resizes the live terminal; the sidebar's long list (more than
+  `SIDEBAR_FOLD_ABOVE` rows; shorter ones are drawn as before) does follow it; (3) a click is the
+  person's choice per node and surface for the app run (`state/subagentFold.ts`); (4) a capped
+  list opens at its first working row from layout offsets, never `scrollIntoView` (it scrolls the
+  sidebar too) and never `getBoundingClientRect` (the modal mounts mid `kanban-pop` scale).
+  The heights are held by a real-browser test (`scripts/subagent-list-layout.test.ts`, skipped
+  without Chrome); jsdom holds the structure and the CSS rules (`SubagentRows.test.tsx`).
   **Device checklist** (jsdom only so far): (a) the 480 × 560 chat card in dark, light and Liquid
   Glass; (b) a wheel over the thread scrolls it, not the canvas; (c) "Add to chat" from a card's
   thread into the parent, both legs; (d) a working subagent's thread grows in the open card; (e) an
