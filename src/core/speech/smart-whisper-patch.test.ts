@@ -4,6 +4,7 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import {
   CTX_PARAMS_MARKER,
+  GNU_SOURCE_MARKER,
   METAL_MARKER,
   PATCH_MARKER,
   SIMD_FLAGS,
@@ -38,6 +39,7 @@ describe('patch-smart-whisper', () => {
   it.skipIf(!installed)('is applied to the installed smart-whisper', () => {
     const howto = 'node_modules is unpatched — run `npm run rebuild`.'
     expect(fs.readFileSync(path.join(PKG, 'binding.gyp'), 'utf8'), howto).toContain(PATCH_MARKER)
+    expect(fs.readFileSync(path.join(PKG, 'binding.gyp'), 'utf8'), howto).toContain(GNU_SOURCE_MARKER)
     expect(fs.readFileSync(path.join(PKG, 'dist', 'index.js'), 'utf8'), howto).toContain(PATCH_MARKER)
     expect(fs.readFileSync(path.join(PKG, 'dist', 'index.js'), 'utf8'), howto).toContain(METAL_MARKER)
     expect(fs.readFileSync(path.join(PKG, 'src', 'binding', 'model.cc'), 'utf8'), howto).toContain(CTX_PARAMS_MARKER)
@@ -73,12 +75,27 @@ describe('patch-smart-whisper', () => {
     const pristine = fs.readFileSync(path.join(dir, 'binding.gyp'), 'utf8')
     expect(patchSmartWhisper(dir)).toBe('patched')
     const gyp = fs.readFileSync(path.join(dir, 'binding.gyp'), 'utf8')
-    expect(gyp.startsWith(pristine.slice(0, pristine.lastIndexOf('  ],\n}')))).toBe(true)
+    // Apart from the _GNU_SOURCE line, the baseline target is untouched.
+    const gnuLine = new RegExp(`^.*${GNU_SOURCE_MARKER.replace(/[()]/g, '\\$&')}\\n`, 'gm')
+    expect(gyp.replace(gnuLine, '').startsWith(pristine.slice(0, pristine.lastIndexOf('  ],\n}')))).toBe(true)
     expect(gyp).toContain(`['OS=="linux" and target_arch=="x64"', {`)
     expect(gyp).toContain(`"target_name": "${VARIANT_TARGET}",`)
     expect(gyp).toContain("'cflags': [ '-mavx', '-mavx2', '-mfma', '-mf16c' ],")
     expect(patchSmartWhisper(dir)).toBe('already-patched')
     expect(fs.readFileSync(path.join(dir, 'binding.gyp'), 'utf8')).toBe(gyp)
+  })
+
+  it('defines _GNU_SOURCE for C in both targets, also on a package an older version patched', () => {
+    const dir = copyPackage()
+    const gypPath = path.join(dir, 'binding.gyp')
+    patchSmartWhisper(dir)
+    const gyp = fs.readFileSync(gypPath, 'utf8')
+    expect(gyp.match(/^ *'cflags_c': \[ '-D_GNU_SOURCE' \],/gm)).toHaveLength(2)
+    // What every install made before this patch looks like: the AVX2 target without the define.
+    fs.writeFileSync(gypPath, gyp.replace(/^ *'cflags_c': .*\n/gm, ''))
+    expect(patchSmartWhisper(dir)).toBe('patched')
+    expect(fs.readFileSync(gypPath, 'utf8')).toBe(gyp)
+    expect(patchSmartWhisper(dir)).toBe('already-patched')
   })
 
   it('refuses an anchor it cannot find instead of writing a half-patched package', () => {
