@@ -5350,6 +5350,14 @@ app.whenReady().then(async () => {
     }
   )
   settingsStore.onChange(() => sshProjectManager?.onIntegrationConsentChanged())
+  // "Which host is this SSH project on?" while it has no master: `killSessions` records a kill it
+  // could not send as a debt keyed by host (issue #1420), and for a project that was never
+  // connected in this run the persisted endpoint is the only place that host is named. Same source
+  // `setRemoteNodeOwner` reads above, so the two debt paths key one host the same way.
+  sshProjectManager.setScopeHostKey((scopeId) => {
+    const server = workspaceStore.projectTargetInfo(scopeId)?.ssh?.server
+    return server ? sshHostKey(server) : undefined
+  })
   // Pre-warm the ControlMasters of OPEN SSH projects, in the background, one host at a time.
   //
   // Without this the master for a project is dialed only when the user first switches to it, so the

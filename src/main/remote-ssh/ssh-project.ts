@@ -32,7 +32,7 @@ import { candidateName, localChildName, safeDownloadBasename } from '../../core/
 import { removeAtomic, renameAtomic } from '../../core/fs-atomic'
 import { findExecutableSync, shellPathNow } from '../../core/exec-path'
 import { isSafeRemoteHome } from '../../core/remote-safety'
-import { drainPendingRemoteKills } from '../../core/pending-remote-kills'
+import { drainPendingRemoteKills, recordPendingRemoteKill } from '../../core/pending-remote-kills'
 import { mediaCachePruneList, remoteMediaCacheName } from '../../core/remote-ssh/media-cache'
 import { allowMediaPath } from '../media-protocol'
 import { remoteAccountConfigDir, isSupportedClaudeVersion } from '../../core/claude-accounts-core'
@@ -92,6 +92,29 @@ import {
   remoteCodexHome,
   remoteCodexSocket
 } from '../../core/codex-accounts-core'
+
+/**
+ * What `Runners.run` reports for a child that produced NO exit status of its own: killed by its
+ * timeout or a signal, or never started. Deliberately not 0 and not 1 — see `sshRunExitCode`.
+ * (124 is what `timeout(1)` exits with.)
+ */
+export const SSH_RUN_NO_EXIT_STATUS = 124
+
+/**
+ * The exit code of a one-shot ssh child, from the error `execFile` hands its callback.
+ *
+ * Only a real exit status is passed through. This used to be `err.code ?? 1`, and node reports a
+ * child it killed on timeout with `code: null` — so a command that never answered came back as
+ * exit **1**, which is tmux's own "can't find session". The kill-debt payment
+ * (`settleOwedKills`) believes exactly 0 and 1, so one drain over a hung link read every owed
+ * session as already gone and deleted the debts while the sessions kept running (issue #1420).
+ * A failed read is never evidence of absence, and a timeout is the purest failed read there is.
+ */
+export function sshRunExitCode(err: unknown): number {
+  if (!err) return 0
+  const code = (err as { code?: unknown }).code
+  return typeof code === 'number' ? code : SSH_RUN_NO_EXIT_STATUS
+}
 
 interface Runners {
   userDataDir: string
@@ -701,6 +724,10 @@ export class SshProjectManager {
      *  pre-warm already in flight — lifts the mark for the rest of the attempt. See `quiet`. */
     opts?: { quiet?: boolean }
   ): Promise<ConnectResult> {
+    // Which machine this scope means, kept after the master is gone: a kill that cannot be sent
+    // is keyed by host (see `killSessions`), and a host attachment's endpoint is written down
+    // nowhere else. Before the first await, so even a dial that fails outright has named it.
+    this.dialedHosts.set(projectId, sshHostKey(conn))
     if (opts?.quiet) this.quiet.add(projectId)
     else this.quiet.delete(projectId)
     const inFlight = this.inFlight.get(projectId)
@@ -1553,7 +1580,9 @@ export class SshProjectManager {
    * Called on project delete BEFORE disconnect, so the remote `nt-<id>` sessions are killed
    * regardless of whether the nodes were mounted (only the active project's nodes are). `nodeIds`
    * are raw node ids; we map each to its `nt-<id>` session name (the same name `spawnSession` /
-   * `remoteListSessionsArgs` reports). Best-effort per id, a missing session is ignored.
+   * `remoteListSessionsArgs` reports). Best-effort per id, a missing session is ignored — but a
+   * kill that could not be DELIVERED (no master, or no answer from the host) is recorded and paid
+   * on that host's next connect, never dropped (`oweKills`, issue #1420).
    *
    * `everySocket` widens the kill to EVERY tmux socket on the host instead of just the
    * `node-terminal` one an SSH project spawns on, and it is **opt-in for one caller**. The
@@ -1571,22 +1600,87 @@ export class SshProjectManager {
     opts?: { everySocket?: boolean }
   ): Promise<void> {
     const c = this.conns.get(projectId)
-    if (!c) return
+    if (!c) {
+      // No master ⇒ nothing to send over, and dialing a fresh connection per id is not this
+      // call's to decide. But the request was made, so it is OWED (see `oweKills`), never dropped.
+      await this.oweKills(projectId, this.hostKeyOf(projectId), nodeIds.map(sessionName), 'not-connected')
+      return
+    }
     // `=== true`, not truthy: this value arrives from a renderer over IPC / the ws bridge.
     const everySocket = opts?.everySocket === true
+    // tmux's own 0 (killed) and 1 ("can't find session") are ANSWERS. ssh's 255, a 127, a timeout
+    // and a runner that rejects are not: the session is still running and nobody was told.
+    const answered = (args: string[]): Promise<boolean> =>
+      this.r.run(args).then(
+        ({ code }) => code === 0 || code === 1,
+        () => false
+      )
+    const unanswered: string[] = []
     await Promise.all(
-      nodeIds
-        .flatMap((id) =>
-          everySocket
-            ? remoteTmuxKillEverySocketArgs(c.conn, c.controlPath, sessionName(id))
-            : [remoteTmuxKillArgs(c.conn, c.controlPath, sessionName(id))]
-        )
-        .map((args) =>
-          this.r.run(args).then(
-            () => undefined,
-            () => undefined
-          )
-        )
+      nodeIds.map(async (id) => {
+        const session = sessionName(id)
+        const runs = everySocket
+          ? remoteTmuxKillEverySocketArgs(c.conn, c.controlPath, session)
+          : [remoteTmuxKillArgs(c.conn, c.controlPath, session)]
+        // Every socket is still attempted; the NAME is owed if any one of them did not answer.
+        if (!(await Promise.all(runs.map(answered))).every(Boolean)) unanswered.push(session)
+      })
+    )
+    await this.oweKills(projectId, sshHostKey(c.conn), unanswered, 'delivery-failed')
+  }
+
+  /**
+   * The machine a scope means WITHOUT a live master: the shell's persisted answer for an SSH
+   * project (the same source a node delete keys its debt by, so both paths name one host one way),
+   * else the endpoint this manager last dialed the scope at — which is all there is for a host
+   * attachment, since it has no project row. `undefined` = unknown, and then nothing can be keyed.
+   */
+  private hostKeyOf(scopeId: string): string | undefined {
+    return this.scopeHostKey?.(scopeId) ?? this.dialedHosts.get(scopeId)
+  }
+  private dialedHosts = new Map<string, string>()
+  private scopeHostKey: ((scopeId: string) => string | undefined) | null = null
+
+  /** Wire the persisted "which host is this SSH project on?" answer (the shell owns the workspace
+   *  index; this module does not). Same late-binding shape as `PtyManager.setRemoteNodeOwner`. */
+  setScopeHostKey(resolve: ((scopeId: string) => string | undefined) | null): void {
+    this.scopeHostKey = resolve
+  }
+
+  /**
+   * Write down the kills `killSessions` could not deliver, so the next connect to that host pays
+   * them (`settleOwedKills`) — issue #1420.
+   *
+   * It used to `return` with no master and to throw every exit status away with one, which made
+   * "close project and end its sessions", a project delete and the session-memory panel's kill all
+   * read as done while the host kept the sessions, with nothing on record that anything was
+   * outstanding. An end request that cannot be delivered is a debt, exactly as a node delete's is
+   * (core/pending-remote-kills.ts); the store is shared, so a kill both paths missed is one entry.
+   *
+   * Safe for a node that STAYS on its canvas (close-and-end keeps them) only because the debt
+   * cannot outlive a respawn of its name: the spawn pays or voids it first
+   * (`claimPendingRemoteKill`, in `PtyManager.spawnNew`). Without that, the payment would land on
+   * the session the reopened node is working in.
+   */
+  private async oweKills(
+    scopeId: string,
+    hostKey: string | undefined,
+    sessions: string[],
+    reason: 'not-connected' | 'delivery-failed'
+  ): Promise<void> {
+    if (!sessions.length) return
+    if (!hostKey) {
+      // A debt is keyed by host; a guessed key would aim a later kill at somebody else's machine.
+      console.warn(
+        `[ssh-project] ${sessions.length} remote session kill(s) for ${scopeId} were not delivered, and its host is not known here, so they could not be recorded`
+      )
+      return
+    }
+    for (const session of sessions) {
+      await recordPendingRemoteKill({ hostKey, session, reason, projectId: scopeId })
+    }
+    console.warn(
+      `[ssh-project] ${sessions.length} remote session kill(s) on ${hostKey} were not delivered (${reason}); owed until that host reconnects`
     )
   }
 
@@ -3012,7 +3106,7 @@ export function initSshProject(
           ? // Still gated: sshd's MaxSessions bounds channels on ONE connection just as it bounds
             // mux clients on a ControlMaster.
             runSshArgv(nativeMux(), args, { stdin, timeoutMs: timeoutMs ?? 15000 }).then((r) => ({
-              code: r.timedOut ? 1 : (r.code ?? 1),
+              code: r.timedOut ? SSH_RUN_NO_EXIT_STATUS : (r.code ?? SSH_RUN_NO_EXIT_STATUS),
               stdout: r.stdout.toString('utf-8')
             }))
           : new Promise<{ code: number; stdout: string }>((resolve) => {
@@ -3029,7 +3123,7 @@ export function initSshProject(
             args,
             { timeout: timeoutMs ?? 15000, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, ...appSshAgent.env() } },
             (err, stdout) =>
-              resolve({ code: err ? ((err as { code?: number }).code ?? 1) : 0, stdout: stdout ?? '' })
+              resolve({ code: sshRunExitCode(err), stdout: stdout ?? '' })
           )
           if (stdin !== undefined) {
             // ssh can die before draining stdin (unreachable host, bad option, instant auth

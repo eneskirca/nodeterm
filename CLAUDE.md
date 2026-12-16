@@ -1095,6 +1095,20 @@ Lifecycle, by intent:
   node has since RESPAWNED under the same name — ending live work hours after the action that
   queued it, with nothing on screen connecting the two. A recycle still ATTEMPTS the remote kill;
   it just records nothing when it cannot land, exactly as before.
+  **A debt never outlives a respawn of its own name** (issue #1420). A debt can belong to a node
+  that still exists ("close project and end its sessions" keeps the nodes and its destroy is a
+  `delete`; an undo brings a deleted node back), so a remote spawn settles its own name FIRST
+  (`settleOwedKillBeforeSpawn` → `claimPendingRemoteKill`): old session ended, then the freshness
+  read (cache invalidated, so the node cold-starts), then the new one; no answer from the host
+  VOIDS the entry. Drain and spawn share one in-flight payment per `(host, name)`, and an owed
+  name is refused both EARLY joins (`remoteSessionConfirmed`, the relay's `still-connecting`).
+  **`SshProjectManager.killSessions` owes too** — it used to `return` with no master and discard
+  every exit status, so close-and-end, a project delete and the panel's kill read as done. The
+  host is the one the scope was last dialed at (`dialedHosts`) or the persisted endpoint
+  (`setScopeHostKey`); an unknown host records nothing rather than guess. It dials nothing itself.
+  **The manager's runner never invents an exit status** (`sshRunExitCode`): a child killed on
+  timeout has `code: null`, the old `?? 1` made that tmux's "can't find session", and
+  `settleOwedKills` then deleted every debt it drained over a hung link.
 - **A remote node is NEVER spawned locally** (`PtyCreateOptions.requireRemote`). `sshRemote` says
   "here is the master to run over"; `requireRemote` says "and if there isn't one, spawn NOTHING".
   Without it, a create with no `sshRemote` falls through to core's local tmux/plain-shell branches

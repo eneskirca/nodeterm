@@ -2845,6 +2845,9 @@ export interface SshProjectApi {
    * one an SSH project spawns on (shared with a nodeterm running ON the host). Opt-in for ONE
    * caller — the session-memory panel, whose rows are swept off both sockets. Project deletion
    * stays narrow: the legacy `nodeterm-rmt` holds only what an older build left behind.
+   *
+   * Never silent (issue #1420): with no live master, or when the host gives no answer, the kill is
+   * recorded and paid on that host's next connect. It resolves either way and opens no connection.
    */
   killSessions(
     projectId: string,

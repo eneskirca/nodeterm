@@ -112,6 +112,32 @@ describe('relay attach routes by this machine’s records, never to a local shel
     expect(spawned).toHaveLength(0)
   })
 
+  it.skipIf(!HAS_SSH)(
+    'a master still setting up does not join a listed session whose kill is still OWED',
+    async () => {
+      // Issue #1420. The spawn that follows a join ends an owed session first and creates a new
+      // one — which, this early, would be a session with no hook env for life. So an owed name
+      // waits for the full connect, exactly like a session the host does not list.
+      const { recordPendingRemoteKill } = await import('./pending-remote-kills')
+      const m = await manager(resolver({ master: true, setupDone: false }))
+      vi.spyOn(
+        m as unknown as { remoteSessionVerdict: () => Promise<string> },
+        'remoteSessionVerdict'
+      ).mockResolvedValue('present')
+      // The control: a listed session with nothing owed is the ordinary early join.
+      expect((await m.prepareRelayAttach(SSH_NODE, { cols: 80, rows: 24 })).kind).toBe('ready')
+
+      await recordPendingRemoteKill({
+        hostKey: 'deploy@box.test',
+        session: sessionName(SSH_NODE),
+        reason: 'not-connected'
+      })
+      const prep = await m.prepareRelayAttach(SSH_NODE, { cols: 80, rows: 24 })
+      expect(prep).toMatchObject({ kind: 'refused', reason: 'still-connecting' })
+      expect(spawned).toHaveLength(0)
+    }
+  )
+
   it.skipIf(!HAS_SSH)('with a live master the session runs over it on the HOST', async () => {
     const m = await manager(resolver({ master: true }))
     const prep = await m.prepareRelayAttach(SSH_NODE, { cols: 80, rows: 24 })

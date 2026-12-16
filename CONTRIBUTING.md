@@ -916,7 +916,10 @@ not only for reads. `catch {}` around a remote kill folded "tmux says there is n
 ANSWER) into "the ControlMaster is down" (a NON-answer, session still running). Classify the failure
 — and when the work genuinely cannot be done now, either refuse the action with a reason or write
 the debt down and settle it later (`core/pending-remote-kills.ts`). Silently dropping it is the one
-option that is never available.
+option that is never available. A debt names a tmux session, not a node, so it must not outlive a respawn of
+that name: a remote spawn pays or voids its own entry first (`claimPendingRemoteKill`), and a new
+payer goes through the same in-flight guard. And an exit code is an answer only when the process
+produced one: a child killed by a timeout has none (`sshRunExitCode`), so never default it to `1`.
 
 **Server Edition sign-in rules are load-bearing** (security audit 2026-10; see CLAUDE.md →
 Server Edition sign-in). A login attempt reserves its rate-limit slot before its body is read and
