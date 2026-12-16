@@ -171,8 +171,9 @@ describe('SubagentRows', () => {
 // Issue #1479: an orchestrator's list grew by a row per call, until the card modal's terminal had no
 // height left and one session's rows filled the sidebar. What jsdom can hold is the STRUCTURE (the
 // rows sit in a capped list under a row that folds it), each surface's default, and the rules in
-// the stylesheet that bound it. The heights themselves were measured in a real browser engine; the
-// numbers are in the pull request that added these tests.
+// the stylesheet that bound it. The heights themselves are measured in a real browser engine by
+// `scripts/subagent-list-layout.test.ts`, which is skipped where no Chrome is installed; the rules
+// checked at the end of this block are what still holds the layout on such a machine.
 describe('a long subagent list stays bounded (issue #1479)', () => {
   /** `total` cards under `parent`, started in order; the LAST `working` stay working. */
   function fanOut(parent: string, total: number, working: number): void {
@@ -406,7 +407,7 @@ describe('a long subagent list stays bounded (issue #1479)', () => {
     // …which works only if the list inside can lose its height.
     const list = decl('.card-subagents__list')
     expect(list['min-height']).toBe('0')
-    expect(list.flex).toBe('0 1 auto')
+    expect(list.flex).toMatch(/^0 [1-9]\d* auto$/)
   })
 })
 

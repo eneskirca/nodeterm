@@ -5153,8 +5153,8 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   person's choice per node and surface for the app run (`state/subagentFold.ts`); (4) a capped
   list opens at its first working row from layout offsets, never `scrollIntoView` (it scrolls the
   sidebar too) and never `getBoundingClientRect` (the modal mounts mid `kanban-pop` scale).
-  Heights were measured in headless Chromium with the real components and stylesheet; jsdom holds
-  only the structure and the CSS rules (`SubagentRows.test.tsx`).
+  The heights are held by a real-browser test (`scripts/subagent-list-layout.test.ts`, skipped
+  without Chrome); jsdom holds the structure and the CSS rules (`SubagentRows.test.tsx`).
   **Device checklist** (jsdom only so far): (a) the 480 × 560 chat card in dark, light and Liquid
   Glass; (b) a wheel over the thread scrolls it, not the canvas; (c) "Add to chat" from a card's
   thread into the parent, both legs; (d) a working subagent's thread grows in the open card; (e) an
