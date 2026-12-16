@@ -11187,7 +11187,12 @@ calls `CPU_ZERO`, `CPU_SET_S`, `pthread_getaffinity_np` and `getcpu` without eve
 `_GNU_SOURCE` (upstream ggml gets it from its CMake build, which node-gyp does not use), and GCC 14
 promoted implicit function declarations from a warning to an error, so a bare `npm install` fails
 in smart-whisper's own install script before our `postinstall` ever runs. Measured on Fedora 44 /
-GCC 16.2.1: `CFLAGS=-D_GNU_SOURCE npm install` builds both native modules clean. Two Fedora runtime
+GCC 16.2.1: `CFLAGS=-D_GNU_SOURCE npm install` builds both native modules clean. **The flag is needed only when
+npm runs smart-whisper's own install script** (a fresh `node_modules`, or a smart-whisper upgrade).
+Our own rebuild (`postinstall` / `npm run rebuild`) gets the define from the fourth patch in
+`scripts/patch-smart-whisper.mjs` (marker `NODETERM-PATCH(smart-whisper-gnu-source)`, `cflags_c` in
+both gyp targets); measured on Ubuntu 26.04 / GCC 15.2. No root script can patch the package before
+its own install script compiles it, so do not drop the flag from the README. Two Fedora runtime
 packages are needed on top: **`libxcrypt-compat`** (fpm's bundled Ruby links `libcrypt.so.1`, which
 Fedora's glibc dropped, and without it BOTH the deb and the rpm target fail), and **`fuse-libs`**
 for anyone running the AppImage, whose default runtime is still the FUSE2 one. Switching
