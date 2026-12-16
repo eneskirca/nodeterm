@@ -14,7 +14,7 @@
 //    forever — a dead tab that never errors. So we RACE `ready()` against the connection's real
 //    close signal (relayClient.onClosed) plus a timeout backstop, and reject on either.
 
-import type { HostedRole, HostedSessionApi, Project, RelayClientApi } from '@shared/types'
+import type { HostedRole, HostedSessionApi, Project, RelayClientApi, Workspace } from '@shared/types'
 import { buildRelayApi, type RelayApiHandle } from '../bridge/relay-api'
 import { E_DISCONNECTED } from '../../shared/rpc'
 import { onLocalRelayClose } from '../bridge/relay-local-close'
@@ -52,6 +52,10 @@ export interface RelayTabDeps {
   adoptProject?: (project: Project) => { id: string }
   /** Make the new tab active (`useProjects.getState().setActive`). */
   setActiveProject: (projectId: string) => void
+  /** Tell the user something that is not an error (Canvas's fading info strip). REQUIRED, so a
+   *  caller cannot build a tab that has nowhere to say `NOTHING_OPEN_NOTICE`: a connection that
+   *  worked and showed nothing was indistinguishable from one that failed (issue #1507). */
+  notice: (text: string) => void
   /** TEST SEAM: build the relay api handle. Production omits it → `buildRelayApi`. */
   buildApi?: (connectionId: string) => RelayApiHandle
   /** Approval-timeout backstop (default `APPROVAL_TIMEOUT_MS`). A hosted team's first join passes
@@ -65,7 +69,7 @@ export interface RelayTabDeps {
   activate?: boolean
   /** HOSTED only: place the host's shared projects as tabs (one per project, reusing a reconnecting
    *  team's greyed tabs) and return their ids in host order — never empty (a team with nothing
-   *  shared gets one placeholder). Absent = a Team Access tab: `projects[0]` exactly as before. */
+   *  shared gets one placeholder). Absent = a Team Access tab: ONE project, `hostProjectToOpen`. */
   placeProjects?: (projects: Project[]) => string[]
   /** Activate this tab when it is among the placed ones (the one the user just shared). */
   focusProjectId?: string
@@ -85,6 +89,39 @@ export interface RelayTab {
 }
 
 const ROLES: readonly HostedRole[] = ['owner', 'editor', 'commenter', 'viewer']
+
+/** Said when a Team Access connection is live but the host has no open project to put in the tab.
+ *  It names no failure (the pairing worked) and it is honest about the next step: this tab does not
+ *  follow the host's tab bar, and a pairing code is single-use, so seeing a project the host opens
+ *  later takes a new code. */
+export const NOTHING_OPEN_NOTICE =
+  'Connected, but the host has no open project to show. Open one on the host, then connect again with a new pairing code.'
+
+/**
+ * Which of the host's projects a Team Access tab opens.
+ *
+ * An unscoped invite (Settings → Team seats) serves the host's WHOLE workspace: every project, the
+ * closed ones too, in the host's own order. The tab shows one of them, and `projects[0]` was the
+ * wrong one to assume: it is simply the oldest entry, and when the host has closed it the project
+ * arrives with `closed: true`, which this machine's tab bar hides. The joiner then held a live relay
+ * session bound to a tab nobody could see or close, while the host listed the seat as connected.
+ *
+ * So: never a closed project. Among the open ones, the project the host is looking at
+ * (`activeProjectId`, when it still names an open project), else the first in host order. A project
+ * the host itself cannot read (`unavailable`: its folder is gone) comes after every readable one,
+ * but is still opened when it is all there is, as it was before. `undefined` = nothing to show.
+ *
+ * A project-scoped invite reaches here already narrowed to its one project (`scopeWorkspaceToProject`
+ * on the host), so the same rule answers that project while it is open.
+ */
+export function hostProjectToOpen(ws: Pick<Workspace, 'projects' | 'activeProjectId'>): Project | undefined {
+  // Another machine's wire data: an entry that is not an object is not a project.
+  const open = (Array.isArray(ws.projects) ? ws.projects : []).filter(
+    (p): p is Project => !!p && typeof p === 'object' && !p.closed
+  )
+  const readable = open.filter((p) => !p.unavailable)
+  return readable.find((p) => p.id === ws.activeProjectId) ?? readable[0] ?? open[0]
+}
 
 /**
  * Ask a hosted host which role this device has, and publish it to the api's role gate BEFORE
@@ -141,12 +178,15 @@ export async function openRelayTab(
   holdSessionTeardown(session.id, wireRelayAgentStatus(handle.api, getSessionStores(session.id).agentStatus))
   holdSessionTeardown(session.id, () => handle.close())
 
-  // Populate the tab from the host's workspace, which the relay boundary already SCOPED to the one
-  // shared project (Task 2). Adopt that single project — fresh project id, node ids kept — so the
-  // Canvas active-project effect loads the host's nodes and the SessionProvider routes their
-  // transport to the relay api; Stage-3 sync then keeps it live. If the host shared nothing (or the
-  // project was deleted), OR we're reconnecting (no `adoptProject` dep — the existing tab is reused),
-  // fall back to the labelled tab so it still opens rather than throwing.
+  // Populate the tab from the host's workspace: the one shared project of a scoped invite (the relay
+  // boundary narrowed it, Task 2), or the whole workspace of an unscoped Team seats invite, from
+  // which `hostProjectToOpen` picks the one to show. Adopt that single project — fresh project id,
+  // node ids kept — so the Canvas active-project effect loads the host's nodes and the
+  // SessionProvider routes their transport to the relay api; Stage-3 sync then keeps it live. If the
+  // host has nothing open to show (shared nothing, the project was deleted, every project is
+  // closed), fall back to the labelled tab so it still opens rather than throwing — and SAY so, or
+  // the empty tab reads as a connect that did not work. A reconnect (no `adoptProject` dep) reuses
+  // its existing tab and says nothing.
   // A hosted team shares several projects through one connection: `placeProjects` turns each into
   // its own tab (id = the host's project id, since the relay api translates no ids), and every one
   // of them is bound to this session.
@@ -157,15 +197,17 @@ export async function openRelayTab(
   try {
     const ws = await handle.api.workspace.load()
     let projectIds: string[]
+    let nothingOpen = false
     if (deps.placeProjects) {
       projectIds = deps.placeProjects(ws.projects.map(sanitizeRelayProject))
-    } else {
-      const hostProject = ws.projects[0]
+    } else if (deps.adoptProject) {
+      const hostProject = hostProjectToOpen(ws)
+      nothingOpen = !hostProject
       projectIds = [
-        hostProject && deps.adoptProject
-          ? deps.adoptProject(sanitizeRelayProject(hostProject)).id
-          : deps.addProject(label).id
+        hostProject ? deps.adoptProject(sanitizeRelayProject(hostProject)).id : deps.addProject(label).id
       ]
+    } else {
+      projectIds = [deps.addProject(label).id]
     }
     if (projectIds.length === 0) projectIds = [deps.addProject(label).id]
     for (const id of projectIds) bindProjectToSession(id, session.id)
@@ -183,6 +225,9 @@ export async function openRelayTab(
         attachHostedOwner(handle.api.hosted, { projectId, teamLabel: hostedInfo.teamLabel }, hostedPendingSink)
       )
     }
+
+    // Last, once the tab stands: a mount that fails after this point must not have said "Connected".
+    if (nothingOpen) deps.notice(NOTHING_OPEN_NOTICE)
 
     return {
       sessionId: session.id,
