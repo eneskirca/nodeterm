@@ -220,6 +220,17 @@ describe('no whole-workspace save leaves the renderer before the boot load hydra
     expect(SRC).toContain('if (loadRetry) clearTimeout(loadRetry)')
   })
 
+  it('only the boot asks this machine\'s core for the workspace', () => {
+    // The core records what a `workspace:load` answered as what that client now HOLDS, and its
+    // saves may drop exactly those. A second local load whose answer is not hydrated would hand
+    // the tab the right to delete projects it never rendered. The one other call in Canvas goes
+    // to a relay session's core (another machine's), where this client can never save.
+    expect(SRC.split('api.workspace.load()').length - 1).toBe(2)
+    expect(SRC).toContain('const loadWorkspace = (attempts: number): void => {\n      api.workspace.load().then((ws) => {')
+    expect(SRC).toContain('async () => (await api.workspace.load()).projects.map(sanitizeRelayProject)')
+    expect(SRC).toContain('const api = bound?.id === tab.sessionId ? bound.api : null')
+  })
+
   it('no other renderer module sends a whole-workspace save', () => {
     const root = path.join(__dirname, '..')
     const offenders: string[] = []

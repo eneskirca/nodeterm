@@ -412,6 +412,10 @@ export class WorkspaceStore {
     platform().handleWithSender(IPC.workspaceLoad, async (senderId: number) => {
       // A load starts this renderer over (a page reload keeps its sender id on the desktop): until
       // it answers, the renderer holds nothing, and a save it sends meanwhile speaks for nothing.
+      // What it answers is then taken as what the renderer HOLDS, so a renderer must hydrate every
+      // load it asks its own core for: one that only read the list would be recorded as holding
+      // projects its store never had, and its next save would drop them. The boot load is the one
+      // such call (pinned in renderer/lib/savePersistence.test.ts).
       this.knownBySender.delete(senderId)
       const workspace = await this.load()
       if (platform().isOwnerClient?.(senderId) !== false) {
