@@ -196,7 +196,7 @@ export function SubagentRows({ parentNodeId, variant = 'sidebar', onBeforeOpen }
     )
   }
   return (
-    <div className="ss-subagents ss-subagents--long" role="group" aria-label="Subagents">
+    <div className="ss-subagents" role="group" aria-label="Subagents">
       <button
         type="button"
         className="ss-subagents__header"
