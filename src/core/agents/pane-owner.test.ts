@@ -332,6 +332,17 @@ describe('parseCombinedPaneOwner', () => {
     const one = [`${COMBINED_PANE_MARKER}7|/dev/pts/1|sh`, '9 9 S+   sleep 5'].join('\n')
     expect(parseCombinedPaneOwner(one)).toMatchObject({ argv: ['sleep 5'], pids: [9] })
   })
+
+  it('carries the session client count of the remote format; absent or malformed stays absent', () => {
+    const withCount = (field: string) =>
+      [`${COMBINED_PANE_MARKER}4242|/dev/pts/9|claude|%17|${field}`, '5001 5001 Sl+  claude'].join('\n')
+    expect(parseCombinedPaneOwner(withCount('2'))?.sessionClients).toBe(2)
+    expect(parseCombinedPaneOwner(withCount('0'))?.sessionClients).toBe(0)
+    // Never read as zero when it is not a count — zero would mean "nobody else is watching".
+    expect(parseCombinedPaneOwner(withCount(''))).not.toHaveProperty('sessionClients')
+    expect(parseCombinedPaneOwner(withCount('x'))).not.toHaveProperty('sessionClients')
+    expect(parseCombinedPaneOwner(REPLY)).not.toHaveProperty('sessionClients')
+  })
 })
 
 /**
@@ -378,6 +389,8 @@ describe.skipIf(!tmuxBin)('the combined remote script, under a real /bin/sh + re
     expect(owner).not.toBeNull()
     expect(owner!.tty).toMatch(/^\/dev\//)
     expect(owner!.paneId).toMatch(/^%\d+$/)
+    // A detached session: the real `#{session_attached}` reaches the parser as a count.
+    expect(owner!.sessionClients).toBe(0)
     expect(owner!.argv.join('\n')).toContain('sleep 412')
     expect(owner!.pids?.length).toBe(owner!.argv.length)
   }, 30_000)

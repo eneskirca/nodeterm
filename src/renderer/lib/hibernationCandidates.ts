@@ -71,9 +71,17 @@ export interface HibernationCandidateInputs {
   isOffscreen: (nodeId: string) => boolean
   /** Does this node have a live terminal with a registered hibernate pair? */
   isWired: (nodeId: string) => boolean
-  /** Does this node's session run on another machine (SSH project / relay tab)? Excluded in v1 —
-   *  and excluded HERE, at plan time, for the batch-slot reason in the policy's `remote` field. */
+  /** Does this node's session run on another machine (SSH project / relay tab)? Decided HERE, at
+   *  plan time, for the batch-slot reason in the policy's `remote` field. */
   isRemote: (nodeId: string) => boolean
+  /** Is this node's core a relay / remote-server tab's peer? Never eligible. */
+  isRelay: (nodeId: string) => boolean
+  /** Is this SSH-project node's connection `connected` with a verified hook tunnel? */
+  isRemoteReady: (nodeId: string) => boolean
+  /** When this SSH-project node's connection last became ready (undefined = unknown / local). */
+  remoteReadySince: (nodeId: string) => number | undefined
+  /** Was this node's last exit refused within the cooldown? */
+  isCoolingDown: (nodeId: string) => boolean
 }
 
 export function buildHibernationCandidates(
@@ -96,6 +104,10 @@ export function buildHibernationCandidates(
       hibernated: !!st?.hibernated,
       paused: !!st?.paused,
       remote: inputs.isRemote(n.id),
+      relay: inputs.isRelay(n.id),
+      remoteReady: inputs.isRemoteReady(n.id),
+      remoteReadySince: inputs.remoteReadySince(n.id),
+      coolingDown: inputs.isCoolingDown(n.id),
       recurring: !!st?.loop,
       liveSubagents: liveParents.has(n.id),
       liveBackgroundTask: st?.backgroundTaskAt !== undefined,
