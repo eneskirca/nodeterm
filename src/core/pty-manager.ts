@@ -86,8 +86,13 @@ import { isSshProgram, nativeExecFileAsync, nativeMux, resolveSshProgram, useNat
 import { NativeSshPty } from './remote-ssh/native/native-pty'
 import { windowsConptySpawnOptions } from './windows-conpty-dll'
 import { remotePtySpawnGate, type SpawnSlot } from './remote-ssh/pty-spawn-gate'
-import type { SshConnection } from '../shared/ssh'
-import { recordPendingRemoteKill, type PendingRemoteKill } from './pending-remote-kills'
+import { sshHostKey, type SshConnection } from '../shared/ssh'
+import {
+  claimPendingRemoteKill,
+  recordPendingRemoteKill,
+  remoteKillOwed,
+  type PendingRemoteKill
+} from './pending-remote-kills'
 import { probeAgentSockToPin } from './remote-ssh/agent-probe'
 import { parsePaneCursor } from './pane-cursor'
 import { classifyPaneCwd } from './pane-cwd'
@@ -2944,6 +2949,9 @@ export class PtyManager {
     // a live agent pane) — but that fold is a GUESS, and under a mount burst that saturates the
     // host's `MaxSessions` it is the WRONG guess often enough to strand a conversation. See
     // `freshUnverified`; the renderer re-asks once, after the attach, when this is set.
+    // BEFORE the freshness read, so a session ended here is seen as gone and the node cold-starts.
+    if (options.sshRemote && options.persistKey)
+      await this.settleOwedKillBeforeSpawn(options.sshRemote, options.persistKey)
     const remoteVerdict = options.sshRemote
       ? await this.remoteSessionVerdict(options.sshRemote, sessionName(options.persistKey as string))
       : undefined
@@ -3270,6 +3278,52 @@ export class PtyManager {
     }
   }
 
+  /**
+   * A remote node is about to START `nt-<id>` again: settle any kill this machine still owes that
+   * name on that host FIRST, so no debt can outlive the respawn (issue #1420).
+   *
+   * A debt is "kill this name whenever you next can", and it can belong to a node that still
+   * exists — "close project and end its sessions" keeps the nodes, an undo brings a deleted one
+   * back. The connect-time drain is fire-and-forget and races this very spawn; whichever of the two
+   * lost, a kill landed on a session a node had just attached to, or — for a debt whose payment
+   * failed that time — on live work at some later reconnect. Here the order is fixed instead: the
+   * old session is ended (the request the user actually made), THEN the new one is created, and
+   * the entry is gone either way (`claimPendingRemoteKill`: paid, or voided when the host gives no
+   * answer). The drain and this path share one in-flight payment per name, so a name is never
+   * killed twice.
+   *
+   * The ordinary spawn owes nothing and pays one small local file read for asking.
+   */
+  private async settleOwedKillBeforeSpawn(
+    sshRemote: NonNullable<PtyCreateOptions['sshRemote']>,
+    persistKey: string
+  ): Promise<void> {
+    const outcome = await claimPendingRemoteKill(
+      sshHostKey(sshRemote.conn),
+      sessionName(persistKey),
+      async (session) => {
+        const ssh = findSsh()
+        if (!ssh) return false
+        try {
+          // The probe ceiling, not the 15 s default: a spawn is WAITING on this, and its timeout
+          // already lands on the safe side (no answer ⇒ voided, the node attaches to what is there).
+          await this.confirmedProcessRun(
+            ssh,
+            remoteTmuxKillArgs(sshRemote.conn, sshRemote.controlPath, session),
+            { timeout: PROBE_TIMEOUT_MS }
+          )
+          return true
+        } catch (error) {
+          // tmux's own "can't find session" is the answer "already gone"; anything else is not one.
+          return probeSaysAbsent(error)
+        }
+      }
+    )
+    // The host's session set changed (or may have) under the cached list: the freshness read that
+    // follows must ask again, or a session just ended reads as warm and nothing resumes the agent.
+    if (outcome !== 'none') this.remoteSessions.invalidate(sshRemote.controlPath)
+  }
+
   /** Does the node's remote tmux session exist (over the project's ControlMaster)? Async so the
    *  network round-trip never blocks the main event loop. A probe that FAILED for transport
    *  reasons answers "exists": only tmux's own exit 1 is evidence of absence (probeSaysAbsent) —
@@ -3316,6 +3370,10 @@ export class PtyManager {
     persistKey: string,
     sshRemote: { controlPath: string; conn: SshConnection }
   ): Promise<boolean> {
+    // A name this machine still owes a kill is not one to attach to early: its spawn ends that
+    // session first (`settleOwedKillBeforeSpawn`), and the one created in its place needs the full
+    // connect's setup facts, exactly like any other cold start.
+    if (await remoteKillOwed(sshHostKey(sshRemote.conn), sessionName(persistKey))) return false
     return (
       (await this.remoteSessions.verdict(
         sshRemote.controlPath,
@@ -3916,7 +3974,8 @@ export class PtyManager {
       // `waitForSshRemote` rule, applied here.
       if (!plan.setupDone) {
         const verdict = await this.remoteSessionVerdict(sshRemote, name).catch(() => 'unknown' as const)
-        if (verdict !== 'present') {
+        // An owed kill ends this session at its spawn, which would then CREATE one mid-setup.
+        if (verdict !== 'present' || (await remoteKillOwed(sshHostKey(sshRemote.conn), name))) {
           return {
             kind: 'refused',
             reason: 'still-connecting',
