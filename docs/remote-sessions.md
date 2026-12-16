@@ -473,7 +473,7 @@ made the **host listener** multi-peer and packaged it.
 - **Which projects a seat opens: one tab per project the host has OPEN.** A Team seats invite
   carries no `projectId`, so the host serves its WHOLE workspace: every project, the closed ones
   too. The joiner mirrors the host's tab bar at connect time (`hostProjectsToOpen`,
-  `renderer/session/relay-tab.ts`): every open project, in host order; never a closed one (it
+  `shared/host-open-projects.ts`): every open project, in host order; never a closed one (it
   arrives with `closed: true`, which the joiner's tab bar hides — the host then said "connected"
   while the joiner saw nothing, issue #1507); a project the host cannot read (`unavailable`) only
   when it is all there is. The tab that takes the screen is the one the host is looking at
@@ -496,11 +496,44 @@ made the **host listener** multi-peer and packaged it.
   - **Nothing to show is said, two ways.** `NOTHING_OPEN_NOTICE` when the host has no open project;
     `NOTHING_PLACED_NOTICE` when it has some and none could be opened here. Either way the
     connection's one placeholder tab stands, named after the connection.
-  - **Not built: following the host's tab bar while connected.** A desktop host sends no event when
-    it opens or closes a project (canvas sync is node-level; `sharedChanged` exists only in a hosted
-    host's canvas authority), so the tab set is as of the last connect and a reconnect is what
-    updates it. A seat reconnect also still needs a fresh single-use code and the SAS on both
-    sides; a hosted team's bookmark + auto-reconnect has no seat equivalent.
+  - **Following the host's tab bar while connected.** When the host opens, closes, reopens or
+    deletes a project, the seat's tabs change to match, with no new code and no new approval.
+    - **The host nudges; it does not describe.** `relay:seat:tabs-changed` carries NO payload. Core
+      watches the host's own saves (`WorkspaceStore.saveFromRenderer` →
+      `core/relay/host-tabs-follow.ts`), asks each one the joiner's own question
+      (`hostProjectsToOpen`, now in `shared/host-open-projects.ts` so both ends use one rule) and
+      nudges when the SET changed — a reorder, a tab switch and a moved node change nothing a seat
+      would open, and saves are far too frequent to nudge on each. The seat answers by loading the
+      workspace again (`renderer/lib/seatTabFollow.ts`): the same request, through the same
+      scoping, as its connect. **So a follow can never show a seat what a fresh connect would
+      not**, and a nudge that leaked would reveal only that a tab changed.
+    - **Addressed, never broadcast.** Only a peer served the WHOLE workspace is told: open, bound
+      to no project, under no per-session policy (`core/relay/whole-workspace-peers.ts`, filled by
+      `relay-host` at `open`, emptied in its one teardown). Broadcasting and trusting the outbound
+      filters would be wrong: a hosted Editor's filter passes every event. Both policies refuse the
+      channel anyway (`EDITOR_ONLY` with no `VIEW_EVENTS` entry; `SCOPED_REFUSED`), and the guard
+      tests now scan `buildSeatApi`, so the next seat channel forces a decision too. A
+      project-scoped guest never hears about the host's other tabs, not even the timing.
+    - **What the tabs do** is the hosted team's own rule (`TeamTabs.sharedChanged`): a newly opened
+      project gets a tab bound to the same connection and does NOT take the screen; a closed one
+      loses its tab, and a user who was looking at it lands on another of that host's tabs and is
+      told why (`hostClosedTabNotice`); a tab the user closed by hand stays closed while the host
+      keeps that project open; with nothing open one placeholder holds the connection.
+    - **One pass at a time.** Nudges that arrive during a pass collapse into one more, and each
+      pass reads the host as it is when it runs — so a burst ends at the host's latest state and
+      costs a bounded number of loads. A failed load, or an answer that is not a workspace, changes
+      nothing (it is never read as "the host closed everything"). The subscription is held by the
+      session and ends with the connection; a nudge that lands between the connect's load and the
+      subscription is not lost (`RpcClient` replays events that arrived before a subscriber).
+    - **Version skew degrades to the old behaviour:** an older host never nudges (tabs stay as of
+      the last connect), and an older seat ignores the event.
+    - **Surfaces:** desktop host ↔ desktop seat. Server Edition: inert by construction — every
+      relay peer it serves is under a policy, so its address list is always empty, and a hosted
+      team already follows its shared set (`relay:hosted:shared-changed`). Mobile: not applicable,
+      the phone's standing host speaks a different vocabulary and has no tab bar to mirror.
+  - **Not built: reconnecting without a new code.** A seat reconnect still needs a fresh single-use
+    code and the SAS on both sides; a hosted team's bookmark + auto-reconnect has no seat
+    equivalent. That is a security decision (remembering a device), not a missing mechanism.
 - **Follow-up:** a seat row shows the invite email + generic connected/pending state; joining a seat
   to its presence name/color (different id spaces — renderer UUID vs ClientId) is deferred.
 
