@@ -434,7 +434,9 @@ Persistence has two layers:
   (`knownBySender`, issue #1468 — several Server Edition tabs share one store): every other entry is
   kept (`withUnspokenProjects`), read on a SCRATCH store so this store's `lastWritten`/`revs` — what
   `isSelfWrite` and the folder leg's skip compare against — never move under an unprocessed outside
-  edit, and its folder file is not written. Outside edits (git pull/sync) are detected by
+  edit, and its folder file is not written. An entry the index ON DISK no longer names (file gone,
+  unparsable, an older copy) is kept from the store's own index, never dropped: dropping it let the
+  partial-delete sweep remove its data file. Outside edits (git pull/sync) are detected by
   `core/workspace-watcher.ts` → silent reload, or a Reload/Keep-mine conflict bar when dirty; they
   ride `workspace:external-change`, and so do the phone's `appendRemoteNode` and the SSH
   reconcile, which really are "another device". The exception is a project a hosted Server Edition

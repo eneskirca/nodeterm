@@ -250,6 +250,51 @@ describe('an index that cannot be re-read while a save needs it', () => {
   })
 })
 
+describe('an index that changed on disk behind the store\'s back', () => {
+  // A hand restore under a running server, a second process on the same data dir, a crash between
+  // the corrupt-index sideline and the next write: the store still holds the index it last wrote,
+  // and the file no longer matches. The re-read that finds the projects a save must keep then
+  // answers fewer of them, or none, without failing. They are kept all the same, from the store's
+  // own index. Before that, the save dropped them and the sweep deleted their data files.
+  const expectAllKept = async (): Promise<void> => {
+    expect(await indexIds()).toEqual(['fresh', 'p1', 'p2'])
+    expect(await dataNodes('p1')).toEqual(['term-p1'])
+    expect(await dataNodes('p2')).toEqual(['term-p2'])
+    expect((await load(TAB_A)).projects.map((p) => [p.id, p.nodes.map((n) => n.id)])).toEqual([
+      ['fresh', ['term-fresh']], ['p1', ['term-p1']], ['p2', ['term-p2']]
+    ])
+  }
+
+  it('the index file is gone: a tab that loaded nothing and creates a project keeps the rest', async () => {
+    await fs.rm(indexPath())
+    expect((await load(TAB_C)).projects).toEqual([]) // a missing index reads as a first run
+    await save(TAB_C, ws([project('fresh')]))
+    await expectAllKept()
+  })
+
+  it('the index file does not parse: the projects the store indexed are kept', async () => {
+    await fs.writeFile(indexPath(), '{"version":3,"entr')
+    await save(TAB_C, ws([project('fresh')]))
+    await expectAllKept()
+  })
+
+  it('the index file is an older copy without one of them: that one is kept too', async () => {
+    const older = JSON.parse(await fs.readFile(indexPath(), 'utf-8')) as { entries: Array<{ id: string }> }
+    older.entries = older.entries.filter((e) => e.id !== 'p2')
+    await fs.writeFile(indexPath(), JSON.stringify(older))
+    await save(TAB_C, ws([project('fresh')]))
+    await expectAllKept()
+  })
+
+  it('a client that held them still deletes them', async () => {
+    const a = await load(TAB_A)
+    await fs.rm(indexPath())
+    await save(TAB_A, ws(a.projects.filter((p) => p.id !== 'p2')))
+    expect(await indexIds()).toEqual(['p1'])
+    expect(await exists(dataFile('p2'))).toBe(false)
+  })
+})
+
 describe('the desktop: one window, one client id across reloads', () => {
   const WINDOW = 1
 

@@ -1296,7 +1296,9 @@ export class WorkspaceStore {
    * have deleted: one its sender never held (`knownBySender`), or a pending adoption no owner has
    * loaded. Runs on `saveChain`. The copies come from a read-only load (no sideline, no overlay —
    * `saveNow` overlays the whole result), so a data-ref keeps its data file's canvas and a folder
-   * ref its file's. An entry that cannot be read right now is left out, as before this rule.
+   * ref its file's. A project whose own file cannot be read right now is kept as the placeholder a
+   * load makes of it. One the index on disk no longer names is kept from this store's own index.
+   * Only an index read that FAILS refuses the save (`E_SAVE_UNSPOKEN`): nothing is ever left out.
    *
    * `kept` names the copies, so `saveNow` never writes their folder files: the client said nothing
    * about them, and a file read here may hold an outside edit (a `git pull`) the watcher has not
@@ -1316,19 +1318,36 @@ export class WorkspaceStore {
     senderId?: number
   ): Promise<{ workspace: Workspace; kept: ReadonlySet<string> }> {
     const carried = new Set(workspace.projects.map((p) => p.id))
-    const unspoken = (this.index?.entries ?? [])
+    // Read once: a load running beside this step (loads do not queue on `saveChain`) replaces it.
+    const index = this.index
+    const unspoken = (index?.entries ?? [])
       .map((e) => e.id)
       .filter((id) => !carried.has(id) && (!known.has(id) || this.pendingAdoptions.has(id)))
-    if (!unspoken.length) return { workspace, kept: new Set() }
+    if (!index || !unspoken.length) return { workspace, kept: new Set() }
+    const want = new Set(unspoken)
     let stored: Workspace
+    let missing: Project[]
     try {
       stored = await new WorkspaceStore(this.remoteIO).loadInner(false)
+      missing = stored.projects.filter((p) => want.has(p.id))
+      if (missing.length < want.size) {
+        // The index on disk no longer names every one of them: it was deleted, replaced by an older
+        // copy, or left unparsable behind this store's back (a hand restore under a running server,
+        // a second process on the same data dir). The read above then answers fewer projects, or
+        // none, and it is not an error. The rule does not depend on that file — a client drops only
+        // what it held — so the rest are built from this store's own index, on a scratch store like
+        // the read above. Left out, they were dropped from the rebuilt index and the partial-delete
+        // sweep removed their data files: the only copy of every cwd-less canvas, and no
+        // `.pre-empty` copy either, because a save that carries one project empties nothing.
+        const have = new Set(missing.map((p) => p.id))
+        const own = await new WorkspaceStore(this.remoteIO).loadV3(structuredClone(index), false)
+        missing = [...missing, ...own.projects.filter((p) => want.has(p.id) && !have.has(p.id))]
+        if (!stored.activeProjectId) stored = { ...stored, activeProjectId: own.activeProjectId }
+      }
     } catch (err) {
       // The index cannot be read, so nothing can be carried — and nothing may be dropped either.
       throw Object.assign(new Error(`a save omitted projects its client never loaded, and the index could not be re-read to keep them: ${String(err)}`), { code: 'E_SAVE_UNSPOKEN' })
     }
-    const want = new Set(unspoken)
-    const missing = stored.projects.filter((p) => want.has(p.id))
     const kept = missing.filter((p) => !known.has(p.id))
     if (kept.length) {
       console.warn(`[workspace] save from client ${senderId ?? '?'} omitted ${kept.length} project(s) it never loaded (${kept.map((p) => p.id).join(', ')}); kept`)
