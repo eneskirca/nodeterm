@@ -75,5 +75,88 @@ describe('Eco over SSH — wiring', () => {
     const listener = between(canvas, 'return window.nodeTerminal.sshProject.onStatus((e) => {', '// Keep the cause for the banner.')
     expect(listener).toContain('.setHookTunnelLost(')
     expect(listener).toContain('.setStatus(')
+    // The verdict's SENSE, not only its presence: verified means not lost.
+    expect(listener).toContain('.setHookTunnelLost(e.projectId, !e.hookTunnelVerified)')
+  })
+
+  it('the first failed tunnel probe reaches the store, and never the reconnect path', () => {
+    // `hookTunnelSuspect` is main's early, banner-less signal: without it a loss the repair heals
+    // silently leaves `readySince` untouched, and a `done` from before the lost hook events would
+    // still count as idle evidence.
+    const listener = between(canvas, 'return window.nodeTerminal.sshProject.onStatus((e) => {', '// Keep the cause for the banner.')
+    const branch = between(listener, 'if (e.hookTunnelSuspect !== undefined) {', '}')
+    expect(branch).toContain('.setHookTunnelLost(e.projectId, e.hookTunnelSuspect)')
+    expect(branch).toMatch(/\n\s*return\b/)
+    // Handled before the status is touched: a probe event carries `status: 'connected'` and must
+    // not read as a reconnect (which stamps a ready time of its own and respawns terminals).
+    expect(at(listener, 'if (e.hookTunnelSuspect !== undefined) {')).toBeLessThan(at(listener, 'setSshStatus('))
+    expect(at(listener, 'if (e.hookTunnelSuspect !== undefined) {')).toBeLessThan(at(listener, '.setStatus('))
+  })
+})
+
+/**
+ * The facts themselves. The pins above prove each gate exists and decides; these prove what each
+ * gate is FED, because every one of them was replaceable by a constant with the suite green
+ * (review of the SSH change: `remoteReady: true`, `relay: false`, a ready time of 0, an own-client
+ * count of 2, `isRemoteReady: () => true` in the sweep, the cooldown comparison inverted).
+ */
+describe('Eco over SSH — what the gates are fed', () => {
+  const pair = between(src, 'const unregisterHibernate = registerAgentHibernate(', 'const unregisterPause = registerAgentPause(')
+  const exit = between(pair, 'exit: guardConcurrentRestart(', 'resume: guardConcurrentRestart(')
+
+  it('the exit re-asks the remote question with live facts, read at fire time', () => {
+    const args = between(exit, 'remoteHibernationAllowed({', '})')
+    for (const fact of [
+      'remote: offscreenRemoteRef.current,',
+      'relay: relaySessionRef.current,',
+      'remoteReady: sshScopeReadyForEco(ecoScope),',
+      'remoteReadySince: ecoScope ? useSshConn.getState().readySinceByProject[ecoScope] : undefined,',
+      'lastEventAt: agentStatusStore.getState().byId[id]?.lastEventAt'
+    ])
+      expect(args, fact).toContain(fact)
+    // The scope is the ref's CURRENT value, taken inside the closure.
+    expect(exit).toContain('const ecoScope = ecoSshScopeRef.current')
+  })
+
+  it("this desktop's share of a remote session is exactly ONE client, the painter", () => {
+    // Two would let a phone attached over its own SSH be read as ours and the session it is
+    // watching be exited.
+    expect(exit).toContain('remoteSessionWatchedElsewhere(exitOwner?.sessionClients, 1)')
+  })
+
+  it('only an SSH-project terminal of THIS machine gets a scope; a relay tab never does', () => {
+    const scope = between(src, 'ecoSshScopeRef.current =', 'const nodeIsRemote = offscreenRemoteRef.current')
+    expect(scope).toMatch(/!relaySession && data\.sshRemoteTmux && data\.ssh\s*\?\s*sshConnectionScope\(data\.ssh as SshConnection\)\s*:\s*null/)
+    expect(src).toContain('setNodeRemote(id, nodeIsRemote ? { relay: relaySession, sshScope: ecoSshScope } : null)')
+    expect(src).toContain('const relaySession = offscreenCoreIsRemote(session.source)')
+  })
+
+  it('readiness is read from the store for the node\'s own scope, and no scope is never ready', () => {
+    const ready = between(src, 'function sshScopeReadyForEco(scope: string | null): boolean {', '\n}\n')
+    expect(ready).toContain('if (!scope) return false')
+    for (const read of [
+      'status: s.statusByProject[scope],',
+      'hookEndpointPath: s.byProject[scope]?.hookEndpointPath,',
+      'hookTunnelLost: s.hookTunnelLostByProject[scope]'
+    ])
+      expect(ready, read).toContain(read)
+    const published = between(src, 'export function isNodeRemoteReady(nodeId: string): boolean {', '\n}\n')
+    expect(published).toContain('return sshScopeReadyForEco(remoteNodes.get(nodeId)?.sshScope ?? null)')
+    const since = between(src, 'export function nodeRemoteReadySince(nodeId: string): number | undefined {', '\n}\n')
+    expect(since).toContain('return scope ? useSshConn.getState().readySinceByProject[scope] : undefined')
+    const relay = between(src, 'export function isNodeRelay(nodeId: string): boolean {', '\n}\n')
+    expect(relay).toContain('return !!remoteNodes.get(nodeId)?.relay')
+  })
+
+  it('the sweep hands the plan the nodes\' own answers, and a cooldown that is still running', () => {
+    const sweep = between(canvas, 'const candidates = buildHibernationCandidates({', 'const ids = planHibernation(')
+    for (const wire of [
+      'isRemote: isNodeRemote,',
+      'isRelay: isNodeRelay,',
+      'isRemoteReady: isNodeRemoteReady,',
+      'remoteReadySince: nodeRemoteReadySince,',
+      'isCoolingDown: (nodeId) => (refusedUntil.get(nodeId) ?? 0) > Date.now(),'
+    ])
+      expect(sweep, wire).toContain(wire)
   })
 })
