@@ -673,6 +673,25 @@ describe('buildStatusList', () => {
     expect(sections.find((s) => s.kind === 'working')!.rows.map((r) => r.id)).toContain('i1')
   })
 
+  it('does not lift a session whose CLI is known to be gone', () => {
+    // Subagents run inside the parent's process. A card still working under a session we exited,
+    // that announced its exit or that was seen dead can only be a lost end.
+    const gone: Partial<AgentNodeStatus>[] = [
+      { dropped: true },
+      { hibernated: true },
+      { paused: true },
+      { sessionEnded: true }
+    ]
+    for (const fact of gone) {
+      const st = { ...status, d1: { ...status.d1, ...fact } }
+      const sections = buildStatusList(proj, null, 'p1', lookupFromMap(st), '', fanoutOf('d1'))
+      const idle = sections.find((s) => s.kind === 'idle')!.rows.find((r) => r.id === 'd1')
+      expect(idle, JSON.stringify(fact)).toBeDefined()
+      // Not lifted, so it keeps the clock of its finished turn.
+      expect(idle!.statusUpdatedAt).toBe(200)
+    }
+  })
+
   it('never lifts a parent that needs the user out of Need attention', () => {
     const sections = buildStatusList(proj, null, 'p1', lookupFromMap(status), '', fanoutOf('a1'))
     expect(sections.find((s) => s.kind === 'attention')!.rows.map((r) => r.id)).toContain('a1')
@@ -1011,6 +1030,26 @@ describe('what releases a row lifted to Running: real events, real stores', () =
     expect(useAgentNodes.getState().byId['c1']?.state).toBe('working')
     expect(sectionOf()).toBe('unknown')
     apply({ sessionId: 's2', state: 'done' })
+    expect(sectionOf()).toBe('idle')
+  })
+
+  it('a CLI seen dead in its pane releases it at once, and a cleared alarm lifts it again', () => {
+    fanOutThenStop()
+    expect(sectionOf()).toBe('working')
+    // The liveness check found a bare shell where the agent was (the DROPPED chip on the node).
+    status.getState().setDropped(N, true)
+    expect(useAgentNodes.getState().byId['c1']?.state).toBe('working')
+    expect(sectionOf()).toBe('idle')
+    status.getState().setDropped(N, false)
+    expect(sectionOf()).toBe('working')
+  })
+
+  it('a paused or hibernated session is not held Running by the cards it left', () => {
+    fanOutThenStop()
+    status.getState().setPaused(N, true)
+    expect(sectionOf()).toBe('idle')
+    status.getState().setPaused(N, false)
+    status.getState().setHibernated(N, true)
     expect(sectionOf()).toBe('idle')
   })
 

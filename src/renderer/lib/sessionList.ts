@@ -393,7 +393,13 @@ function toRow(
   // likely still waiting, and Running would bury the one hint the row has left, its "seen" clock.
   const lastSaid = status?.state === undefined ? status?.lastSeen?.state : undefined
   const askedWhenLastSeen = lastSaid === 'waiting' || lastSaid === 'blocked'
-  const lifted = fanoutWorking && !status?.unread && !askedWhenLastSeen
+  // Nor a session whose CLI is known to be gone: we exited it (`hibernated`, `paused`), it announced
+  // its exit (`sessionEnded`) or its pane was seen at a bare shell (`dropped`, usually the OOM
+  // killer). The same four facts as `agentProcessInPane`. Subagents run inside that process, so a
+  // card still `working` there is one whose end can no longer arrive; without this the row read
+  // Running over a dead session until the stale sweep, while its node said DROPPED.
+  const cliGone = !!(status?.hibernated || status?.paused || status?.dropped || status?.sessionEnded)
+  const lifted = fanoutWorking && !status?.unread && !askedWhenLastSeen && !cliGone
   const statusKind = sessionStatusKind(status?.state, lifted)
   // The status clocks belong to the session's own state. A row lifted to Running by its subagents
   // has no clock for THAT state, so it shows no age rather than the age of its finished turn.
