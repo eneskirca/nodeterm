@@ -5527,6 +5527,9 @@ export function Canvas() {
           ? undefined
           : (p) => useProjects.getState().adoptProject(p),
         setActiveProject: (id) => useProjects.getState().setActive(id),
+        // A Team Access connection that is live but has no open host project to show says so
+        // (#1507) instead of leaving an empty tab to be read as a failed connect.
+        notice: (text) => setNotice({ kind: 'info', text }),
         ...(hosted
           ? {
               hosted: true,

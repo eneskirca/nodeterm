@@ -470,6 +470,15 @@ made the **host listener** multi-peer and packaged it.
 - **Backend contract (separate repo, api.nodeterm.dev):** the `seats` signer (Stripe per-seat
   subscription → webhook → the Ed25519 payload), optional real email delivery of invites (v1 the app
   generates + the user shares), and v2 server-side seat enforcement. Documented, not built here.
+- **Which project a seat's tab opens.** A Team seats invite carries no `projectId`, so the host
+  serves its WHOLE workspace: every project, the closed ones too. The joiner's tab still shows ONE
+  of them, chosen by `hostProjectToOpen` (`renderer/session/relay-tab.ts`): never a project the host
+  has closed (it arrives with `closed: true`, which the joiner's tab bar hides — the host then said
+  "connected" while the joiner saw nothing, issue #1507); among the open ones the host's active
+  project, else the first in host order; a project the host cannot read (`unavailable`) only when it
+  is all there is. With nothing open the labelled empty tab opens and `NOTHING_OPEN_NOTICE` says
+  why. **Not built:** one tab per open project that follows the host's tab bar (a hosted team has
+  it, through `placeProjects`); a seat that wants a second project needs a second invite today.
 - **Follow-up:** a seat row shows the invite email + generic connected/pending state; joining a seat
   to its presence name/color (different id spaces — renderer UUID vs ClientId) is deferred.
 
