@@ -50,6 +50,8 @@ import { countOpenProjects } from '../shared/project-limit'
 import { SYSTEM_NODE_COLORS } from '../shared/node-colors'
 import { codedError } from './relay/admin-error'
 import { createLaunchClaimLedger } from './launch-claim-ledger'
+import { createHostTabsFollow } from './relay/host-tabs-follow'
+import { wholeWorkspacePeers } from './relay/whole-workspace-peers'
 
 /** What `WorkspaceStore.adoptFolder` did: the project now holding the folder, and whether this call
  *  added it (`created: false` = an existing project already held the same real directory). */
@@ -378,6 +380,14 @@ export class WorkspaceStore {
   private pendingAdoptions = new Set<string>()
   /** Exactly-once claim of renderer-delivered held launches across viewers (#1173). */
   private readonly launchClaims = createLaunchClaimLedger()
+  /** Nudges the relay peers served this core's whole workspace when a renderer save changed which
+   *  projects a seat has tabs for (issue #1507, relay/host-tabs-follow.ts). Addressed one by one
+   *  (`sendTo`), never broadcast. Inert wherever no such peer exists — the Server Edition serves
+   *  every relay peer under a policy, so its list is always empty. */
+  private readonly hostTabsFollow = createHostTabsFollow({
+    peers: () => wholeWorkspacePeers.ids(),
+    tell: (id) => platform().sendTo(id, IPC.relaySeatTabsChanged)
+  })
   /** The content authority, when this process runs one (Server Edition hosting a team). */
   private contentAuthority: ContentAuthorityHooks | null = null
 
@@ -1239,8 +1249,13 @@ export class WorkspaceStore {
    * before the enqueue: an await ahead of it would let a later save overtake this one.
    */
   private saveFromRenderer(workspace: Workspace, localOnly: boolean): Promise<void> {
-    const run = this.saveChain.then(async () =>
-      this.saveNow(this.pendingAdoptions.size ? await this.withPendingAdoptions(workspace) : workspace, localOnly))
+    const run = this.saveChain.then(async () => {
+      const saved = this.pendingAdoptions.size ? await this.withPendingAdoptions(workspace) : workspace
+      await this.saveNow(saved, localOnly)
+      // Only once the save has landed: a seat answers the nudge by loading the workspace, and must
+      // then read this save, not the one before it.
+      this.hostTabsFollow.saved(saved)
+    })
     this.saveChain = run.catch(() => {})
     return run
   }
