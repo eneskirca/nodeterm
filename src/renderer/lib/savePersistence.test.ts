@@ -167,3 +167,75 @@ describe('workspaceLoadRetryDelay', () => {
     expect([1, 2, 3, 4, 5, 6, 50].map(workspaceLoadRetryDelay)).toEqual([1000, 2000, 4000, 8000, 10_000, 10_000, 10_000])
   })
 })
+
+describe('no whole-workspace save leaves the renderer before the boot load hydrated (issue #1468)', () => {
+  // Same reason as the call-site block above: Canvas has no render harness, so its wiring is pinned
+  // by reading it. The core refuses to drop what a client never held, which is the authority; these
+  // keep the renderer from asking, and, the other way round, keep the gate from staying shut: a
+  // gate that never opens refuses every save without a strip or a log line.
+  const SRC = fs
+    .readFileSync(path.join(__dirname, '..', 'canvas', 'Canvas.tsx'), 'utf8')
+    .replace(/\r\n/g, '\n')
+  const GATE = 'canSendWorkspaceSave(hydratedRef.current)'
+  const SAVE = 'api.workspace.save('
+  /** The source between the previous save call (or the top) and each save call. */
+  const leadIns = (): string[] => {
+    const parts = SRC.split(SAVE)
+    return parts.slice(0, -1)
+  }
+
+  it('Canvas has exactly three save call sites: the boot save, writeDisk and the launch barrier', () => {
+    expect(leadIns()).toHaveLength(3)
+  })
+
+  it('every renderer save outside the boot path is gated on the hydrated ref', () => {
+    const [, writeDisk, launch] = leadIns()
+    // The gate is the last thing before the call: nothing between them can skip it.
+    expect(writeDisk.slice(-200)).toContain(`if (!${GATE}) return false\n    try {\n      await `)
+    expect(launch.slice(-160)).toContain(`if (!${GATE}) throw new Error('the workspace has not loaded yet')\n        await `)
+  })
+
+  it('the boot save runs only after the hydrate, and never when the load returned no projects', () => {
+    const [boot] = leadIns()
+    const hydrate = boot.lastIndexOf('useProjects.getState().hydrate({ ...ws, projects })')
+    const skip = boot.lastIndexOf('if (!ws.projects.length) return\n')
+    expect(hydrate).toBeGreaterThan(-1)
+    expect(skip).toBeGreaterThan(hydrate)
+    // Nothing but the comment-free tail separates the skip from the save.
+    expect(boot.slice(skip).trim()).toBe('if (!ws.projects.length) return')
+  })
+
+  it('the gate opens the moment the store is hydrated, and an edit refused before that is re-armed', () => {
+    expect(SRC).toContain(
+      'useProjects.getState().hydrate({ ...ws, projects })\n        hydratedRef.current = true\n'
+    )
+    expect(SRC).toContain('if (dirtyRef.current) setResaveTick((v) => v + 1)')
+    // Opened in exactly one place, and never closed again.
+    expect(SRC.split('hydratedRef.current = ').length - 1).toBe(1)
+  })
+
+  it('a rejected boot load says so and asks again instead of leaving an empty store behind', () => {
+    expect(SRC).toContain("setNotice({ kind: 'error', text: WORKSPACE_LOAD_RETRY_TEXT, sticky: true })")
+    expect(SRC).toContain('loadRetry = setTimeout(() => loadWorkspace(attempts + 1), workspaceLoadRetryDelay(attempts + 1))')
+    expect(SRC).toContain('if (loadRetry) clearTimeout(loadRetry)')
+  })
+
+  it('no other renderer module sends a whole-workspace save', () => {
+    const root = path.join(__dirname, '..')
+    const offenders: string[] = []
+    const walk = (dir: string): void => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) walk(full)
+        else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) {
+          const text = fs.readFileSync(full, 'utf8')
+          // A call, not a mention in a comment: `.workspace.save(` followed by an argument.
+          const calls = text.split('\n').filter((line) => /\.workspace\.save\(/.test(line) && !/^\s*(\/\/|\*|\/\*)/.test(line))
+          if (calls.length) offenders.push(path.relative(root, full).split(path.sep).join('/'))
+        }
+      }
+    }
+    walk(root)
+    expect(offenders).toEqual(['canvas/Canvas.tsx'])
+  })
+})
