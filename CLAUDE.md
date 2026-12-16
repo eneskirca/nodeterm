@@ -8671,6 +8671,20 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
   losing the centre. The free-rect solve (`solveFitFrame` / `solveFitPadding`) stays where it earns
   its keep: `fitAll`, which fits EVERY node and would otherwise tuck them under the dock.
   Unknowable size or no pane ⇒ the camera **stands still**.
+  **A travel never derives its destination from a mid-flight read (issue #1401).** The animated
+  `setViewport` interpolates with a curve that pulls the zoom OUT while it pans, even between two
+  viewports of the same zoom, so for those 300ms `getZoom()` / `getViewport().zoom` is a value
+  nobody chose. A travel that KEEPS the zoom (`focusZoomToNode` off, the minimap click) used to read
+  it, so a second travel started mid-flight (fast ⌘←/→, or simply a minimap double-click: its first
+  click pans, its second goes to the node) kept the pulled-out zoom for good. Travel therefore flies
+  through `lib/cameraFlight` (`cameraFlight.flyTo`, via `flyToNodeFocus` / `flyToPoint` in
+  lib/nodeFocus) and asks `cameraFlight.restingZoom()` for the zoom to keep: the destination of the
+  flight in the air, else the live zoom. **Never call `getZoom()` in Canvas to build a destination**
+  (canvas-wiring.test pins that there is no such call). The flight recognises its own frames by the
+  `ease` it hands the engine, and `onMove` must keep calling `cameraFlight.noteMove()` FIRST: that
+  is how it learns a wheel, a pinch or another command took the camera and stops answering for a
+  zoom the user has left. Other animated commands (fit view, zoom in/out/presets, layout restore)
+  are strangers to it by design: while one of them flies, the zoom to keep is the live one.
   **ONE exception, and it is not a walk-back of that rule (issue #743): a MAXIMIZED node**
   (`isMaximized` — `data.premaxRect`, the flag `maximizeNodeToRect` writes and
   `restoreMaximizedNode` clears) is framed against the same rectangle `maximizeTargetRect` placed
