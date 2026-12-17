@@ -5139,6 +5139,22 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   card's file on the host; Mobile N/A (no subagent cards). `src/shared/chat-fixtures/claude/` is a
   new fixture directory the iOS repo's copy will see, with nothing to implement there (the phone
   never sets `subagentFile`).
+  **Both lists are bounded (issue #1479, 2026-12).** One row per card with no cap left the card
+  modal's terminal 0px tall after thirty calls, and one session's rows pushed the others out of the
+  sidebar. Now the rows sit in a capped list with its own scroll (`.card-subagents__list` 132px,
+  `.ss-subagents__list` 139px) under a row that folds it; the modal also offers "Clear finished"
+  (`clearFinishedForParent`, the turn boundary's own clear: pinned cards stay). Rules: (1) the card
+  modal's terminal comes first: `.kanban-modal__body` is `flex: 1 1 200px` and `.card-subagents`
+  shrinks a thousand times faster down to its fold row, so a section added above the body must not
+  be able to take those 200px either (cap it, or let it shrink); (2) the modal's fold is decided
+  when the card opens (folded unless one is working) and never follows the state, because every
+  height change there resizes the live terminal; the sidebar's long list (more than
+  `SIDEBAR_FOLD_ABOVE` rows; shorter ones are drawn as before) does follow it; (3) a click is the
+  person's choice per node and surface for the app run (`state/subagentFold.ts`); (4) a capped
+  list opens at its first working row from layout offsets, never `scrollIntoView` (it scrolls the
+  sidebar too) and never `getBoundingClientRect` (the modal mounts mid `kanban-pop` scale).
+  The heights are held by a real-browser test (`scripts/subagent-list-layout.test.ts`, skipped
+  without Chrome); jsdom holds the structure and the CSS rules (`SubagentRows.test.tsx`).
   **Device checklist** (jsdom only so far): (a) the 480 × 560 chat card in dark, light and Liquid
   Glass; (b) a wheel over the thread scrolls it, not the canvas; (c) "Add to chat" from a card's
   thread into the parent, both legs; (d) a working subagent's thread grows in the open card; (e) an
@@ -9604,6 +9620,19 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
     share ONE rule, `cardBadge`, so a chip cannot select cards whose badge says something else. They
     narrow session cards only (like local labels); they AND with the label filter and OR within
     themselves.
+  - **The card's top row: the status badge never gives way** (issue #1493). `SessionCard`'s row is
+    `[kanban-card__main][kind][badge][unread]`. The badge and the unread dot are the row's own
+    children and never shrink; everything that gives way lives in `kanban-card__main` (the title,
+    96px floor) and its `kanban-card__chips` cluster, which drops below the title when it does not
+    fit beside it and may run on under the badge up to the row's width (`100cqw`; the row is a size
+    container, so a child of the row must not be `position: fixed` — the chips' menus and dialogs
+    are portals). **A new chip goes INSIDE `kanban-card__chips`, never at the row's level**: as a
+    row child that cannot shrink it pushes the badge past the card's edge again (that row was one
+    unshrinkable line, and a coordinator with a subagent and two ports showed no RUNNING / NEEDS YOU
+    at all). `SessionCard.badge-layout.test.tsx` pins the structure with the real chips,
+    `styles.kanban.test.ts` the rules; jsdom measures no layout, so a change here is checked in a
+    real browser at the 288px column with every chip on. Both boards draw this one component; the
+    canvas node header is a separate layout and was not changed.
   - **Board-log folding is a VIEW** (`lib/boardLogCollapse.ts`, `BoardLogFeed`): consecutive events
     by the same author (name AND colour) of the same type within two minutes of the run's NEWEST row
     render as one "×N" row that expands in place; the jsonl is never rewritten. The window is

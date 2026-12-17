@@ -685,6 +685,7 @@ import { isJoinCode } from '@shared/relay-join-code'
 import { createHostedJoiner, type HostedJoiner, type HostedMountOutcome } from '../lib/hostedJoin'
 import { createTeamTabs, reconcileTeamTabs, type TeamTabs } from '../lib/hostedTeamTabs'
 import { isOpenTab, teamTabStoreOps } from '../lib/hostedTeamTabStore'
+import { relayTabPlacer, seatMount } from '../lib/relayTabPlacer'
 import { HOSTED_APPROVAL_WAIT_MS, isReadOnlyRole, stripIpcPrefix, viewerBannerText } from '../lib/hostedTeam'
 import { answerHostedRequest, type HostedAnswer } from '../lib/hostedOwner'
 import { headRequest, type QueuedRequest } from '../lib/hostedPendingQueue'
@@ -5496,7 +5497,11 @@ export function Canvas() {
   // back to the caller (the hosted joiner decides whether to retry or say so) instead of alerting.
   // A hosted team's one connection serves one tab per project it shares (`teamTabs`), and follows
   // the host's share changes for as long as it lives.
-  // Absent = a pairing offer, exactly as before. Resolves with the outcome only for `hosted`.
+  // Absent = a pairing offer (a seat, Team Access): the legacy api, the short approval wait and an
+  // alert on failure, as before. Its one connection serves one tab per project the host has OPEN,
+  // through the same tab model (lib/relayTabPlacer.ts); it does not follow the host's tab bar
+  // while connected (a reconnect brings the set up to date). Resolves with the outcome only for
+  // `hosted`.
   const mountRemoteMirror = useCallback(
     (
       connectionId: string,
@@ -5506,47 +5511,50 @@ export function Canvas() {
       hosted?: HostedMountOpts
     ): Promise<HostedMountOutcome | null> => {
       if (relayTabsRef.current.has(connectionId)) return Promise.resolve(null)
+      // A seat (Team Access): one tab per project the host has OPEN, through the same tab model as
+      // a hosted team. A reconnect reuses its greyed tabs (the clicked one included, even unbound),
+      // follows what the host has open now, and lands on the tab the user clicked.
+      const seat = hosted
+        ? null
+        : seatMount(teamTabs, { connectionId, label, reconnectProjectId, staleSessionId })
       return openRelayTab(connectionId, label, {
         relayClient: window.nodeTerminal.relayClient,
         addProject: reconnectProjectId
           ? () => {
-              // A hosted reconnect whose tab was closed or deleted while it connected must never
-              // bind to it (or un-grey it): refused here, the new session is disposed (R40).
-              if (hosted && !isOpenTab(reconnectProjectId)) {
+              // A reconnect whose tab was closed or deleted while it connected must never bind to
+              // it (or un-grey it): refused here, the new session is disposed (R40).
+              if (!isOpenTab(reconnectProjectId)) {
                 throw new Error('The tab this reconnect was for is closed.')
               }
               return { id: reconnectProjectId } // reconnect: reuse the existing tab, don't spawn one
             }
-          : // The host shared nothing to adopt: an EMPTY relay tab — `remote`, like every relay tab,
-            // or it would be saved as a local project carrying the host's node ids and resolve to
-            // the LOCAL session once its relay session is gone.
+          : // The placer answered no tab at all (it never does: it keeps a placeholder): an EMPTY
+            // relay tab — `remote`, like every relay tab, or it would be saved as a local project
+            // carrying the host's node ids and resolve to the LOCAL session once its relay session
+            // is gone.
             (name) => addRelayTab(name),
-        // First connect adopts the host's shared project (its nodes, fresh id). On reconnect the
-        // existing tab (with its nodes) is reused via addProject above, so no adopt lever is passed.
-        adoptProject: reconnectProjectId
-          ? undefined
-          : (p) => useProjects.getState().adoptProject(p),
         setActiveProject: (id) => useProjects.getState().setActive(id),
+        // A seat connection that is live but has no tab for any host project says so (#1507)
+        // instead of leaving its placeholder to be read as a failed connect.
+        notice: (text) => setNotice({ kind: 'info', text }),
         ...(hosted
           ? {
               hosted: true,
               timeoutMs: HOSTED_APPROVAL_WAIT_MS,
               activate: hosted.activate,
               // One tab per project the team shares, under the host's own ids. A reconnect reuses
-              // the tabs the stale (offline) session still holds, greyed, by id.
-              placeProjects: (projects: Project[]) => {
-                const existing = staleSessionId ? projectIdsBoundToSession(staleSessionId) : []
-                // A reconnect whose team tabs were ALL closed meanwhile must not bring them back (R40).
-                if (reconnectProjectId && !existing.some((id) => isOpenTab(id))) {
-                  throw new Error('The tab this reconnect was for is closed.')
-                }
-                return teamTabs.place({ hostId: hosted.hostId, label }, projects, existing, {
-                  keepActive: !hosted.activate
-                })
-              },
+              // the tabs the stale (offline) session still holds, greyed, by id; one whose team
+              // tabs were ALL closed meanwhile brings none of them back (R40).
+              placeProjects: relayTabPlacer(teamTabs, {
+                teamId: hosted.hostId,
+                label,
+                staleSessionId,
+                reconnect: !!reconnectProjectId,
+                keepActive: !hosted.activate
+              }),
               ...(hosted.focusProjectId ? { focusProjectId: hosted.focusProjectId } : {}),
             }
-          : {}),
+          : seat!.deps),
       })
         .then((tab): HostedMountOutcome | null => {
           relayTabsRef.current.set(connectionId, tab)
@@ -5555,19 +5563,22 @@ export function Canvas() {
           // The live binding only — never the offline sentinel an unbound remote tab falls back to.
           const bound = boundSessionForProject(tab.projectId)
           const api = bound?.id === tab.sessionId ? bound.api : null
-          if (reconnectProjectId) {
-            // The fresh session is now bound to the tab (openRelayTab rebound the SAME project id),
-            // so it is finally safe to drop the stale offline session it replaced. Disposing only
-            // AFTER a successful rebind is what keeps a FAILED reconnect reconnectable: if approval
-            // never lands, the stale session stays bound, so the next attempt still finds it
-            // (`boundSessionForProject` in reconnectRelay) and a hosted remount still finds the tabs
-            // it served (`projectIdsBoundToSession` in placeProjects). The tab stays greyed either
-            // way: an unbound remote tab resolves to the offline relay session.
-            if (staleSessionId) {
-              disposeSession(staleSessionId)
-              if (hosted) useHostedTeams.getState().forget(staleSessionId)
+          // The offline sessions whose tabs this mount took over: the one a reconnect named, and
+          // for a seat whatever its placer found (lib/relayTabPlacer.ts).
+          const replaced = seat ? seat.replacedSessions() : staleSessionId ? [staleSessionId] : []
+          if (reconnectProjectId || replaced.length > 0) {
+            // The fresh session is now bound to the tabs (openRelayTab rebound the SAME project
+            // ids), so it is finally safe to drop the stale offline session it replaced. Disposing
+            // only AFTER a successful rebind is what keeps a FAILED reconnect reconnectable: if
+            // approval never lands, the stale session stays bound, so the next attempt still finds
+            // it (`boundSessionForProject` in reconnectRelay) and a remount still finds the tabs it
+            // served (`projectIdsBoundToSession` in the placer). The tab stays greyed either way:
+            // an unbound remote tab resolves to the offline relay session.
+            for (const id of replaced) {
+              disposeSession(id)
+              if (hosted) useHostedTeams.getState().forget(id)
             }
-            // Back online: un-grey every tab the connection serves (a hosted team's are several).
+            // Back online: un-grey every tab the connection serves (they are several).
             for (const id of tab.projectIds) useProjects.getState().setProjectUnavailable(id, false)
           }
           // A background (unrequested) reconnect did not switch tabs — but if one of its tabs is
@@ -5791,10 +5802,15 @@ export function Canvas() {
     (projectId: string) => {
       // A hosted team's tab reconnects from its bookmark: no code to paste.
       if (hostedJoinerRef.current?.reconnectTab(projectId)) return
-      const label = useProjects.getState().getProject(projectId)?.name ?? 'Remote host'
       // The live binding only (never the offline sentinel): an unbound tab has no stale session.
       const bound = boundSessionForProject(projectId)
       const staleSessionId = bound?.source === 'relay' ? bound.id : undefined
+      // The CONNECTION's name, not the clicked tab's: one code brings back every tab the
+      // connection served, and its placeholder (a host with nothing open) is named after it.
+      const label =
+        (bound?.source === 'relay' ? bound.label : undefined) ??
+        useProjects.getState().getProject(projectId)?.name ??
+        'Remote host'
       void reconnectRelayTab(projectId, {
         promptForOffer: async () => {
           const offer = await promptDialog({ message: "Paste the host's new pairing code:" })

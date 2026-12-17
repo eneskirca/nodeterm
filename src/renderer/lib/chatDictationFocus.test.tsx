@@ -179,6 +179,7 @@ describe('shortcutDictationFocus (both shortcut paths decide with it)', () => {
 
   it('the chat panel marks its node, so a node-named mic can find its chat view', async () => {
     const src = readFileSync(resolve(__dirname, '../nodes/ChatPanel.tsx'), 'utf8').replace(/\r\n/g, '\n')
-    expect(src).toMatch(/className="term-chat nodrag nowheel" data-chat-node-id=\{nodeId\}/)
+    // `\s+`, not one space: the attributes are free to wrap onto their own lines (#1497 did).
+    expect(src).toMatch(/className="term-chat nodrag nowheel"\s+data-chat-node-id=\{nodeId\}/)
   })
 })

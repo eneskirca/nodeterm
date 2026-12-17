@@ -4,6 +4,10 @@ import {
   handleRelayDrop,
   reconnectRelayTab,
   tabClickAction,
+  hostProjectToOpen,
+  hostProjectsToOpen,
+  NOTHING_OPEN_NOTICE,
+  NOTHING_PLACED_NOTICE,
   type RelayTabDeps,
   type RelayReconnectDeps,
 } from './relay-tab'
@@ -71,24 +75,32 @@ function fakeBridgedApi(ws: Workspace = { version: 2, activeProjectId: '', proje
   return { api, ptyCreate, presenceUnsub, workspaceLoad, onAgentStatus, agentStatusUnsub }
 }
 
+/** `adoptProject` is what the DEFAULT placer calls, once per project it is offered: a tab under the
+ *  host's own id, as the real placer opens it (lib/relayTabPlacer.ts). A test that needs a refusing
+ *  placer, or one that cannot open a project, passes its own. */
 function makeDeps(over: Partial<RelayTabDeps> & { handle: RelayApiHandle }): {
   deps: RelayTabDeps
   addProject: ReturnType<typeof vi.fn>
   adoptProject: ReturnType<typeof vi.fn>
   setActiveProject: ReturnType<typeof vi.fn>
+  notice: ReturnType<typeof vi.fn>
 } {
   const addProject = vi.fn((_label: string) => ({ id: 'proj-1' }))
-  const adoptProject = vi.fn((p: Project) => ({ id: `${p.id}-adopted` }))
+  const adoptProject = vi.fn((p: Project) => ({ id: p.id }))
   const setActiveProject = vi.fn()
+  const notice = vi.fn()
   const deps: RelayTabDeps = {
     relayClient: over.relayClient ?? fakeRelayClient(),
     addProject: over.addProject ?? addProject,
-    adoptProject: 'adoptProject' in over ? over.adoptProject : adoptProject,
+    placeProjects: over.placeProjects ?? ((projects) => projects.map((p) => adoptProject(p).id)),
     setActiveProject: over.setActiveProject ?? setActiveProject,
+    notice: over.notice ?? notice,
     buildApi: () => over.handle,
     timeoutMs: over.timeoutMs,
+    ...(over.hosted ? { hosted: true } : {}),
+    ...(over.focusProjectId ? { focusProjectId: over.focusProjectId } : {}),
   }
-  return { deps, addProject, adoptProject, setActiveProject }
+  return { deps, addProject, adoptProject, setActiveProject, notice }
 }
 
 beforeEach(() => {
@@ -226,10 +238,10 @@ describe('openRelayTab (connect → tab → mount)', () => {
     expect(adopted.name).toBe("Ayşe's Project")
     expect(adopted.nodes.map((n) => n.id)).toEqual(['terminal-a', 'terminal-b'])
 
-    // The relay session is bound to the ADOPTED (fresh) project id, and that tab is active.
-    expect(tab.projectId).toBe('host-proj-adopted')
-    expect(sessionForProject('host-proj-adopted').id).toBe(tab.sessionId)
-    expect(setActiveProject).toHaveBeenCalledWith('host-proj-adopted')
+    // The relay session is bound to the adopted tab, under the HOST's project id, and it is active.
+    expect(tab.projectId).toBe('host-proj')
+    expect(sessionForProject('host-proj').id).toBe(tab.sessionId)
+    expect(setActiveProject).toHaveBeenCalledWith('host-proj')
   })
 
   it('SECURITY: adopting a host SSH project brings no dial-capable ssh onto this machine', async () => {
@@ -325,6 +337,259 @@ describe('openRelayTab (connect → tab → mount)', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+// ── Issue #1507: which of the host's projects a Team Access (seat) connection opens ───────────────
+//
+// An unscoped invite (Settings → Team seats) serves the host's WHOLE workspace, closed projects
+// included, in the host's own order. The connection used to open `projects[0]` alone, whatever it
+// was — and a closed project carries its `closed` flag over, so the joiner got a live relay session
+// bound to a tab the tab bar hides. It now opens one tab per project the host has OPEN, through the
+// same placer a hosted team uses (the real one, against the real store: lib/relayTabPlacer.test.ts).
+
+describe('openRelayTab — which host projects a seat connection opens (#1507)', () => {
+  const hostProject = (id: string, extra: Partial<Project> = {}): Project =>
+    ({ id, name: `Project ${id}`, color: '#fff', viewport: { x: 0, y: 0, zoom: 1 }, nodes: [], ...extra }) as Project
+
+  /** A placer that opens every offered project under the HOST's own id, as the real one does. */
+  const hostIds = () => vi.fn((projects: Project[]) => projects.map((p) => p.id))
+
+  const open = async (ws: Workspace, over: Partial<RelayTabDeps> = {}) => {
+    const { api } = fakeBridgedApi(ws)
+    const handle: RelayApiHandle = { api, ready: () => Promise.resolve(), close: vi.fn() }
+    const made = makeDeps({ handle, ...over })
+    const tab = await openRelayTab('conn-1', 'Remote host', made.deps)
+    return { tab, ...made }
+  }
+
+  it('offers the placer every project the host has OPEN, in host order, and never a closed one', async () => {
+    const placeProjects = hostIds()
+    const { tab, addProject, notice } = await open(
+      {
+        version: 2,
+        activeProjectId: '',
+        projects: [hostProject('old', { closed: true }), hostProject('work'), hostProject('other')]
+      },
+      { placeProjects }
+    )
+
+    expect(placeProjects).toHaveBeenCalledTimes(1)
+    const offered = placeProjects.mock.calls[0][0]
+    expect(offered.map((p) => p.id)).toEqual(['work', 'other'])
+    // Sanitized like every relay ingest, and none of them carries the host's `closed`.
+    expect(offered.every((p) => p.remote === true && !p.closed)).toBe(true)
+    expect(tab.projectIds).toEqual(['work', 'other'])
+    expect(projectIdsBoundToSession(tab.sessionId)).toEqual(['work', 'other'])
+    expect(addProject).not.toHaveBeenCalled()
+    // Tabs came up, so there is nothing to explain.
+    expect(notice).not.toHaveBeenCalled()
+  })
+
+  it("the tab that takes the screen is the one the HOST is looking at, not the first in its list", async () => {
+    const { tab, setActiveProject } = await open(
+      { version: 2, activeProjectId: 'other', projects: [hostProject('work'), hostProject('other')] },
+      { placeProjects: hostIds() }
+    )
+    expect(tab.projectId).toBe('other')
+    expect(setActiveProject).toHaveBeenCalledWith('other')
+  })
+
+  it("the host's active project does not take the screen when the host has it CLOSED", async () => {
+    // `activeProjectId` is whatever the host last persisted; it can name a project closed since.
+    const { tab } = await open(
+      { version: 2, activeProjectId: 'old', projects: [hostProject('old', { closed: true }), hostProject('work')] },
+      { placeProjects: hostIds() }
+    )
+    expect(tab.projectIds).toEqual(['work'])
+    expect(tab.projectId).toBe('work')
+  })
+
+  it('a RECONNECT lands on the tab the user clicked, over whatever the host is looking at', async () => {
+    const { tab, setActiveProject } = await open(
+      { version: 2, activeProjectId: 'other', projects: [hostProject('work'), hostProject('other')] },
+      { placeProjects: hostIds(), focusProjectId: 'work' }
+    )
+    expect(tab.projectId).toBe('work')
+    expect(setActiveProject).toHaveBeenCalledWith('work')
+  })
+
+  it('a clicked tab the host has closed meanwhile falls back to what the host is looking at', async () => {
+    const { tab } = await open(
+      { version: 2, activeProjectId: 'other', projects: [hostProject('work'), hostProject('other')] },
+      { placeProjects: hostIds(), focusProjectId: 'gone' }
+    )
+    expect(tab.projectId).toBe('other')
+  })
+
+  it('every host project is closed: the placer is still asked (with nothing), and the user is TOLD why', async () => {
+    const placeProjects = vi.fn((_projects: Project[]) => ['placeholder'])
+    const { tab, addProject, notice } = await open(
+      {
+        version: 2,
+        activeProjectId: 'old',
+        projects: [hostProject('old', { closed: true }), hostProject('older', { closed: true })]
+      },
+      { placeProjects }
+    )
+    // Asked even with nothing to place: a reconnect's placer is what clears the tabs of projects
+    // the host closed while this desktop was away, and what keeps the connection's placeholder.
+    expect(placeProjects).toHaveBeenCalledWith([])
+    expect(addProject).not.toHaveBeenCalled()
+    expect(tab.projectIds).toEqual(['placeholder'])
+    expect(notice).toHaveBeenCalledTimes(1)
+    expect(notice).toHaveBeenCalledWith(NOTHING_OPEN_NOTICE)
+  })
+
+  it('a host with no projects at all is told the same thing', async () => {
+    const { notice, addProject } = await open({ version: 2, activeProjectId: '', projects: [] })
+    // The default placer returns nothing for nothing: the labelled tab is the last resort.
+    expect(addProject).toHaveBeenCalledWith('Remote host')
+    expect(notice).toHaveBeenCalledWith(NOTHING_OPEN_NOTICE)
+  })
+
+  it('open projects that could ALL not be opened here are not passed off as "nothing open"', async () => {
+    // The placer refuses a project whose id this desktop already holds for something else.
+    const { tab, notice } = await open(
+      { version: 2, activeProjectId: 'work', projects: [hostProject('work'), hostProject('other')] },
+      { placeProjects: () => ['placeholder'] }
+    )
+    expect(tab.projectIds).toEqual(['placeholder'])
+    expect(notice).toHaveBeenCalledTimes(1)
+    expect(notice).toHaveBeenCalledWith(NOTHING_PLACED_NOTICE)
+  })
+
+  it('one project that could not be opened beside others that were is not announced', async () => {
+    const { notice } = await open(
+      { version: 2, activeProjectId: 'work', projects: [hostProject('work'), hostProject('other')] },
+      { placeProjects: () => ['other'] }
+    )
+    expect(notice).not.toHaveBeenCalled()
+  })
+
+  it('both notices say the connection WORKED, without naming a failure', () => {
+    expect(NOTHING_OPEN_NOTICE).toMatch(/^Connected/)
+    expect(NOTHING_OPEN_NOTICE).toMatch(/no open project/i)
+    expect(NOTHING_OPEN_NOTICE).toMatch(/new pairing code/i)
+    expect(NOTHING_PLACED_NOTICE).toMatch(/^Connected/)
+    expect(NOTHING_PLACED_NOTICE).not.toBe(NOTHING_OPEN_NOTICE)
+  })
+
+  it('a mount that FAILS after the load never said "Connected" first', async () => {
+    const { api } = fakeBridgedApi({ version: 2, activeProjectId: '', projects: [] })
+    const close = vi.fn()
+    const handle: RelayApiHandle = { api, ready: () => Promise.resolve(), close }
+    const { deps, notice } = makeDeps({
+      handle,
+      setActiveProject: () => {
+        throw new Error('the store refused the tab')
+      }
+    })
+    await expect(openRelayTab('conn-1', 'Remote host', deps)).rejects.toThrow('the store refused the tab')
+    expect(notice).not.toHaveBeenCalled()
+    expect(close).toHaveBeenCalledTimes(1) // and the session it had created is gone
+  })
+
+  it('a placer that REFUSES (a reconnect whose tabs were all closed) leaves no session behind', async () => {
+    const { api } = fakeBridgedApi({ version: 2, activeProjectId: '', projects: [hostProject('work')] })
+    const close = vi.fn()
+    const handle: RelayApiHandle = { api, ready: () => Promise.resolve(), close }
+    const { deps, notice } = makeDeps({
+      handle,
+      placeProjects: () => {
+        throw new Error('The tab this reconnect was for is closed.')
+      }
+    })
+    await expect(openRelayTab('conn-1', 'Remote host', deps)).rejects.toThrow(/closed/)
+    expect(close).toHaveBeenCalledTimes(1)
+    expect(sessionCount()).toBe(1) // only local remains
+    expect(notice).not.toHaveBeenCalled()
+  })
+
+  it('a HOSTED team is offered every shared project as it is, and is told nothing here', async () => {
+    // What a hosted host shares is the team's own decision (its canvas authority), not its tab bar:
+    // the seat rule must not reach it. Its placer decides what an empty team shows.
+    const placeProjects = vi.fn((_projects: Project[]) => ['placeholder'])
+    const { notice } = await open(
+      { version: 2, activeProjectId: '', projects: [hostProject('a', { closed: true }), hostProject('b')] },
+      { placeProjects, hosted: true }
+    )
+    expect(placeProjects.mock.calls[0][0].map((p) => p.id)).toEqual(['a', 'b'])
+    expect(notice).not.toHaveBeenCalled()
+  })
+
+  it("a hosted team's first tab stays the first placed: the host's active project is not consulted", async () => {
+    const { tab } = await open(
+      { version: 2, activeProjectId: 'b', projects: [hostProject('a'), hostProject('b')] },
+      { placeProjects: hostIds(), hosted: true }
+    )
+    expect(tab.projectId).toBe('a')
+  })
+
+  describe('hostProjectsToOpen (which projects get a tab)', () => {
+    const ids = (activeProjectId: string, projects: Project[]): string[] =>
+      hostProjectsToOpen({ activeProjectId, projects }).map((p) => p.id)
+
+    it('every open project, in host order, whichever is active', () => {
+      expect(ids('b', [hostProject('a'), hostProject('b'), hostProject('c')])).toEqual(['a', 'b', 'c'])
+    })
+
+    it('never a closed project, even when nothing else exists', () => {
+      expect(ids('a', [hostProject('a', { closed: true }), hostProject('b')])).toEqual(['b'])
+      expect(ids('a', [hostProject('a', { closed: true })])).toEqual([])
+      expect(ids('', [])).toEqual([])
+    })
+
+    it('a project the host cannot read (a missing folder) gets no tab beside ones it can', () => {
+      expect(ids('a', [hostProject('a', { unavailable: true }), hostProject('b')])).toEqual(['b'])
+    })
+
+    it('an unreadable project is still better than no tab at all: the first one, alone', () => {
+      expect(
+        ids('', [
+          hostProject('a', { closed: true }),
+          hostProject('b', { unavailable: true }),
+          hostProject('c', { unavailable: true })
+        ])
+      ).toEqual(['b'])
+    })
+
+    it("ignores an entry that is not a project (this list is another machine's wire data)", () => {
+      expect(ids('', [null as unknown as Project, hostProject('a')])).toEqual(['a'])
+      expect(hostProjectsToOpen({ activeProjectId: '', projects: undefined as unknown as Project[] })).toEqual([])
+    })
+  })
+
+  describe('hostProjectToOpen (which of them takes the screen)', () => {
+    const pick = (activeProjectId: string, projects: Project[]): string | undefined =>
+      hostProjectToOpen({ activeProjectId, projects })?.id
+
+    it('prefers the active project, then host order', () => {
+      expect(pick('b', [hostProject('a'), hostProject('b')])).toBe('b')
+      expect(pick('', [hostProject('a'), hostProject('b')])).toBe('a')
+      expect(pick('gone', [hostProject('a'), hostProject('b')])).toBe('a')
+    })
+
+    it('never answers a closed project, even when nothing else exists', () => {
+      expect(pick('a', [hostProject('a', { closed: true })])).toBeUndefined()
+      expect(pick('', [])).toBeUndefined()
+    })
+
+    it('prefers a project the host can read over one it cannot (a missing folder)', () => {
+      expect(pick('a', [hostProject('a', { unavailable: true }), hostProject('b')])).toBe('b')
+    })
+
+    it('an unavailable project is still better than no tab at all (what the old rule opened)', () => {
+      expect(pick('', [hostProject('a', { closed: true }), hostProject('b', { unavailable: true })])).toBe('b')
+    })
+
+    it("is always one of the projects that get a tab", () => {
+      const ws = {
+        activeProjectId: 'u',
+        projects: [hostProject('x', { closed: true }), hostProject('u', { unavailable: true }), hostProject('r')]
+      }
+      expect(hostProjectsToOpen(ws).map((p) => p.id)).toContain(hostProjectToOpen(ws)?.id)
+    })
   })
 })
 
@@ -601,7 +866,7 @@ describe('openRelayTab — hosted team tabs', () => {
     const gone = () => {
       throw new Error('The tab this reconnect was for is closed.')
     }
-    await expect(openRelayTab('conn-gone', 'box', { ...deps, addProject: gone, adoptProject: undefined })).rejects.toThrow(/closed/)
+    await expect(openRelayTab('conn-gone', 'box', { ...deps, hosted: true, placeProjects: gone })).rejects.toThrow(/closed/)
     expect(h.log).not.toContain('sub:pending')
     expect(h.log).not.toContain('pending')
     expect(useHostedTeams.getState().bySession).toEqual({})
@@ -632,7 +897,7 @@ describe('openRelayTab — placing several shared projects (hosted team)', () =>
     const { deps, addProject, adoptProject, setActiveProject } = makeDeps({ handle })
     const placeProjects = vi.fn((_projects: Project[]) => ['A', 'B'])
 
-    const tab = await openRelayTab('conn-1', 'Team', { ...deps, placeProjects })
+    const tab = await openRelayTab('conn-1', 'Team', { ...deps, hosted: true, placeProjects })
 
     // The placer got every shared project, sanitized like the single adopt always was.
     expect(placeProjects).toHaveBeenCalledTimes(1)
@@ -654,11 +919,11 @@ describe('openRelayTab — placing several shared projects (hosted team)', () =>
     const handle: RelayApiHandle = { api, ready: () => Promise.resolve(), close: vi.fn() }
     const { deps, setActiveProject } = makeDeps({ handle })
 
-    const tab = await openRelayTab('conn-1', 'Team', { ...deps, placeProjects: () => ['A', 'B'], focusProjectId: 'B' })
+    const tab = await openRelayTab('conn-1', 'Team', { ...deps, hosted: true, placeProjects: () => ['A', 'B'], focusProjectId: 'B' })
     expect(tab.projectId).toBe('B')
     expect(setActiveProject).toHaveBeenCalledWith('B')
 
-    const other = await openRelayTab('conn-2', 'Team', { ...deps, placeProjects: () => ['A', 'B'], focusProjectId: 'Z' })
+    const other = await openRelayTab('conn-2', 'Team', { ...deps, hosted: true, placeProjects: () => ['A', 'B'], focusProjectId: 'Z' })
     expect(other.projectId).toBe('A')
   })
 
@@ -667,23 +932,10 @@ describe('openRelayTab — placing several shared projects (hosted team)', () =>
     const handle: RelayApiHandle = { api, ready: () => Promise.resolve(), close: vi.fn() }
     const { deps, addProject } = makeDeps({ handle })
 
-    const tab = await openRelayTab('conn-1', 'Team', { ...deps, placeProjects: () => [] })
+    const tab = await openRelayTab('conn-1', 'Team', { ...deps, hosted: true, placeProjects: () => [] })
     expect(addProject).toHaveBeenCalledWith('Team')
     expect(tab.projectIds).toEqual(['proj-1'])
     expect(sessionForProject('proj-1').id).toBe(tab.sessionId)
-  })
-
-  it('without a placer (a Team Access tab) it adopts projects[0] alone, exactly as before', async () => {
-    const { api } = fakeBridgedApi({ version: 2, activeProjectId: 'A', projects: hostProjects })
-    const handle: RelayApiHandle = { api, ready: () => Promise.resolve(), close: vi.fn() }
-    const { deps, adoptProject } = makeDeps({ handle })
-
-    const tab = await openRelayTab('conn-1', 'Mac', deps)
-    expect(adoptProject).toHaveBeenCalledTimes(1)
-    expect((adoptProject.mock.calls[0][0] as Project).id).toBe('A')
-    expect(tab.projectIds).toEqual(['A-adopted'])
-    expect(tab.projectId).toBe('A-adopted')
-    expect(projectIdsBoundToSession(tab.sessionId)).toEqual(['A-adopted'])
   })
 
   it('handleRelayDrop greys every tab the connection served', async () => {

@@ -10838,6 +10838,35 @@ button.group-node__setup:disabled {
    node, indented under its session row. Absent for a node with none, so a session row keeps its
    height. The same row, under a heading, is the kanban card modal's list (`.card-subagents`). */
 .ss-subagents { display: flex; flex-direction: column; gap: 1px; margin: 0 0 4px 24px; }
+/* A LONG list (more than `SIDEBAR_FOLD_ABOVE` rows, issue #1479): a summary row that folds it, and
+   the rows in a list capped at ~6.5 rows with its own scroll, so one orchestrator's fan-out cannot
+   push every other session out of the sidebar. Six rows fit whole (the shortest long list does not
+   scroll); from seven on, the half row says there is more. No
+   `overscroll-behavior` here, unlike the card modal's list: at either end the wheel must carry on
+   into the sidebar, or the pointer resting on this list would trap the sidebar's own scroll. */
+.ss-subagents__header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  padding: 2px 8px 2px 5px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+}
+.ss-subagents__header:hover { background: rgba(var(--tint-rgb), 0.08); color: var(--text); }
+.ss-subagents__chevron { flex: 0 0 auto; line-height: 0; }
+.ss-subagents__chevron svg { width: 11px; height: 11px; }
+.ss-subagents__count { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ss-subagents__working { color: var(--agent-working); font-weight: 600; }
+.ss-subagents__list { display: flex; flex-direction: column; gap: 1px; max-height: 139px; overflow-y: auto; }
 .subagent-row {
   display: flex;
   align-items: center;
@@ -12354,8 +12383,84 @@ button.group-node__setup:disabled {
   gap: 8px;
   min-width: 0;
 }
-.kanban-card__row > .kanban-card__nodedot {
+/* The session card's top row: what gives way, and what never does (issue #1493).
+
+   The row used to be ONE line of items that could not shrink — `#N`, the team ring, the subagent
+   chip, QUEUED, the ports chip, then the status badge, last. Only the title could shrink, and once
+   it reached zero the chips ran past the card's edge and took the badge with them: a coordinator
+   with a subagent and two ports showed `RUN`, or nothing, and a session waiting for its user said
+   so nowhere (measured at the 288px column: title 0px wide, the badge 104px past the edge).
+
+   Now the row is `[main][kind][badge][unread]`. The badge and the unread dot are the row's own
+   children and never shrink, so they hold the top right corner at their full width. `main` takes
+   what is left and WRAPS: the title keeps at least 96px, and the chip cluster sits beside it while
+   it fits and drops to the next line when it does not — what the labels row and the pull-request
+   row below already do. A card whose chips fit beside its title keeps its one line, with the chip
+   and the badge where they were (measured: same pixels; the title gains the 6px the chip's margin
+   took).
+
+   The dropped cluster is not held to `main`'s width. It starts at the card's left edge and may run
+   on UNDER the badge, up to the row's own width (`100cqw`; the row is the size container), because
+   that strip is empty: the badge is one line high and the cluster starts below the title's first
+   line. Without it the chips wrapped a second and a third time beside 60–90px of empty card.
+
+   Last resorts, so that no string can clip the badge: a chip wider than the whole row is
+   ellipsised (its `title` still says it), and a badge too wide to leave `main` its 136px (the dot,
+   an icon and the title's floor) takes the next line whole, right-aligned, wrapping its own text
+   if it is wider than the card. */
+.kanban-card--session > .kanban-card__row {
+  flex-wrap: wrap;
+  container-type: inline-size;
+}
+.kanban-card__main {
+  flex: 1 1 0;
+  min-width: min(100%, 136px);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 4px 8px;
+}
+.kanban-card__main > .kanban-card__title {
+  flex: 1 1 96px;
+}
+.kanban-card__main > .kanban-card__nodedot {
   margin-top: 5px; /* optically centers the dot on the first title line */
+}
+.kanban-card__chips {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 100%; /* where container units are unknown: the cluster wraps inside `main` */
+  max-width: 100cqw;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+/* A terminal card with no chip: no empty item to take a gap from the title. */
+.kanban-card__chips:empty {
+  display: none;
+}
+.kanban-card__chips > * {
+  min-width: 0;
+  max-width: 100%;
+}
+/* The chips bring a left margin for the canvas node header, where each follows the title on one
+   line; in the cluster the gap spaces them, and a margin would indent every wrapped line. */
+.kanban-card__chips :is(.issue-ref-chip, .team-progress, .kanban-subagent-chip, .ports-chip, .term-node__status) {
+  margin-left: 0;
+}
+.kanban-card__chips :is(.kanban-subagent-chip, .ports-chip, .issue-ref-chip) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kanban-card__row > :is(.kanban-badge, .kanban-card__kind, .kanban-card__unread) {
+  flex: 0 0 auto;
+}
+.kanban-card__row > .kanban-badge {
+  max-width: 100%;
+  margin-left: auto;
+  overflow-wrap: anywhere;
 }
 .kanban-card__detail {
   display: flex;
@@ -12627,20 +12732,84 @@ button.pull-checks__name {
   font-size: 11px;
 }
 /* The card modal's subagent list — the same rows as the sidebar's, laid out like the pull
-   requests strip below it. */
+   requests strip below it.
+
+   It must never cost the terminal its height (issue #1479): one row per subagent, uncapped, left
+   the modal's body 0px tall after thirty calls. Two things hold that, and they work as a pair with
+   `.kanban-modal__body`'s `flex: 1 1 200px`:
+   - the list is capped and scrolls on its own (`.card-subagents__list`);
+   - on a modal too short for the cap AND the body's 200px, THIS section gives way first: its
+     shrink factor dwarfs the body's, so the list loses its height before the terminal loses any.
+     It stops at the fold row (`min-height`: `--card-subagents-head` is that row, plus this box's
+     own padding and rule, since every box here is border-box), and only then does the body go
+     under 200px. Nothing here can make the modal overflow.
+   `overflow: hidden` is what lets a flex item be smaller than its content at all. */
 .card-subagents {
+  --card-subagents-head: 16px;
   display: flex;
   flex-direction: column;
   gap: 1px;
+  flex: 0 1000 auto;
+  min-height: calc(var(--card-subagents-head) + 15px);
+  overflow: hidden;
   padding: 6px 16px 8px;
   border-bottom: 1px solid rgba(var(--tint-rgb), 0.08);
 }
-.card-subagents__title {
+/* The fold row: the toggle (chevron, heading, counts) and, beside it, "Clear finished". */
+.card-subagents__head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 0 0 var(--card-subagents-head);
   margin-bottom: 2px;
-  color: rgba(var(--tint-rgb), 0.6);
-  font-size: 11px;
-  font-weight: 600;
 }
+.card-subagents__header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: rgba(var(--tint-rgb), 0.6);
+  font: inherit;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+.card-subagents__header:hover { color: var(--text); }
+.card-subagents__chevron { flex: 0 0 auto; line-height: 0; }
+.card-subagents__chevron svg { width: 11px; height: 11px; }
+.card-subagents__title { font-weight: 600; }
+.card-subagents__count { margin-left: auto; font-size: 10px; font-weight: 600; letter-spacing: 0.02em; }
+.card-subagents__clear {
+  flex: 0 0 auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: rgba(var(--tint-rgb), 0.55);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.card-subagents__clear:hover { color: var(--text); }
+/* Capped at ~5 rows: a run with dozens of subagents scrolls here instead of taking the modal's
+   whole height and squeezing the card body out of view. `min-height: 0` + shrink: on a short modal
+   the section hands its squeeze to this list (see `.card-subagents`). */
+.card-subagents__list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 132px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+/* A row in a capped list keeps its height and the LIST scrolls; a flex item is free to shrink. */
+.card-subagents__list > .subagent-row,
+.ss-subagents__list > .subagent-row { flex: 0 0 auto; }
 .card-subagents .subagent-row { padding: 3px 6px; font-size: 12px; }
 .github-issue-source {
   flex: 0 0 auto;
@@ -13853,8 +14022,13 @@ button.pull-checks__name {
   background: rgba(var(--tint-rgb), 0.14);
   color: var(--text-strong);
 }
+/* The card's own pane. A 200px BASIS, not `flex: 1` (basis 0): with room to spare the result is the
+   same (the body takes all the free height), but on a short modal a basis of 0 meant the body was
+   the first thing to reach nothing. With a basis, the sections above that can shrink do so first
+   (`.card-subagents`, issue #1479). `min-height: 0` stays: when even that is not enough the body
+   shrinks rather than overflowing the modal, which would clip the terminal's last rows. */
 .kanban-modal__body {
-  flex: 1;
+  flex: 1 1 200px;
   min-height: 0;
   display: flex;
 }
@@ -16996,7 +17170,7 @@ body.focus-mode .dock:hover {
   opacity: 1;
 }
 
-.kanban-card__row > .node-icon.kanban-card__icon {
+.kanban-card__main > .node-icon.kanban-card__icon {
   margin-top: 4px; /* optically centers on the first title line, like the color dot beside it */
 }
 
@@ -17925,7 +18099,7 @@ body.focus-mode .dock:hover {
 /* Hovers that painted `--panel-header` (= the fill again, a dark slab on glass — N5). The hover
    lift is not in the solver's highlight list, so its ink is --text-strong like every other
    highlight (--text on it measured 4.11 dark / 4.04 light, code review 5 #1). */
-:root[data-nt-glass='on'] :is(.dock-btn:not(.dock-add):hover:not(:disabled), .dock-zoom:hover, .ss-row:hover, .subagent-row:hover) {
+:root[data-nt-glass='on'] :is(.dock-btn:not(.dock-add):hover:not(:disabled), .dock-zoom:hover, .ss-row:hover, .subagent-row:hover, .ss-subagents__header:hover) {
   background: var(--glass-lift-hover);
   color: var(--text-strong);
 }
