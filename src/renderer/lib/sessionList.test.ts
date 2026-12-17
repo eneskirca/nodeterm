@@ -19,6 +19,8 @@ import {
   type SessionGroup
 } from './sessionList'
 import type { AgentNodeStatus } from '../state/agentStatus'
+import { useAgentNodes } from '../state/agentNodes'
+import { fanoutWorksFor, parseWorkingFanoutSig, workingFanoutSigOf } from './completionAlert'
 import type { AgentStatusLookup } from '../session/agent-status-lookup'
 
 // The builders ask a per-PROJECT lookup (a node id can be in two projects that read different
@@ -27,6 +29,12 @@ const lookupFromMap =
   (byId: Record<string, AgentNodeStatus>): AgentStatusLookup =>
   (_projectId, nodeId) =>
     byId[nodeId]
+
+// The fan-out lookup the sidebar passes: these node ids have a working background subagent.
+const fanoutOf =
+  (...ids: string[]) =>
+  (_projectId: string, nodeId: string): boolean =>
+    ids.includes(nodeId)
 
 const node = (id: string, over: Partial<ProjectInput['nodes'][number]> = {}) => ({
   id,
@@ -49,6 +57,23 @@ describe('sessionStatusKind', () => {
     // A done turn is its OWN kind, not attention: the unread mark already carries "new for you".
     expect(sessionStatusKind('done')).toBe('done')
     expect(sessionStatusKind(undefined)).toBe('unknown')
+  })
+})
+
+describe('sessionStatusKind — a parent whose background subagents still work', () => {
+  it('reads Running when its own turn ended but a subagent is still working', () => {
+    expect(sessionStatusKind('done', true)).toBe('working')
+    // No hook state this run (after a reload) but a card that is still working: same answer.
+    expect(sessionStatusKind(undefined, true)).toBe('working')
+  })
+  it('a question or approval still wins: the user must act, whatever the subagents do', () => {
+    expect(sessionStatusKind('waiting', true)).toBe('attention')
+    expect(sessionStatusKind('blocked', true)).toBe('attention')
+  })
+  it('changes nothing without a working subagent', () => {
+    expect(sessionStatusKind('done', false)).toBe('done')
+    expect(sessionStatusKind(undefined, false)).toBe('unknown')
+    expect(sessionStatusKind('working', false)).toBe('working')
   })
 })
 
@@ -481,6 +506,18 @@ describe('groupSignalCounts', () => {
     expect(projectSignalCounts(g)).toEqual({ attention: 1, unread: 0, working: 2 })
   })
 
+  it('counts a parent with a working background subagent as running in the header badges', () => {
+    const quiet: ProjectInput[] = [
+      { id: 'p1', name: 'Alpha', color: '#111', nodes: [node('x', { agentId: 'claude' })] }
+    ]
+    const st = lookupFromMap({ x: { unread: false, state: 'done', lastEventAt: 5 } })
+    const [before] = buildSessionList(quiet, null, 'p1', st, '')
+    expect(before.ungrouped[0].statusKind).toBe('done')
+    const [after] = buildSessionList(quiet, null, 'p1', st, '', fanoutOf('x'))
+    expect(after.ungrouped[0].statusKind).toBe('working')
+    expect(projectSignalCounts(after)).toEqual({ attention: 0, unread: 0, working: 1 })
+  })
+
   it('is zero for a frame with nothing running or waiting', () => {
     const quiet: ProjectInput[] = [
       {
@@ -528,6 +565,54 @@ describe('buildStatusList', () => {
       nodes: [node('a2', { title: 'mid' }), node('w1', { title: 'runner' }), node('s1', { kind: 'sticky' })]
     }
   ]
+
+  it('moves a parent with a working background subagent from Idle to Running', () => {
+    // d1's own turn ended and was read (Idle); its subagent is still working.
+    const sections = buildStatusList(proj, null, 'p1', lookupFromMap(status), '', fanoutOf('d1'))
+    const running = sections.find((s) => s.kind === 'working')!
+    expect(running.rows.map((r) => r.id).sort()).toEqual(['d1', 'w1'])
+    expect(running.rows.find((r) => r.id === 'd1')!.stateLabel).toBe('Running')
+    const idleIds = sections.find((s) => s.kind === 'idle')?.rows.map((r) => r.id) ?? []
+    expect(idleIds).not.toContain('d1')
+  })
+
+  it('an unread parent stays under Unread until it has been read, then reads Running', () => {
+    // Its own turn ended with a result the user has not seen: the Unread row and badge keep that.
+    const unread = { ...status, d1: { ...status.d1, unread: true } }
+    const before = buildStatusList(proj, null, 'p1', lookupFromMap(unread), '', fanoutOf('d1'))
+    expect(before.find((s) => s.kind === 'unread')!.rows.map((r) => r.id)).toContain('d1')
+    const runningIds = before.find((s) => s.kind === 'working')?.rows.map((r) => r.id) ?? []
+    expect(runningIds).not.toContain('d1')
+    // Read (the user opened it): Running while the subagents work.
+    const after = buildStatusList(proj, null, 'p1', lookupFromMap(status), '', fanoutOf('d1'))
+    expect(after.find((s) => s.kind === 'working')!.rows.map((r) => r.id)).toContain('d1')
+  })
+
+  it("shows no age for a row lifted to Running: its clock is its finished turn's", () => {
+    const sections = buildStatusList(proj, null, 'p1', lookupFromMap(status), '', fanoutOf('d1'))
+    const d1 = sections.find((s) => s.kind === 'working')!.rows.find((r) => r.id === 'd1')!
+    expect(d1.statusUpdatedAt).toBeUndefined()
+    expect(d1.statusClock).toBeUndefined()
+    // A session that is itself working keeps its own clock.
+    const w1 = sections.find((s) => s.kind === 'working')!.rows.find((r) => r.id === 'w1')!
+    expect(w1.statusUpdatedAt).toBe(400)
+  })
+
+  it('asks the lookup with the row project and its current agent session', () => {
+    const calls: [string, string, string | undefined][] = []
+    const withSession = { ...status, d1: { ...status.d1, sessionId: 'sess-d1' } }
+    buildStatusList(proj, null, 'p1', lookupFromMap(withSession), '', (p, n, sid) => {
+      calls.push([p, n, sid])
+      return false
+    })
+    expect(calls).toContainEqual(['p1', 'd1', 'sess-d1'])
+    expect(calls).toContainEqual(['p2', 'w1', undefined])
+  })
+
+  it('never lifts a parent that needs the user out of Need attention', () => {
+    const sections = buildStatusList(proj, null, 'p1', lookupFromMap(status), '', fanoutOf('a1'))
+    expect(sections.find((s) => s.kind === 'attention')!.rows.map((r) => r.id)).toContain('a1')
+  })
 
   it('groups by status in the fixed order attention → unread → working → idle → unknown', () => {
     const sections = buildStatusList(proj, null, 'p1', lookupFromMap(status), '')
@@ -753,5 +838,28 @@ describe('a node id shared by two projects (bug D)', () => {
     // projects, so the closed SSH project is not in it).
     const working = buildStatusList([team], null, TEAM, lookup, '').find((s) => s.kind === 'working')!
     expect(working.rows.map((r) => [r.projectId, r.id])).toEqual([[TEAM, NODE]])
+  })
+})
+
+describe('the sidebar chain: card store → signature → lookup → status list', () => {
+  it('goes Idle → Running when a subagent starts and back to Idle when the last one ends', () => {
+    useAgentNodes.setState({ byId: {} })
+    const proj: ProjectInput[] = [{ id: 'p1', name: 'Alpha', color: '#111', nodes: [node('n1')] }]
+    const st = lookupFromMap({ n1: { unread: false, state: 'done', sessionId: 's1', lastEventAt: 1 } })
+    // What SessionsSidebar does: a signature of the live card map, parsed into the lookup.
+    const sectionOf = (): string | undefined => {
+      const fanout = parseWorkingFanoutSig(workingFanoutSigOf(useAgentNodes.getState().byId))
+      const sections = buildStatusList(proj, null, 'p1', st, '', (_p, n, sid) => fanoutWorksFor(fanout, n, sid))
+      return sections.find((sec) => sec.rows.some((r) => r.id === 'n1'))?.kind
+    }
+    expect(sectionOf()).toBe('idle')
+    useAgentNodes.getState().start('c1', { parentNodeId: 'n1', sessionId: 's1' })
+    useAgentNodes.getState().start('c2', { parentNodeId: 'n1', sessionId: 's1' })
+    expect(sectionOf()).toBe('working')
+    useAgentNodes.getState().finish('c1', {})
+    expect(sectionOf()).toBe('working')
+    useAgentNodes.getState().finish('c2', {})
+    expect(sectionOf()).toBe('idle')
+    useAgentNodes.setState({ byId: {} })
   })
 })
