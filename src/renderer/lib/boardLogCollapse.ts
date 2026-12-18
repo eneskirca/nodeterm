@@ -31,7 +31,8 @@ export const NEVER_COLLAPSE: ReadonlySet<BoardLogEvent['type']> = new Set<BoardL
   'station-failed',
   // A report is superseded by the next one, so which came LAST is the fact a reader needs — a
   // "×N" row would hide it.
-  'station-reported'
+  'station-reported',
+  'permission-answered'
 ])
 
 export type FeedItem =

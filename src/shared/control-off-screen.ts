@@ -243,7 +243,11 @@ const STORED_NODE_VERBS: ReadonlySet<string> = new Set([
   'color',
   'link',
   'board',
-  'assign'
+  'assign',
+  // Answer a node's held permission request: the answer is a file on the agent's host, written by
+  // main; the node's project need not be on screen.
+  'approve',
+  'deny'
 ])
 
 export function answersFromStoredNodes(verb: string): boolean {

@@ -1421,6 +1421,21 @@ export function openAskFor(nodeId: string): { kind: 'approval' | 'question'; pen
   return { kind: e.kind as 'approval' | 'question', ...(e.pendingId ? { pendingId: e.pendingId } : {}) }
 }
 
+/**
+ * The approval the node is holding open for an answer file: its newest unresolved approval card that
+ * carries a hook-reply ticket. What `approve`/`deny` answer (core/agents/approve-verb.ts) — the
+ * ticket comes from here, never from the caller. Undefined = nothing answerable. Pure read.
+ */
+export function openApprovalFor(nodeId: string): { pendingId: string; title: string; detail?: string } | undefined {
+  for (let i = inboxEvents.length - 1; i >= 0; i--) {
+    const e = inboxEvents[i]
+    if (e.nodeId === nodeId && !e.resolved && e.kind === 'approval' && e.pendingId) {
+      return { pendingId: e.pendingId, title: e.title, ...(e.detail ? { detail: e.detail } : {}) }
+    }
+  }
+  return undefined
+}
+
 export function isEventUnresolved(nodeId: string, eventId: string): boolean {
   for (const e of inboxEvents) {
     if (e.id === eventId && e.nodeId === nodeId) return !e.resolved
