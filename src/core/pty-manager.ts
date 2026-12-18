@@ -85,6 +85,7 @@ import { RemoteSessionIndex, type SessionVerdict } from './remote-ssh/remote-ses
 import { isSshProgram, nativeExecFileAsync, nativeMux, resolveSshProgram, useNativeSsh } from './remote-ssh/native/native-runtime'
 import { NativeSshPty } from './remote-ssh/native/native-pty'
 import { windowsConptySpawnOptions } from './windows-conpty-dll'
+import { releaseWindowsConoutWorker } from './windows-conout-worker'
 import { remotePtySpawnGate, type SpawnSlot } from './remote-ssh/pty-spawn-gate'
 import type { SshConnection } from '../shared/ssh'
 import { recordPendingRemoteKill, type PendingRemoteKill } from './pending-remote-kills'
@@ -5175,6 +5176,11 @@ export class PtyManager {
     })
 
     proc.onExit(({ exitCode }) => {
+      // A direct (non-persistent) Windows pty: stop node-pty's output Worker thread, which it
+      // never stops after an exit (see windows-conout-worker.ts). A no-op for every other backend.
+      void releaseWindowsConoutWorker(proc).then((result) => {
+        if (result === 'failed') console.warn(`[pty] conout worker release failed ${sessionId}`)
+      })
       // The persistent host broadcasts exit before it answers killSession. The confirmed profile
       // switch must await that acknowledgement before mutating the local index/subscribers, so the
       // exact in-flight generation's early exit is consumed by the transaction instead of racing
