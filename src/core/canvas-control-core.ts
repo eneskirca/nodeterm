@@ -607,6 +607,7 @@ export { isDestructiveVerb, DESTRUCTIVE_VERBS } from '../shared/control-verbs'
 // from the set — the same derive-don't-retype rule as `messagingGuidanceLines`, so the docs can
 // never name a verb the gate does not honour.
 import { DRY_RUN_VERBS } from '../shared/control-verbs'
+import { controlKeyChoices, writeKeyRefusal } from '../shared/control-keys'
 import {
   SETTINGS_VERB_KEYS,
   SETTINGS_VERB_KEY_LIST,
@@ -735,7 +736,10 @@ export function parseControlRequest(
   if (v === 'close' && !args.node) return { error: 'close requires --node <id>' }
   if (v === 'run' && !args.node) return { error: 'run requires --node <id>' }
   if (v === 'write' && !args.node) return { error: 'write requires --node <id>' }
-  if (v === 'write' && !args.text) return { error: 'write requires --text' }
+  if (v === 'write') {
+    const keyRefusal = writeKeyRefusal(args)
+    if (keyRefusal) return { error: keyRefusal }
+  }
   if ((v === 'show-image' || v === 'show-video') && !args.path) {
     return { error: `${v} requires --path` }
   }
@@ -906,6 +910,8 @@ export function buildCanvasControlInstructions(shimPath: string): string {
     '- `help` — print the verb list. Answered by the shim itself, so it works even if the app is down.',
     '- `open-terminal [--count N] [--cwd P] [--cmd C] [--group <id>] [--after <id,id>] [--after-success <id,id>] [--success-deadline <90m|12h|3d>] [--after-pr <N:checks|N:merged>] [--pr-deadline <90m|12h|3d>] [--project <id>] [--run-now]` — open N plain terminals. `--cmd` requires verified node identity.',
     '- `open-claude [--count N] [--cwd P] [--prompt T | --prompt-file F] [--model M] [--group <id>] [--after <id,id>] [--after-success <id,id>] [--success-deadline <90m|12h|3d>] [--after-pr <N:checks|N:merged>] [--pr-deadline <90m|12h|3d>] [--project <id>] [--issue <owner/repo#N | #N>] [--run-now]` — open N Claude sessions.',
+    '  A Claude node in a folder Claude Code does not trust yet (a git worktree is its own folder to',
+    '  Claude) first asks the USER once whether to trust it. A refusal names the folder: do not retry it.',
     `- \`open-agent --agent ${agentChoices} [--count N] [--cwd P] [--prompt T | --prompt-file F] [--model M] [--group <id>] [--after <id,id>] [--after-success <id,id>] [--success-deadline <90m|12h|3d>] [--after-pr <N:checks|N:merged>] [--pr-deadline <90m|12h|3d>] [--project <id>] [--issue <owner/repo#N | #N>] [--run-now]\` — open`,
     '  any agent CLI. `--group` parents the node(s) into a group frame; a worktree-bound group also',
     '  hands its worktree path down as the cwd. `--after <id,id>` opens the node ARMED: it does not',
@@ -959,6 +965,8 @@ export function buildCanvasControlInstructions(shimPath: string): string {
     '  where observed. STARTING means a background start is in flight: do not `run` that node again.',
     '  Every other agent row names its state: WORKING, IDLE (its turn ended; it waits for input) or',
     '  NEEDS YOU (a question or approval waits for a person, not for you). A plain terminal row carries no state.',
+    '  NEEDS YOU (its CLI is waiting at its own dialog …) is a station whose CLI stopped before its first',
+    '  turn, at a question such as folder trust; its opener also gets a station notice (`at-dialog`).',
     '  `--prompt` arrives on ONE LINE: every run of whitespace in it, newlines included, is',
     '  collapsed to a single space before the session starts (the prompt rides the launch command',
     '  line typed into the pane). For a structured or multi-line brief use `--prompt-file <abs',
@@ -1061,6 +1069,8 @@ export function buildCanvasControlInstructions(shimPath: string): string {
     `- \`color --node <id,id> --color C\` — recolor nodes, frames, or stickies. C is a palette NAME`,
     `  or its hex: ${nodeColorChoices()}. The agent names paint a node its CLI's own brand color.`,
     '- `write --node <id> --text "..."` / `close --node <id,id>` — type into / close nodes.',
+    `  \`write --node <id> --key Down,Enter\` presses keys instead of typing text, for an agent's`,
+    `  own dialog (folder trust, a picker): ${controlKeyChoices()}. A failed \`write\` names why.`,
     '  `close` takes a COMMA LIST and asks about the whole list in ONE dialog, so close a finished',
     '  wave in a single call rather than one call per node. Every id must exist on the canvas: an',
     '  unknown one refuses the whole request and closes nothing.',
@@ -1482,6 +1492,11 @@ Verbs:
   is also what to run when you are unsure whether the control endpoint is alive.
 - \`open-terminal [--count N] [--cwd P] [--cmd C] [--group <id>] [--after <id,id>] [--after-success <id,id>] [--success-deadline <90m|12h|3d>] [--after-pr <N:checks|N:merged>] [--pr-deadline <90m|12h|3d>] [--project <id>] [--run-now]\` — open N plain terminals (default 1). \`--cmd\` requires verified node identity.
 - \`open-claude [--count N] [--cwd P] [--prompt T | --prompt-file F] [--model M] [--group <id>] [--after <id,id>] [--after-success <id,id>] [--success-deadline <90m|12h|3d>] [--after-pr <N:checks|N:merged>] [--pr-deadline <90m|12h|3d>] [--project <id>] [--issue <owner/repo#N | #N>] [--run-now]\` — open N Claude sessions (default 1).
+  Before a Claude node (open-claude, or open-agent with a Claude-based agent) starts in a folder
+  Claude Code does not trust yet, the USER is asked once, in a canvas dialog, whether to trust it
+  (a git worktree counts as its own folder: Claude stops looking for a trusted parent at the git
+  root). A yes records it and the open goes ahead; a no refuses the open and names the folder. Do
+  not retry a refused open: ask the user, or open the node where Claude is trusted.
 - \`open-agent --agent ${agentChoices} [--count N] [--cwd P] [--prompt T | --prompt-file F] [--model M] [--group <id>] [--after <id,id>] [--after-success <id,id>] [--success-deadline <90m|12h|3d>] [--after-pr <N:checks|N:merged>] [--pr-deadline <90m|12h|3d>] [--project <id>] [--issue <owner/repo#N | #N>] [--run-now]\` — open N sessions of any agent CLI.
   \`--group\` parents the node(s) into an existing group frame; a worktree-bound group also
   hands its worktree path down as the cwd.
@@ -1536,6 +1551,10 @@ Verbs:
   where observed. STARTING means a background start is in flight: do not \`run\` that node again.
   Every other agent row names its state: WORKING, IDLE (its turn ended; it waits for input) or
   NEEDS YOU (a question or approval waits for a person, not for you). A plain terminal row carries no state.
+  NEEDS YOU (its CLI is waiting at its own dialog …) is a station whose CLI stopped before its first
+  turn, at a question such as folder trust: it posts no status hook until it is answered. Its opener
+  also gets a station notice (\`at-dialog\`). Read its pane, then tell the user or press the answer
+  with \`write --key\` once they have told you it.
   \`--prompt\` arrives on ONE LINE. Every run of whitespace in it — newlines included — is
   collapsed to a single space before the session starts, because the prompt is passed as an
   argument on the agent CLI's launch command line and that line is typed into the pane. Two
@@ -1688,6 +1707,10 @@ ${geometryGuidanceLines().join('\n')}
   The agent names are that CLI's own brand color — \`--color claude\` paints a node the color a
   Claude node is born with. \`group\` takes the same \`--color\`.
 - \`write --node <id> --text "..."\` — type text into a terminal node. (Asks the user to confirm.)
+  \`write --node <id> --key Down,Enter\` presses keys instead, one at a time, for a dialog that
+  takes no typed text (an agent's folder-trust prompt, a picker). Keys: ${controlKeyChoices()}.
+  Same confirm. A failed \`write\` says why (no session, the keys could not be delivered, the text
+  was pasted but not confirmed as submitted).
 - \`close --node <id,id>\` — close one node or several. \`--node\` takes a COMMA LIST, and the whole
   list is confirmed in ONE dialog — so when a wave of stations is finished, close them in a single
   call instead of one call per node (which asked the user once per node, and refused every call

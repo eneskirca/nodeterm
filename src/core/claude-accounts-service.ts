@@ -33,6 +33,7 @@ import { currentIntegrationLifecycle } from './agent-integrations'
 import { findInLoginPath } from './pty-manager'
 import { platform } from './platform'
 import { copyClaudeSession, type ClaudeSessionCopyOutcome } from './claude-session-copy'
+import { checkClaudeTrust, claudeTrustDiff, grantClaudeTrust } from './claude-trust'
 import type { ClaudeSessionCopyResult } from '../shared/types'
 import { resolveTranscriptPath, transcriptRoot, SESSION_ID_RE } from './transcript-reader'
 
@@ -288,6 +289,28 @@ export function registerClaudeAccountsIpc(deps: ClaudeAccountsDeps = {}): void {
     // `skills/` is subject to the same isolation. The plan's realpath refusal is what keeps a
     // hand-edited `configDir` of `~/.claude` from turning this into a self-link.
     return applySkillShare(claudeConfigDirFor(id), enabled)
+  })
+
+  // Claude Code's folder trust (core/claude-trust.ts): the check before an agent opens a Claude node,
+  // and the user's yes from the canvas dialog. The account id is re-validated by `claudeConfigDirFor`.
+  platform().handle(IPC.claudeAccountsTrustCheck, (cwd: unknown, accountId: unknown) => {
+    if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return { state: 'unknown', folder: '', diff: '' }
+    const acct = typeof accountId === 'string' && accountId ? accountId : undefined
+    try {
+      const check = checkClaudeTrust(cwd, acct)
+      return { state: check.state, folder: check.folder, diff: claudeTrustDiff(check) }
+    } catch {
+      return { state: 'unknown', folder: '', diff: '' }
+    }
+  })
+  platform().handle(IPC.claudeAccountsTrustGrant, (cwd: unknown, accountId: unknown) => {
+    if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return false
+    const acct = typeof accountId === 'string' && accountId ? accountId : undefined
+    try {
+      return grantClaudeTrust(cwd, acct)
+    } catch {
+      return false
+    }
   })
 
   /**

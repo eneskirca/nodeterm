@@ -73,8 +73,8 @@ afterEach(() => {
   rmSync(userDataDir, { recursive: true, force: true })
 })
 
-describe('registerClaudeAccountsIpc — the seven channels', () => {
-  it('registers exactly the seven claude-accounts channels', () => {
+describe('registerClaudeAccountsIpc — the nine channels', () => {
+  it('registers exactly the nine claude-accounts channels', () => {
     registerClaudeAccountsIpc()
     expect(Object.keys(fake.handlers).sort()).toEqual(
       [
@@ -84,6 +84,8 @@ describe('registerClaudeAccountsIpc — the seven channels', () => {
         IPC.claudeAccountsLink,
         IPC.claudeAccountsRemove,
         IPC.claudeAccountsSetSkillSharing,
+        IPC.claudeAccountsTrustCheck,
+        IPC.claudeAccountsTrustGrant,
         IPC.claudeAccountsWaitLogin
       ].sort()
     )

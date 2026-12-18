@@ -336,6 +336,10 @@ export function buildRealApi(
     // Real: core registers it (host-only; a relay host refuses it). Never rejects.
     sendPaneKeys: (nodeId, data) =>
       client.request(IPC.ptySendPaneKeys, nodeId, data).catch(() => ({ ok: false, reason: 'failed' })) as Promise<PaneKeysResult>,
+    // Real: core registers it. The Server Edition's canvas control has no `write`, so nothing calls
+    // it from a browser today; declared real so the API stays the same on every surface.
+    sendNamedKeys: (nodeId, spec) =>
+      client.request(IPC.ptySendNamedKeys, nodeId, spec).then((r) => r === true, () => false) as Promise<boolean>,
     // Documented degrade (#925): the Server Edition starts nodes through its HeadlessNodeFactory,
     // never through the browser renderer, so there is nothing for this to call.
     launchHeadless: () => unsupported('pty.launchHeadless'),
@@ -1332,7 +1336,18 @@ export function buildClaudeAccountsApi(client: RpcClient): Pick<NodeTerminalApi,
           sourceAccountId,
           targetAccountId,
           ctx
-        ) as Promise<ClaudeSessionCopyResult>
+        ) as Promise<ClaudeSessionCopyResult>,
+      // Real: the server's own Claude config, the machine whose panes the browser runs.
+      trustCheck: (cwd, accountId) =>
+        client
+          .request(IPC.claudeAccountsTrustCheck, cwd, accountId)
+          .catch(() => ({ state: 'unknown', folder: cwd, diff: '' })) as Promise<{
+          state: 'trusted' | 'untrusted' | 'unknown'
+          folder: string
+          diff: string
+        }>,
+      trustGrant: (cwd, accountId) =>
+        client.request(IPC.claudeAccountsTrustGrant, cwd, accountId).then((r) => r === true, () => false) as Promise<boolean>
     }
   }
 }
