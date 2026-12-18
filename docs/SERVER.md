@@ -103,7 +103,8 @@ The installer (`scripts/install-server.sh`) is idempotent — re-run it any time
   system Node ≥ 20 (with npm) is present it's used as-is, otherwise the installer downloads a
   pinned Node LTS from nodejs.org into `~/.nodeterm-server-app/runtime/node` and uses it for the
   build and the systemd service (nothing is installed system-wide; Alpine/musl hosts still need a
-  distro `nodejs`). It also warns (with the apt/dnf one-liner) if the C toolchain
+  distro `nodejs`). It supports x64 and arm64 hosts. On ARM it needs a 64-bit OS: it refuses
+  Raspberry Pi OS 32-bit, also on a 64-bit kernel. It also warns (with the apt/dnf one-liner) if the C toolchain
   (`make`/`gcc`/`python3`) node-pty's native build needs is missing;
 - clones (or `git pull`s) the repo into `~/.nodeterm-server-app`;
 - installs deps (`npm ci --ignore-scripts`, then `npm rebuild node-pty` against Node's ABI —
@@ -422,6 +423,16 @@ docker run -d -p 8443:8443 \
   -v nodeterm-data:/data \
   nodeterm-server
 ```
+
+The image builds for `linux/amd64` and `linux/arm64`. A plain `docker build` targets the
+architecture of the build host. To build both and push one multi-arch tag, use buildx:
+
+```bash
+docker buildx build --platform linux/amd64,linux/arm64 -t <registry>/nodeterm-server --push .
+```
+
+A cross-architecture build compiles node-pty under QEMU emulation, so it is slow. The repo CI does
+not build or publish this image.
 
 On Dokploy specifically: create an app from this repo (Dockerfile build), attach a volume at
 `/data`, set `NODETERM_SERVER_PASSWORD` and `NODETERM_PUBLIC_ORIGIN=https://<your domain>`, and
