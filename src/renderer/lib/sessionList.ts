@@ -283,6 +283,10 @@ export function sessionStateAgeLabel(
   return clock === 'transition' ? relativeTime(updatedAt, nowMs) : `seen ${relativeTime(updatedAt, nowMs)}`
 }
 
+function lastKnownSentence(state: AgentState | undefined): string {
+  return state ? ` Last known state: ${STATE_LABEL[sessionStatusKind(state)]}.` : ''
+}
+
 /** The age label's tooltip. Pure, so the wording is pinned beside the label. */
 export function sessionStateAgeTitle(
   label: string,
@@ -292,11 +296,11 @@ export function sessionStateAgeTitle(
   if (clock === 'transition') return `Entered this state ${label}`
   const when = label.replace(/^seen /, '')
   if (clock === 'seen') {
-    const known = lastSeenState ? ` Last known state: ${STATE_LABEL[sessionStatusKind(lastSeenState)]}.` : ''
-    return `Last hook event ${when}.${known} The current state is unknown until the agent reports one.`
+    return `Last hook event ${when}.${lastKnownSentence(lastSeenState)} The current state is unknown until the agent reports one.`
   }
-  const what = lastSeenState ? ` (${STATE_LABEL[sessionStatusKind(lastSeenState)]})` : ''
-  return `Last hook event ${when}${what}, before nodeterm restarted. The current state is unknown until the agent reports again.`
+  // The last-known state gets its own sentence: the last hook event may have been a stateless one
+  // (a SessionStart), so gluing the state to its time would name the wrong event.
+  return `Last hook event ${when}, before nodeterm restarted.${lastKnownSentence(lastSeenState)} The current state is unknown until the agent reports again.`
 }
 
 /**
@@ -327,8 +331,8 @@ export interface SessionRowVM {
   statusUpdatedAt?: number
   /** Which clock `statusUpdatedAt` is (see `StatusClockKind`); absent when there is none. */
   statusClock?: StatusClockKind
-  /** For a row with NO live state: the last state a hook event asserted (`lastSeen.state`, restored
-   *  or from this run). Display only — never the row's live state; it picks the status-mode section
+  /** For a row with NO live state: the last state a hook event asserted (`lastSeen.known ??
+   *  lastSeen.state`, restored or from this run). Display only — never the row's live state; it picks the status-mode section
    *  (`sessionStatusGroup`) and the label/tooltip wording. Absent for a session whose CLI announced
    *  its exit (`sessionEnded`): a shell owns that pane now. */
   lastSeenState?: AgentState
@@ -400,7 +404,8 @@ function statusClockOf(status: AgentNodeStatus | undefined): Pick<SessionRowVM, 
 /** See `SessionRowVM.lastSeenState`. */
 function lastKnownStateOf(status: AgentNodeStatus | undefined): AgentState | undefined {
   if (!status || status.state !== undefined || status.sessionEnded) return undefined
-  return status.lastSeen?.state
+  // `known` is the display-only hint; a clock saved before it existed carries only `state`.
+  return status.lastSeen?.known ?? status.lastSeen?.state
 }
 
 function toRow(

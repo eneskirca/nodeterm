@@ -91,8 +91,9 @@ export interface AgentNodeStatus {
    *    is not an idle proof").
    * Its readers are the sessions sidebar's order and age label (`sessionList.ts`), which use it only
    * while `lastEventAt` is unset, the sidebar's status SECTION for a row with no live state (last
-   * known `done` → Idle, labelled "Last known: Done"; display only, issue #1523), and the bulk-pause
-   * gate above. `lastSeen.restored` (set on load, never written) is what says the
+   * known `done` → Idle, labelled "Last known: Done"; display only, issue #1523 — it reads the
+   * separate `lastSeen.known`, see `LastSeen`), and the bulk-pause gate above, which reads
+   * `lastSeen.state` only. `lastSeen.restored` (set on load, never written) is what says the
    * clock is from BEFORE the restart; any hook event in this run replaces the object without it.
    *
    * Written on EVERY hook event, same-state ones included (in place, no re-render — the fast path's
@@ -434,25 +435,33 @@ export interface AgentStatusStore {
 export interface LastSeen {
   /** Epoch ms of the last hook event this machine received for the node. */
   at: number
-  /** The last state a hook event ASSERTED. A stateless event (a SessionStart or SessionEnd) moves
-   *  `at` but keeps this (`nextLastSeen`, issue #1523): it is the last KNOWN state, so an event that
-   *  says nothing about the state must not erase it. Undefined = no event has ever named one. */
+  /** The state that event asserted; undefined = the event left the state unknown (a SessionStart
+   *  or SessionEnd). Read by the bulk-pause gate (`idleForPause`), so it keeps exactly this
+   *  meaning. */
   state?: AgentState
+  /** DISPLAY ONLY (issue #1523): the last state any event asserted. A stateless event moves `at`
+   *  and clears `state` but keeps this (`nextLastSeen`); an explicit SessionEnd clears it
+   *  (`setSessionEnded`), since a shell owns that pane now. Read by the sessions sidebar's section,
+   *  label and tooltip only, as `known ?? state` (a clock saved before this field has only
+   *  `state`). Never read by a gate. Persisted only when it differs from `state`. */
+  known?: AgentState
   /** TRANSIENT, set on load only: this clock came off disk, from before the app restarted. Never
    *  written back — every hook event in this run builds a fresh object without it. */
   restored?: true
 }
 
 /**
- * The clock a hook event leaves behind: `at` always moves; `state` is the event's, or — when the
- * event carries none (SessionStart / SessionEnd) — the previous last-known one (issue #1523).
- * Before, a cold-restore SessionStart rewrote a restored `done` as `undefined`, and the sidebar then
- * had nothing to say about a session that was simply idle at its prompt. Fresh object, never
- * `restored`. The kept state stays a record of the PAST: it never becomes `state` or `lastEventAt`.
+ * The clock a hook event leaves behind: `at` always moves and `state` is exactly the event's (a
+ * stateless SessionStart / SessionEnd clears it, as before — bulk pause reads it). `known` is the
+ * event's state, or when it has none the previous last-known one (issue #1523), for the sidebar
+ * only. Fresh object, never `restored`.
  */
 export function nextLastSeen(prev: LastSeen | undefined, at: number, state: AgentState | undefined): LastSeen {
-  const kept = state ?? prev?.state
-  return kept ? { at, state: kept } : { at }
+  const known = state ?? prev?.known ?? prev?.state
+  const out: LastSeen = { at }
+  if (state) out.state = state
+  if (known) out.known = known
+  return out
 }
 
 /** At most this many persisted clocks (newest kept): a canvas that has churned through thousands of
@@ -483,13 +492,15 @@ const AGENT_STATES: ReadonlySet<string> = new Set<AgentState>(['working', 'waiti
  */
 export function readLastSeen(v: unknown, nowMs: number): LastSeen | undefined {
   if (!v || typeof v !== 'object') return undefined
-  const { at, state } = v as { at?: unknown; state?: unknown }
+  const { at, state, known } = v as { at?: unknown; state?: unknown; known?: unknown }
   if (typeof at !== 'number' || !Number.isFinite(at) || at <= 0) return undefined
   if (at > nowMs + LAST_SEEN_FUTURE_SLACK_MS) return undefined
   if (nowMs - at > LAST_SEEN_MAX_AGE_MS) return undefined
-  return typeof state === 'string' && AGENT_STATES.has(state)
-    ? { at, state: state as AgentState }
-    : { at }
+  const out: LastSeen = { at }
+  if (typeof state === 'string' && AGENT_STATES.has(state)) out.state = state as AgentState
+  // The display-only hint (see `LastSeen.known`), checked the same way. It never fills in `state`.
+  if (typeof known === 'string' && AGENT_STATES.has(known)) out.known = known as AgentState
+  return out
 }
 
 /** The ids whose `lastSeen` may be written: the `LAST_SEEN_MAX` newest. Pure, for the bound test. */
@@ -716,11 +727,15 @@ export function createAgentStatusSession(
     cancelClockSave()
     if (!persistKey) return
     try {
-      const out: Record<string, { at: number; state?: AgentState }> = {}
-      // A fresh object of exactly the two fields: `restored` and anything else never ride out.
+      const out: Record<string, { at: number; state?: AgentState; known?: AgentState }> = {}
+      // A fresh object of these fields only: `restored` and anything else never ride out. `known`
+      // only when it says something `state` does not (it is read as `known ?? state`).
       for (const id of lastSeenKeep(byId)) {
         const c = byId[id].lastSeen!
-        out[id] = c.state ? { at: c.at, state: c.state } : { at: c.at }
+        const rec: { at: number; state?: AgentState; known?: AgentState } = { at: c.at }
+        if (c.state) rec.state = c.state
+        if (c.known && c.known !== c.state) rec.known = c.known
+        out[id] = rec
       }
       localStorage.setItem(lastSeenKey(persistKey), JSON.stringify(out))
     } catch {
@@ -1144,9 +1159,20 @@ export function createAgentStatusSession(
     setSessionEnded: (id, on) =>
       set((s) => {
         const prev = s.byId[id] ?? EMPTY
-        if (!!prev.sessionEnded === on) return s
-        // Transient, no `save()`: see the field comment.
-        return { byId: { ...s.byId, [id]: { ...prev, sessionEnded: on ? true : undefined } } }
+        // An explicit SessionEnd also drops the sidebar's last-known hint (`LastSeen.known`), and
+        // persistently: `sessionEnded` itself is transient, so without this a reload would show a
+        // shell-only pane as "Last known: Done" (issue #1523). `state` is already unset by the
+        // SessionEnd's own `setState`.
+        const seen = prev.lastSeen
+        const dropHint = on && seen !== undefined && (seen.known !== undefined || seen.state !== undefined)
+        if (!!prev.sessionEnded === on && !dropHint) return s
+        const next: AgentNodeStatus = { ...prev, sessionEnded: on ? true : undefined }
+        if (dropHint) {
+          next.lastSeen = { at: seen.at, ...(seen.restored ? { restored: true as const } : {}) }
+          scheduleClockSave()
+        }
+        // Otherwise transient, no `save()`: see the field comment.
+        return { byId: { ...s.byId, [id]: next } }
       }),
 
     markBackgroundTask: (id) =>

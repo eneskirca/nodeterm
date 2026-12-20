@@ -123,7 +123,7 @@ describe('a session with no live state, last known done (issue #1523)', () => {
     lkNone: restored(),
     noClock: { unread: false },
     // A stateless event in THIS run (a cold-restore SessionStart) kept the last known state.
-    seenDone: { unread: false, lastSeen: { at: 2000, state: 'done' } },
+    seenDone: { unread: false, lastSeen: { at: 2000, known: 'done' } },
     unreadDone: { ...restored('done'), unread: true },
     // The CLI announced its exit: last known done says nothing about a pane a shell now owns.
     endedDone: { ...restored('done'), sessionEnded: true },
