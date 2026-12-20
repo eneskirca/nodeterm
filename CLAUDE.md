@@ -3959,6 +3959,25 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   foreground on that pty and reads as foreign; a node whose TUI attaches to a daemon-hosted session
   gets no hook events at all (they were never posted under its id). Mobile: N/A (the mirror simply
   stops receiving foreign events).
+- **An agent CLI started inside ANOTHER built-in agent's node does not speak for it** (issue
+  #1525; `core/agents/nested-agent-origin.ts`). The route decides the agent, so `/hook/codex` never
+  reached the claude gate above: a Claude node's claude ran `codex exec` (a Codex review), codex
+  inherited the pane's env, and its `codex.sh` posts turned the working Claude node into `done` with
+  codex's thread id for hours (reproduced on v0.5.3). The child also inherits the pane's
+  `NODETERM_AGENT_ID` — the one durable statement of the node's agent (`buildPtyEnv`,
+  `remoteHookEnvArgs`; tmux keeps it across app restarts, unlike any in-memory map) — and every
+  NON-claude managed script now posts it as `nodeterm_agent_id`. The hook server drops the event
+  before either listener when the route agent and that label are both BUILT-IN agents and differ.
+  Never judged: claude events (the pane-origin gate owns them, and Cursor legitimately runs
+  `claude.sh` in its own node), a `custom:<uuid>` label (a custom agent on the codex harness posts to
+  `/hook/codex`), and an absent or malformed label (older script, plain terminal, older pane) — fail
+  open. Under the shared app-server the thread-identity prelude re-exports the RECORD's agent, so a
+  rebound hook reports its real node's agent even when the daemon inherited a Claude pane's env.
+  claude's script is byte-identical. Known residuals: a non-claude agent typed BY HAND into another
+  built-in agent's pane reads as nested (the hook carries no process fact that tells them apart); a
+  nested agent inside a custom-agent or plain-terminal node is not caught; opencode's plugin posts
+  on its own and does not send the label. Desktop local + SSH and Server Edition share the script
+  and the hook server (no shell wiring); Mobile: N/A.
 - **Per-node hook identity** (`src/core/agents/node-auth-*.ts`, `node-token-*.ts`,
   `node-identity-policy.ts` — full write-up in **`docs/node-identity.md`**) — the shared bearer proves
   "a session on this machine", never *which* session, so every node also gets a capability derived

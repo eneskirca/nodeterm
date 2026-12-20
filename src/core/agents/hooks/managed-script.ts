@@ -314,6 +314,14 @@ export function buildManagedScript(
   const eventField = antigravity
     ? [`      --data-urlencode "nodeterm_hook_event=\${${ANTIGRAVITY_EVENT_ENV}}" \\`]
     : []
+  // The PANE'S OWN AGENT (nested-agent-origin.ts, #1525): a codex started by a Claude node's
+  // claude inherits NODETERM_NODE_ID and NODETERM_AGENT_ID=claude, and the server drops a built-in
+  // agent's event posted under another built-in agent's node. Under the shared app-server the
+  // thread-identity prelude re-exports the RECORD's agent, so a rebound hook reports its real node's
+  // agent. Every agent but claude: claude has the process-keyed pane-origin gate, and its script
+  // stays byte-identical. Empty when the env has none (plain terminal, older pane) = unknown.
+  const nodeAgentField =
+    agentId === 'claude' ? [] : ['      --data-urlencode "nodeterm_agent_id=${NODETERM_AGENT_ID-}" \\']
   return [
     '#!/bin/sh',
     ...(antigravity ? antigravityAnswerFirst() : []),
@@ -508,6 +516,7 @@ export function buildManagedScript(
     '      --data-urlencode "nodeterm_context_window=${nt_context_window}" \\',
     '      --data-urlencode "nodeterm_pending_id=${nt_pending}" \\',
     ...eventField,
+    ...nodeAgentField,
     ...originFields,
     '      --data-urlencode "payload@${nt_payload_arg}" 2>/dev/null) || return 1',
     '  elif [ -n "$NODETERM_HOOK_PORT" ]; then',
@@ -520,6 +529,7 @@ export function buildManagedScript(
     '      --data-urlencode "nodeterm_context_window=${nt_context_window}" \\',
     '      --data-urlencode "nodeterm_pending_id=${nt_pending}" \\',
     ...eventField,
+    ...nodeAgentField,
     ...originFields,
     '      --data-urlencode "payload@${nt_payload_arg}" 2>/dev/null) || return 1',
     '  else',
