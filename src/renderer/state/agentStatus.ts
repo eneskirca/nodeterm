@@ -90,7 +90,9 @@ export interface AgentNodeStatus {
    *    with no hook event in this run, deliberately — see `hibernation-policy.ts` ("A restored clock
    *    is not an idle proof").
    * Its readers are the sessions sidebar's order and age label (`sessionList.ts`), which use it only
-   * while `lastEventAt` is unset, and the bulk-pause gate above. `lastSeen.restored` (set on load, never written) is what says the
+   * while `lastEventAt` is unset, the sidebar's status SECTION for a row with no live state (last
+   * known `done` → Idle, labelled "Last known: Done"; display only, issue #1523), and the bulk-pause
+   * gate above. `lastSeen.restored` (set on load, never written) is what says the
    * clock is from BEFORE the restart; any hook event in this run replaces the object without it.
    *
    * Written on EVERY hook event, same-state ones included (in place, no re-render — the fast path's
@@ -432,12 +434,25 @@ export interface AgentStatusStore {
 export interface LastSeen {
   /** Epoch ms of the last hook event this machine received for the node. */
   at: number
-  /** The state that event asserted; undefined = the event left the state unknown (a SessionStart
-   *  or SessionEnd). */
+  /** The last state a hook event ASSERTED. A stateless event (a SessionStart or SessionEnd) moves
+   *  `at` but keeps this (`nextLastSeen`, issue #1523): it is the last KNOWN state, so an event that
+   *  says nothing about the state must not erase it. Undefined = no event has ever named one. */
   state?: AgentState
   /** TRANSIENT, set on load only: this clock came off disk, from before the app restarted. Never
    *  written back — every hook event in this run builds a fresh object without it. */
   restored?: true
+}
+
+/**
+ * The clock a hook event leaves behind: `at` always moves; `state` is the event's, or — when the
+ * event carries none (SessionStart / SessionEnd) — the previous last-known one (issue #1523).
+ * Before, a cold-restore SessionStart rewrote a restored `done` as `undefined`, and the sidebar then
+ * had nothing to say about a session that was simply idle at its prompt. Fresh object, never
+ * `restored`. The kept state stays a record of the PAST: it never becomes `state` or `lastEventAt`.
+ */
+export function nextLastSeen(prev: LastSeen | undefined, at: number, state: AgentState | undefined): LastSeen {
+  const kept = state ?? prev?.state
+  return kept ? { at, state: kept } : { at }
 }
 
 /** At most this many persisted clocks (newest kept): a canvas that has churned through thousands of
@@ -833,7 +848,12 @@ export function createAgentStatusSession(
             return {
               byId: {
                 ...s.byId,
-                [id]: { ...own, stateAt: now, stateVerified: verified === true, lastSeen: { at: now, state } }
+                [id]: {
+                  ...own,
+                  stateAt: now,
+                  stateVerified: verified === true,
+                  lastSeen: nextLastSeen(own.lastSeen, now, state)
+                }
               }
             }
           }
@@ -841,7 +861,7 @@ export function createAgentStatusSession(
             own.stateAt = now
             // "Last seen" is the last hook EVENT, so a same-state one moves it too — in place, like
             // `stateAt`, and saved on the trailing debounce rather than once per tool event.
-            own.lastSeen = { at: now, state }
+            own.lastSeen = nextLastSeen(own.lastSeen, now, state)
             scheduleClockSave()
             // The evidence rides along, in place and for the same reason: a re-assert of the SAME
             // state by a legacy POST must not leave an earlier `true` standing, or this copy would
@@ -853,7 +873,13 @@ export function createAgentStatusSession(
         // The ONE place a state transition is recorded, so it is also the one place the idle
         // clock is stamped (the same-state fast path above deliberately does not touch it —
         // see `lastEventAt`).
-        const next = { ...prev, state, stateAt: now, lastEventAt: now, lastSeen: { at: now, state } }
+        const next = {
+          ...prev,
+          state,
+          stateAt: now,
+          lastEventAt: now,
+          lastSeen: nextLastSeen(prev.lastSeen, now, state)
+        }
         // Written on the same edge the state is — the evidence describes THIS transition, and an
         // absent argument is not evidence.
         next.stateVerified = verified === true

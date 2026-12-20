@@ -94,6 +94,81 @@ describe('sessionStatusGroup — the status-mode section, unread-aware', () => {
     expect(sessionStatusGroup('done', false)).toBe('idle')
     expect(sessionStatusGroup('unknown', false)).toBe('unknown')
   })
+  it('a no-state session last known done is Idle (issue #1523); any other last-known state stays Unknown', () => {
+    expect(sessionStatusGroup('unknown', false, 'done')).toBe('idle')
+    expect(sessionStatusGroup('unknown', false, 'working')).toBe('unknown')
+    expect(sessionStatusGroup('unknown', false, 'waiting')).toBe('unknown')
+    expect(sessionStatusGroup('unknown', false, 'blocked')).toBe('unknown')
+    expect(sessionStatusGroup('unknown', false, undefined)).toBe('unknown')
+  })
+  it('the last-known state never outranks a live signal or the unread mark', () => {
+    expect(sessionStatusGroup('unknown', true, 'done')).toBe('unread')
+    expect(sessionStatusGroup('working', false, 'done')).toBe('working')
+    expect(sessionStatusGroup('attention', false, 'done')).toBe('attention')
+  })
+})
+
+describe('a session with no live state, last known done (issue #1523)', () => {
+  // After a quit + reopen nothing has reported yet: `state` is unset, only the persisted clock
+  // (`lastSeen`) says what each session was last doing.
+  const restored = (state?: AgentNodeStatus['state']): AgentNodeStatus => ({
+    unread: false,
+    lastSeen: state ? { at: 1000, state, restored: true } : { at: 1000, restored: true }
+  })
+  const status: Record<string, AgentNodeStatus> = {
+    lkDone: restored('done'),
+    lkWorking: restored('working'),
+    lkWaiting: restored('waiting'),
+    lkBlocked: restored('blocked'),
+    lkNone: restored(),
+    noClock: { unread: false },
+    // A stateless event in THIS run (a cold-restore SessionStart) kept the last known state.
+    seenDone: { unread: false, lastSeen: { at: 2000, state: 'done' } },
+    unreadDone: { ...restored('done'), unread: true },
+    // The CLI announced its exit: last known done says nothing about a pane a shell now owns.
+    endedDone: { ...restored('done'), sessionEnded: true },
+    liveDone: { unread: false, state: 'done', lastEventAt: 3000 }
+  }
+  const proj: ProjectInput[] = [
+    { id: 'p1', name: 'Alpha', color: '#111', nodes: Object.keys(status).map((id) => node(id, { agentId: 'claude' })) }
+  ]
+  const ids = (sections: ReturnType<typeof buildStatusList>, kind: string): string[] =>
+    (sections.find((s) => s.kind === kind)?.rows.map((r) => r.id) ?? []).sort()
+
+  it('goes in Idle; working / waiting / blocked / no last-known state stay in Unknown', () => {
+    const sections = buildStatusList(proj, null, 'p1', lookupFromMap(status), '')
+    expect(ids(sections, 'idle')).toEqual(['liveDone', 'lkDone', 'seenDone'])
+    expect(ids(sections, 'unknown')).toEqual(['endedDone', 'lkBlocked', 'lkNone', 'lkWaiting', 'lkWorking', 'noClock'])
+    expect(ids(sections, 'unread')).toEqual(['unreadDone'])
+  })
+
+  it('stays display-only: the row is still unknown, and says its Done is a last-known value', () => {
+    const rows = buildStatusList(proj, null, 'p1', lookupFromMap(status), '').flatMap((s) => s.rows)
+    const lk = rows.find((r) => r.id === 'lkDone')!
+    expect(lk.statusKind).toBe('unknown')
+    expect(lk.stateLabel).toBe('Last known: Done')
+    expect(lk.statusClock).toBe('restored')
+    expect(lk.lastSeenState).toBe('done')
+    expect(rows.find((r) => r.id === 'seenDone')!.stateLabel).toBe('Last known: Done')
+    // A live done keeps its plain label; an Unknown row keeps "Unknown".
+    expect(rows.find((r) => r.id === 'liveDone')!.stateLabel).toBe('Done')
+    expect(rows.find((r) => r.id === 'lkWorking')!.stateLabel).toBe('Unknown')
+    expect(rows.find((r) => r.id === 'endedDone')!.stateLabel).toBe('Unknown')
+  })
+
+  it('a working background subagent still lifts it to Running (#1503)', () => {
+    const sections = buildStatusList(proj, null, 'p1', lookupFromMap(status), '', fanoutOf('lkDone'))
+    expect(ids(sections, 'working')).toEqual(['lkDone'])
+    expect(sections.find((s) => s.kind === 'working')!.rows[0].stateLabel).toBe('Running')
+  })
+
+  it('project mode keeps the unknown glyph and badge counts; only the label names the last-known state', () => {
+    const [group] = buildSessionList(proj, null, 'p1', lookupFromMap(status), '')
+    const lk = group.ungrouped.find((r) => r.id === 'lkDone')!
+    expect(lk.statusKind).toBe('unknown')
+    expect(lk.stateLabel).toBe('Last known: Done')
+    expect(projectSignalCounts(group)).toEqual({ attention: 0, unread: 1, working: 0 })
+  })
 })
 
 describe('sessionStateAgeLabel', () => {

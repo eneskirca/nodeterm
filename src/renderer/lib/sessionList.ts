@@ -50,6 +50,10 @@ export const STATE_LABEL: Record<StatusKind, string> = {
   unknown: 'Unknown'
 }
 
+/** The label of a row with no live state whose last known state is `done` (issue #1523): it sits
+ *  in Idle, and says the Done is remembered, not reported. */
+export const LAST_KNOWN_DONE_LABEL = `Last known: ${STATE_LABEL.done}`
+
 /**
  * The status-MODE section a row falls in. Distinct from `StatusKind` (which drives the project-mode
  * dot/glyph) because a section also reflects the `unread` mark: a finished turn you have not looked
@@ -78,12 +82,23 @@ const STATUS_GROUP_LABEL: Record<StatusGroup, string> = {
  * matching the project-mode glyph) → `unread` (finished/settled but unlooked-at) → `idle` (a
  * finished turn already seen) → `unknown` (no hook signal). So a finished-and-unread session lands
  * in Unread, a working one stays in Running even if flagged, and a read-done one is Idle.
+ *
+ * `lastKnown` (issue #1523): the last state a hook event asserted, for a row with NO live state
+ * (`SessionRowVM.lastSeenState`). After a quit and reopen nothing has reported yet, so every row is
+ * `unknown`; one whose last known state is `done` was idle at its prompt and goes in Idle. Any other
+ * last-known state (working / waiting / blocked) may still be running or waiting, so it stays
+ * Unknown. Display only: the row's `statusKind` stays `unknown`, and nothing else reads this.
  */
-export function sessionStatusGroup(kind: StatusKind, unread: boolean): StatusGroup {
+export function sessionStatusGroup(
+  kind: StatusKind,
+  unread: boolean,
+  lastKnown?: AgentState
+): StatusGroup {
   if (kind === 'attention') return 'attention'
   if (kind === 'working') return 'working'
   if (unread) return 'unread'
   if (kind === 'done') return 'idle'
+  if (kind === 'unknown' && lastKnown === 'done') return 'idle'
   return 'unknown'
 }
 
@@ -276,7 +291,10 @@ export function sessionStateAgeTitle(
 ): string {
   if (clock === 'transition') return `Entered this state ${label}`
   const when = label.replace(/^seen /, '')
-  if (clock === 'seen') return `Last hook event ${when}. The current state is unknown until the agent reports one.`
+  if (clock === 'seen') {
+    const known = lastSeenState ? ` Last known state: ${STATE_LABEL[sessionStatusKind(lastSeenState)]}.` : ''
+    return `Last hook event ${when}.${known} The current state is unknown until the agent reports one.`
+  }
   const what = lastSeenState ? ` (${STATE_LABEL[sessionStatusKind(lastSeenState)]})` : ''
   return `Last hook event ${when}${what}, before nodeterm restarted. The current state is unknown until the agent reports again.`
 }
@@ -309,7 +327,10 @@ export interface SessionRowVM {
   statusUpdatedAt?: number
   /** Which clock `statusUpdatedAt` is (see `StatusClockKind`); absent when there is none. */
   statusClock?: StatusClockKind
-  /** The state a RESTORED clock was for (display only — never the row's live state). */
+  /** For a row with NO live state: the last state a hook event asserted (`lastSeen.state`, restored
+   *  or from this run). Display only — never the row's live state; it picks the status-mode section
+   *  (`sessionStatusGroup`) and the label/tooltip wording. Absent for a session whose CLI announced
+   *  its exit (`sessionEnded`): a shell owns that pane now. */
   lastSeenState?: AgentState
   unread: boolean
   session?: string
@@ -368,14 +389,18 @@ export interface SessionGroup {
   ungrouped: SessionRowVM[]
 }
 
-function statusClockOf(
-  status: AgentNodeStatus | undefined
-): Pick<SessionRowVM, 'statusClock' | 'lastSeenState'> {
+function statusClockOf(status: AgentNodeStatus | undefined): Pick<SessionRowVM, 'statusClock'> {
   if (status?.lastEventAt !== undefined) return { statusClock: 'transition' }
   const seen = status?.lastSeen
   if (!seen) return {}
   // `restored` is set only on load and dropped by the first hook event of this run.
-  return seen.restored ? { statusClock: 'restored', lastSeenState: seen.state } : { statusClock: 'seen' }
+  return { statusClock: seen.restored ? 'restored' : 'seen' }
+}
+
+/** See `SessionRowVM.lastSeenState`. */
+function lastKnownStateOf(status: AgentNodeStatus | undefined): AgentState | undefined {
+  if (!status || status.state !== undefined || status.sessionEnded) return undefined
+  return status.lastSeen?.state
 }
 
 function toRow(
@@ -393,6 +418,7 @@ function toRow(
   // The status clocks belong to the session's own state. A row lifted to Running by its subagents
   // has no clock for THAT state, so it shows no age rather than the age of its finished turn.
   const ownClock = statusKind === sessionStatusKind(status?.state)
+  const lastSeenState = ownClock ? lastKnownStateOf(status) : undefined
   return {
     id: n.id,
     title: n.title,
@@ -401,10 +427,12 @@ function toRow(
     icon: n.icon,
     isAgent: !!n.agentId,
     statusKind,
-    stateLabel: STATE_LABEL[statusKind],
+    stateLabel:
+      statusKind === 'unknown' && lastSeenState === 'done' ? LAST_KNOWN_DONE_LABEL : STATE_LABEL[statusKind],
     // Transition clock first; the "last seen" one only while this run has seen no transition.
     statusUpdatedAt: ownClock ? (status?.lastEventAt ?? status?.lastSeen?.at) : undefined,
     ...(ownClock ? statusClockOf(status) : {}),
+    ...(lastSeenState ? { lastSeenState } : {}),
     unread: !!status?.unread,
     session: status?.session,
     // A dismissed cron/schedule entry is retained as a fact (the hibernation guard reads it) but
@@ -665,7 +693,7 @@ export function buildStatusList(
   // tie-breaker.
   const byStatus = new Map<StatusGroup, { row: SessionRowVM; pidx: number }[]>()
   for (const { row, pidx } of tagged) {
-    const group = sessionStatusGroup(row.statusKind, row.unread)
+    const group = sessionStatusGroup(row.statusKind, row.unread, row.lastSeenState)
     const list = byStatus.get(group)
     if (list) list.push({ row, pidx })
     else byStatus.set(group, [{ row, pidx }])

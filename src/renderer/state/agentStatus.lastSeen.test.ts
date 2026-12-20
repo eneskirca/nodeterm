@@ -170,6 +170,65 @@ describe('the first event after a restart (SessionStart of a cold-restore resume
   })
 })
 
+describe('a stateless event never erases the last known state (issue #1523)', () => {
+  it('the first event after a restart keeps the restored state; only the clock moves', async () => {
+    const now = Date.now()
+    const { useAgentStatus } = await boot(
+      seeded({ r: { agentId: 'claude' } }, { r: { at: now - 5 * HOUR, state: 'done' } })
+    )
+    useAgentStatus.getState().setState('r', undefined, 'claude') // SessionStart
+    const st = useAgentStatus.getState().byId.r
+    expect(st.lastSeen?.state).toBe('done')
+    expect(st.lastSeen?.restored).toBeUndefined()
+    expect(Date.now() - st.lastSeen!.at).toBeLessThan(5000)
+    // Still not live: no state, no idle clock.
+    expect(st.state).toBeUndefined()
+    expect(st.lastEventAt).toBeUndefined()
+  })
+
+  it('a later same-state stateless event (in place) keeps it too', async () => {
+    vi.useFakeTimers()
+    const now = Date.now()
+    const { useAgentStatus } = await boot(
+      seeded({ r: { agentId: 'claude' } }, { r: { at: now - 5 * HOUR, state: 'done' } })
+    )
+    useAgentStatus.getState().setState('r', undefined, 'claude')
+    vi.advanceTimersByTime(60_000)
+    useAgentStatus.getState().setState('r', undefined, 'claude')
+    const st = useAgentStatus.getState().byId.r
+    expect(st.lastSeen?.state).toBe('done')
+    expect(st.lastSeen?.at).toBe(Date.now())
+  })
+
+  it('a transition to no state keeps the last asserted one', async () => {
+    const { useAgentStatus } = await boot(memStorage())
+    useAgentStatus.getState().setState('a', 'working', 'claude')
+    useAgentStatus.getState().setState('a', undefined, 'claude') // SessionEnd
+    expect(useAgentStatus.getState().byId.a.state).toBeUndefined()
+    expect(useAgentStatus.getState().byId.a.lastSeen?.state).toBe('working')
+  })
+
+  it('an event that asserts a state still replaces it', async () => {
+    const now = Date.now()
+    const { useAgentStatus } = await boot(
+      seeded({ r: { agentId: 'claude' } }, { r: { at: now - 5 * HOUR, state: 'done' } })
+    )
+    useAgentStatus.getState().setState('r', 'working', 'claude')
+    expect(useAgentStatus.getState().byId.r.lastSeen?.state).toBe('working')
+  })
+
+  it('the kept state is what gets persisted', async () => {
+    vi.useFakeTimers()
+    const now = Date.now()
+    const storage = seeded({ r: { agentId: 'claude' } }, { r: { at: now - 5 * HOUR, state: 'done' } })
+    const run1 = await boot(storage)
+    run1.useAgentStatus.getState().setState('r', undefined, 'claude')
+    vi.advanceTimersByTime(60_000)
+    const saved = JSON.parse(storage.getItem(CLOCK_KEY)!)
+    expect(saved.r.state).toBe('done')
+  })
+})
+
 describe('hostile / corrupt persisted values', () => {
   const now = Date.UTC(2026, 8, 30)
   it('readLastSeen refuses what is not a sane past clock', async () => {
@@ -322,7 +381,11 @@ describe('sidebar ordering and age label', () => {
     }
     const groups = buildStatusList([project], null, 'p', lookupFromMap(useAgentStatus.getState().byId), '')
     const unknown = groups.find((g) => g.kind === 'unknown')!
-    expect(unknown.rows.map((r) => r.id)).toEqual(['recent', 'old', 'noClock'])
+    expect(unknown.rows.map((r) => r.id)).toEqual(['recent', 'noClock'])
+    // Last known done → Idle, still with its restored clock and no live state (issue #1523).
+    const idleOld = groups.find((g) => g.kind === 'idle')!.rows.find((r) => r.id === 'old')!
+    expect(idleOld.statusKind).toBe('unknown')
+    expect(idleOld.statusClock).toBe('restored')
     expect(groups.flatMap((g) => g.rows).some((r) => r.id === 'ghost')).toBe(false)
     const recent = unknown.rows[0]
     expect(recent.statusClock).toBe('restored')
