@@ -21,8 +21,12 @@
  * agents and differ. Nothing else:
  *  - a custom agent node (`custom:<uuid>`) is never judged — it may legitimately run any harness's
  *    hooks (a custom agent on the codex harness posts to /hook/codex);
- *  - no label (an older script, a plain terminal node, which has no NODETERM_AGENT_ID, a pane env
- *    that lost it) and a malformed label are UNKNOWN and delivered, exactly as before;
+ *  - no label (an older script, a plain terminal node, a pane env that lost it) and a malformed
+ *    label are UNKNOWN and delivered, exactly as before. A plain terminal's label is EMPTY, never
+ *    inherited: a tmux server started by a Claude node's client would otherwise hand
+ *    `NODETERM_AGENT_ID=claude` to every later plain terminal, and a codex typed there would be
+ *    dropped here. Every session therefore names the var, empty when the node has none
+ *    (pane-agent-env.ts);
  *  - the claude route is left to the pane-origin gate, which has a process fact to go on (the
  *    foreground group of the node's pane). Cursor runs `claude.sh` inside its own node (Claude
  *    settings import), and a claude typed into another agent's pane is the pane's foreground — the

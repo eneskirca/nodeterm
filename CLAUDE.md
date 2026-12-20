@@ -3978,6 +3978,16 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   nested agent inside a custom-agent or plain-terminal node is not caught; opencode's plugin posts
   on its own and does not send the label. Desktop local + SSH and Server Edition share the script
   and the hook server (no shell wiring); Mobile: N/A.
+  **The label must never be INHERITED** (`core/agents/pane-agent-env.ts`): the shared tmux server's
+  global env is the env of the client that started it, and the local client carries the hook env,
+  so a server a Claude node started handed `NODETERM_AGENT_ID=claude` — and the canvas-control grant
+  and the permission wait — to every later plain terminal (measured on tmux 3.7c,
+  `pane-agent-env.realtmux.test.ts`). A codex typed into that terminal was then dropped by the rule
+  above. Every session PtyManager creates, local tmux and SSH alike, now names all three on `-e`,
+  EMPTY when the node has none (`withClearedPaneAgentEnv`), the way `NODETERM_NODE_ID` has always
+  been named; `buildPtyEnv` also deletes the three from the app's own inherited env. `-e`, not
+  update-environment: it holds on a server an older build started, on the remote conf, and on the
+  host socket an SSH project shares with a nodeterm running on that host.
 - **Per-node hook identity** (`src/core/agents/node-auth-*.ts`, `node-token-*.ts`,
   `node-identity-policy.ts` — full write-up in **`docs/node-identity.md`**) — the shared bearer proves
   "a session on this machine", never *which* session, so every node also gets a capability derived
