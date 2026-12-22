@@ -51,6 +51,18 @@ describe('SettingsStore nested-default merge', () => {
     expect('glassTerminals' in store.get()).toBe(false)
   })
 
+  it.each([
+    [{}, 'system'],
+    [{ reduceMotion: 'on' }, 'on'],
+    [{ reduceMotion: 'off' }, 'off'],
+    [{ reduceMotion: true }, 'system']
+  ])('loads the Reduce Motion preference from %j', (saved, reduceMotion) => {
+    writeFileSync(path.join(dir, 'settings.json'), JSON.stringify(saved), 'utf-8')
+    const store = new SettingsStore()
+    store.init()
+    expect(store.get().reduceMotion).toBe(reduceMotion)
+  })
+
   it('turns pty shadow clients ON for an existing settings.json that predates the flag', () => {
     writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ tmuxEnabled: true }), 'utf-8')
     const store = new SettingsStore()

@@ -2160,7 +2160,7 @@ body,
 
 /* The dot's pulse is decoration; the state still reads frozen at the lit end (matches the mascot
    pulse contract above). */
-@media (prefers-reduced-motion: reduce) {
+@scope (:root[data-nt-reduce-motion='on']) {
   .term-node__status--driven .term-node__status-dot {
     animation: none;
   }
@@ -2217,7 +2217,7 @@ body,
 
 /* Same contract the presence chip follows: motion is decoration, the state must still read without
    it. Frozen at the lit end of the cycle, so a working node looks awake rather than dimmed. */
-@media (prefers-reduced-motion: reduce) {
+@scope (:root[data-nt-reduce-motion='on']) {
   .term-node__mascot--pulse {
     animation: none;
     opacity: 1;
@@ -4169,7 +4169,7 @@ body,
 }
 /* Reduced motion: a STATIC indicator, not an absent one — the frozen ring (with its gap) plus the
    text beside it still says "working"; hiding it would make a slow load read as a blank panel. */
-@media (prefers-reduced-motion: reduce) {
+@scope (:root[data-nt-reduce-motion='on']) {
   .nt-spinner {
     animation: none;
   }
@@ -10175,6 +10175,164 @@ button.group-node__setup:disabled {
   flex: none;
 }
 
+
+/* Three-position settings switch with a wider centre seat for System Preference. */
+.system-preference-control {
+  --system-preference-side-fill: inset(0 50% 0 0);
+  --system-preference-off-color: var(--text);
+  --system-preference-on-color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .system-preference-control {
+    --system-preference-side-fill: inset(0 0 0 50%);
+    --system-preference-off-color: var(--muted);
+    --system-preference-on-color: var(--text);
+  }
+}
+
+.system-preference-control > svg {
+  width: 16px;
+  height: 16px;
+  color: var(--muted);
+  transition: color .25s;
+}
+
+.system-preference-control:has([value='off']:checked) .system-preference-off-icon,
+.system-preference-control:has([value='on']:checked) .system-preference-on-icon {
+  color: var(--text);
+}
+
+.system-preference-control:has([value='system']:checked) .system-preference-off-icon {
+  color: var(--system-preference-off-color);
+}
+
+.system-preference-control:has([value='system']:checked) .system-preference-on-icon {
+  color: var(--system-preference-on-color);
+}
+
+.system-preference-switch {
+  --system-preference-x: 28px;
+  --system-preference-scale: 1.36;
+  --system-preference-fill: var(--system-preference-side-fill);
+  --system-preference-track: color-mix(in srgb, var(--text) 20%, var(--panel));
+  --system-preference-tint: color-mix(in srgb, var(--accent) 45%, var(--system-preference-track));
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-columns: 1fr 1.5fr 1fr;
+  width: 84px;
+  height: 36px;
+  border-radius: 999px;
+}
+
+.system-preference-switch:has([value='off']:checked, [value='on']:checked) {
+  --system-preference-scale: 1;
+  --system-preference-fill: inset(0);
+  --system-preference-tint: var(--accent);
+}
+
+.system-preference-switch:has([value='off']:checked) { --system-preference-x: 0px; }
+.system-preference-switch:has([value='on']:checked) { --system-preference-x: 56px; }
+
+.system-preference-track {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: var(--system-preference-track);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 84 36'%3E%3Cpath d='M14 4H27.033A12 12 0 0 0 33.020 2.4A18 18 0 0 1 50.980 2.4A12 12 0 0 0 56.967 4H70A14 14 0 0 1 70 32H56.967A12 12 0 0 0 50.980 33.6A18 18 0 0 1 33.020 33.6A12 12 0 0 0 27.033 32H14A14 14 0 0 1 14 4Z'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
+}
+
+.system-preference-track::before,
+.system-preference-track::after {
+  content: '';
+  position: absolute;
+  background: var(--system-preference-tint);
+}
+
+.system-preference-track::before {
+  inset: 0;
+  clip-path: var(--system-preference-fill);
+  transition: clip-path .3s ease, background-color .3s ease;
+}
+
+.system-preference-track::after {
+  top: 0;
+  left: 24px;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  opacity: 0;
+  transition: opacity .3s ease, background-color .3s ease;
+}
+
+.system-preference-switch:has([value='system']:checked) .system-preference-track::after {
+  opacity: 1;
+}
+
+.system-preference-monitor {
+  width: 12px;
+  height: 12px;
+}
+
+.system-preference-track .system-preference-monitor {
+  position: absolute;
+  inset: 12px auto auto 36px;
+  z-index: 1;
+  color: rgb(255 255 255 / .9);
+}
+
+.system-preference-switch label {
+  cursor: pointer;
+  border-radius: 999px;
+}
+
+.system-preference-switch:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.system-preference-knob {
+  position: absolute;
+  top: 7px;
+  left: 3px;
+  z-index: 1;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  /* theme-exempt: a switch knob is white in both themes, as in ui/Switch.tsx. */
+  background: #fff;
+  box-shadow: 0 1px 2px #0004, 0 1px 4px #0002;
+  transform: translateX(var(--system-preference-x)) scale(var(--system-preference-scale));
+  transition: transform .32s cubic-bezier(.3, 1.3, .5, 1);
+  pointer-events: none;
+}
+
+.system-preference-knob .system-preference-monitor {
+  color: #626270;
+  opacity: 0;
+  transition: opacity .2s;
+}
+
+.system-preference-switch:has([value='system']:checked) .system-preference-knob .system-preference-monitor {
+  opacity: 1;
+}
+
+@scope (:root[data-nt-reduce-motion='on']) {
+  .system-preference-control > svg,
+  .system-preference-track::before,
+  .system-preference-track::after,
+  .system-preference-knob,
+  .system-preference-knob .system-preference-monitor {
+    transition: none;
+  }
+}
+
 /* Settings surface (.nt-settings): Tailwind preflight is intentionally not
    loaded, so unstyled <button>/<input>/<select> render with the grey native
    chrome (the light pills in the settings sidebar). Reset ONLY `appearance`
@@ -10786,7 +10944,7 @@ button.group-node__setup:disabled {
 }
 /* Respect the OS setting: spinning ring/arc badges freeze in place rather than
    keep animating forever. */
-@media (prefers-reduced-motion: reduce) {
+@scope (:root[data-nt-reduce-motion='on']) {
   .ss-dot--working,
   .ss-group__sig-spin {
     animation: none;
@@ -11185,7 +11343,7 @@ button.group-node__setup:disabled {
     left: 100%;
   }
 }
-@media (prefers-reduced-motion: reduce) {
+@scope (:root[data-nt-reduce-motion='on']) {
   .webview-progress::after {
     animation: none;
     left: 0;
@@ -11891,7 +12049,7 @@ button.group-node__setup:disabled {
 
 /* Respect the OS setting: a ring that pulses forever is exactly the motion this asks us to drop.
    The signal must survive it, so it becomes a static halo instead of an animation. */
-@media (prefers-reduced-motion: reduce) {
+@scope (:root[data-nt-reduce-motion='on']) {
   .presence-chip--typing {
     animation: none;
     box-shadow: 0 0 0 2px var(--peer-color, #fff);
@@ -15248,7 +15406,7 @@ button.pull-checks__name {
 
 /* ============================== Setup tour (onboarding) ==============================
    First-run flow: full-screen overlay, one animated scene + one decision per step.
-   All motion is CSS keyframes (no deps); prefers-reduced-motion freezes every scene. */
+   The app’s Reduce Motion setting holds the guided scenes still. */
 
 .onb {
   position: fixed;
@@ -16447,8 +16605,8 @@ button.pull-checks__name {
   flex-shrink: 0;
 }
 
-/* ---- reduced motion: freeze every scene to a readable final frame ---- */
-@media (prefers-reduced-motion: reduce) {
+/* ---- reduced motion: freeze the animated scenes to readable frames ---- */
+@scope (:root[data-nt-reduce-motion='on']) {
   .onb-ghost,
   .onb-ghost-edges path,
   .onb-cursor,
@@ -16807,7 +16965,7 @@ button.pull-checks__name {
 }
 
 /* Same contract as the mascot pulse above: motion is decoration; everything must read without it. */
-@media (prefers-reduced-motion: reduce) {
+@scope (:root[data-nt-reduce-motion='on']) {
   .confirm-overlay,
   .sc-overlay,
   .palette-overlay,
@@ -16910,7 +17068,7 @@ body.focus-mode .dock:hover {
   opacity: 1;
   pointer-events: auto;
 }
-@media (prefers-reduced-motion: reduce) {
+@scope (:root[data-nt-reduce-motion='on']) {
   .focus-exit,
   body.focus-mode .dock {
     transition: none;
@@ -17741,8 +17899,7 @@ body.focus-mode .dock:hover {
    glass surfaces enter by transform alone, tooltips appear without motion (their transform is their
    placement), and the focus-mode dock slides instead of fading. `styles.glass-traps.test.ts` fails
    on an opacity animation or transition left on any glass surface or scrim; the probe's
-   mid-animation pass checks the live page. Reduce Motion keeps `animation: none` (these sit in a
-   no-preference query so their `animation-name` cannot re-enable what that rule switched off). */
+   mid-animation pass checks the live page. These rules only apply when Reduce Motion is off. */
 @keyframes nt-glass-scrim-in {
   from {
     background-color: transparent;
@@ -17780,33 +17937,33 @@ body.focus-mode .dock:hover {
     transform: scale(0.97);
   }
 }
-@media (prefers-reduced-motion: no-preference) {
-  :root[data-nt-glass='on'] :is(.confirm-overlay, .sc-overlay, .palette-overlay, .drawer-overlay, .kanban-modal-scrim) {
+@scope (:root[data-nt-reduce-motion='off']) {
+  &:root[data-nt-glass='on'] :is(.confirm-overlay, .sc-overlay, .palette-overlay, .drawer-overlay, .kanban-modal-scrim) {
     animation-name: nt-glass-scrim-in;
   }
-  :root[data-nt-glass='on'] :is(.confirm, .shortcuts, .palette, .kanban-modal) {
+  &:root[data-nt-glass='on'] :is(.confirm, .shortcuts, .palette, .kanban-modal) {
     animation-name: nt-glass-pop;
   }
   /* Remote access has no entrance of its own in the default look; on glass it pops like its
      sibling dialogs (visual QA round 5, N5-L1). */
-  :root[data-nt-glass='on'] .remote-dialog {
+  &:root[data-nt-glass='on'] .remote-dialog {
     animation: nt-glass-pop 0.16s cubic-bezier(0.22, 1, 0.36, 1);
   }
-  :root[data-nt-glass='on'] :is(.ctx-menu, .tab-menu) {
+  &:root[data-nt-glass='on'] :is(.ctx-menu, .tab-menu) {
     animation-name: nt-glass-menu-in;
   }
-  :root[data-nt-glass='on'] .drawer {
+  &:root[data-nt-glass='on'] .drawer {
     animation-name: nt-glass-drawer-in;
   }
-  :root[data-nt-glass='on'] body.focus-mode .dock {
+  &:root[data-nt-glass='on'] body.focus-mode .dock {
     transition: transform 0.16s ease-out;
   }
 }
 /* Under Reduce Motion the default-look reduce rule above switches off most entrances, but not the
    kanban card modal's and its scrim's (also the GitHub issue modal's scrim): their opacity fades
    (`kanban-fade`, `kanban-pop`) ran on glass (code review 7 #1). */
-@media (prefers-reduced-motion: reduce) {
-  :root[data-nt-glass='on'] :is(.kanban-modal-scrim, .kanban-modal) {
+@scope (:root[data-nt-reduce-motion='on']) {
+  &:root[data-nt-glass='on'] :is(.kanban-modal-scrim, .kanban-modal) {
     animation: none;
   }
 }
@@ -18581,7 +18738,7 @@ body.focus-mode .dock:hover {
 
 /* Reduce Motion (every appearance): the state glows stop pulsing and hold lit, the same static
    values the idle-window gate uses, and the minimap strokes stop beating. The state still reads. */
-@media (prefers-reduced-motion: reduce) {
+@scope (:root[data-nt-reduce-motion='on']) {
   .react-flow__node:has(.term-node.unread)::after {
     animation: none;
     opacity: 0.85;
@@ -18673,8 +18830,8 @@ body.focus-mode .dock:hover {
   opacity: 0.8;
   will-change: auto;
 }
-@media (prefers-reduced-motion: reduce) {
-  :root[data-nt-glass='on'] .react-flow__node:has(.term-node.attention)::before {
+@scope (:root[data-nt-reduce-motion='on']) {
+  &:root[data-nt-glass='on'] .react-flow__node:has(.term-node.attention)::before {
     animation: none;
     opacity: 0.7;
     will-change: auto;

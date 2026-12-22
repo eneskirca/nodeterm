@@ -206,7 +206,7 @@ describe('Liquid Glass accessibility fallbacks', () => {
   })
 
   it('Reduce Motion holds every state glow still', () => {
-    const all = CSS.split('@media (prefers-reduced-motion: reduce) {').slice(1).join('')
+    const all = CSS.split("@scope (:root[data-nt-reduce-motion='on']) {").slice(1).join('')
     for (const state of ['unread', 'working', 'attention']) {
       const rule = all.slice(all.indexOf(`.react-flow__node:has(.term-node.${state})::after {`))
       expect(rule.slice(0, rule.indexOf('}')), state).toContain('animation: none')
@@ -238,7 +238,7 @@ describe('needs-you under Liquid Glass is an inner light', () => {
 
   it('holds still when the window is idle and under Reduce Motion', () => {
     expect(rule(`:root[data-nt-glass='on'][data-nt-window='idle'] .react-flow__node:has(.term-node.attention)::before`)).toContain('animation: none')
-    const reduced = CSS.slice(CSS.lastIndexOf('@media (prefers-reduced-motion: reduce) {'))
+    const reduced = CSS.slice(CSS.lastIndexOf("@scope (:root[data-nt-reduce-motion='on']) {"))
     expect(reduced).toContain(before)
     expect(reduced).toContain('animation: none')
   })

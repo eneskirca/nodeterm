@@ -46,6 +46,7 @@ export const APPEARANCE_RESET_KEYS = [
   'showResumeCard',
   'canvasDots',
   'boardRunningPulse',
+  'reduceMotion',
   'glassTint',
   'glassBlurWhileMoving',
   'windowTitleActiveSession',

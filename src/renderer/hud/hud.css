@@ -200,7 +200,7 @@ body {
 .pill .hud-capsule.hovering:not(.expanded) .hud-indicator {
   height: calc(var(--pill-height) + var(--capsule-hover-grow));
 }
-@media (prefers-reduced-motion: reduce) {
+@scope (:root[data-nt-reduce-motion='on']) {
   .hud-indicator {
     transition: none;
   }
@@ -246,7 +246,7 @@ body {
     filter: drop-shadow(0 0 1px currentColor) drop-shadow(0 0 4px currentColor);
   }
 }
-@media (prefers-reduced-motion: reduce) {
+@scope (:root[data-nt-reduce-motion='on']) {
   .mascot--pulse {
     animation: none;
     opacity: 1;

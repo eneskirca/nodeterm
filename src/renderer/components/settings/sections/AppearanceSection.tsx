@@ -29,6 +29,8 @@ import { FieldRow } from '../FieldRow'
 import { GlassSlider } from '../GlassSlider'
 import { Switch } from '@renderer/ui/Switch'
 import { SegmentedPill } from '@renderer/ui/SegmentedPill'
+import { SystemPreferenceToggle } from '@renderer/ui/SystemPreferenceToggle'
+import { normalizeSystemPreference } from '@shared/system-preference'
 import {
   HIDEABLE_HEADER_BUTTONS,
   HIDEABLE_MENU_ITEMS,
@@ -118,6 +120,10 @@ const ROWS = {
   canvasDots: {
     title: 'Show grid dots',
     keywords: ['grid', 'dots', 'dot', 'canvas', 'background', 'pattern']
+  },
+  reduceMotion: {
+    title: 'Reduce Motion',
+    keywords: ['animation', 'motion', 'accessibility', 'system preference']
   },
   boardRunningPulse: {
     title: 'Pulse RUNNING on board cards',
@@ -511,6 +517,7 @@ export function AppearanceSection({ isActive }: { isActive: boolean }): React.JS
   const showResumeCard = useSettings((s) => s.settings.showResumeCard)
   const canvasDots = useSettings((s) => s.settings.canvasDots)
   const boardRunningPulse = useSettings((s) => s.settings.boardRunningPulse)
+  const reduceMotion = normalizeSystemPreference(useSettings((s) => s.settings.reduceMotion))
   const glassSlider = resolveGlassSlider(useSettings((s) => s.settings.glassTint))
   const glassA11y = useGlassA11y()
   const glassLocked = glassA11y.reduceTransparency || glassA11y.moreContrast
@@ -672,6 +679,19 @@ export function AppearanceSection({ isActive }: { isActive: boolean }): React.JS
               checked={showCanvasDots(canvasDots)}
               onChange={(v) => update({ canvasDots: v })}
               ariaLabel="Show grid dots"
+            />
+          }
+        />
+      </SearchableRow>
+      <SearchableRow {...ROWS.reduceMotion}>
+        <FieldRow
+          label="Reduce Motion"
+          description="Limit interface motion in nodeterm or follow your system’s accessibility setting."
+          control={
+            <SystemPreferenceToggle
+              value={reduceMotion}
+              onChange={(value) => update({ reduceMotion: value })}
+              ariaLabel="Reduce Motion"
             />
           }
         />

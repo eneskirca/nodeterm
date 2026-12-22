@@ -10112,7 +10112,8 @@ still means working and solid means done; the driven rope keeps its clay colour 
 **Reduce Motion covered none of them** — `main` with the OS setting emulated measured 62 % + 22 %.
 It is now enforced by scan: `styles.reduced-motion.test.ts` requires every REPEATING animation in
 styles.css (infinite, or an iteration count ≥ 2) to be stopped by a
-`@media (prefers-reduced-motion: reduce)` rule that names it, or to be listed in its `EXEMPT` map
+`@scope (:root[data-nt-reduce-motion='on'])` rule that names it (the attribute is
+`settings.reduceMotion` On / System / Off resolved against the OS), or to be listed in its `EXEMPT` map
 with a reason (progress spinners, dead CSS, and four setup-tour scenes that are a stated known
 gap), and checks xyflow's edge rule separately because it lives in the vendor sheet.
 

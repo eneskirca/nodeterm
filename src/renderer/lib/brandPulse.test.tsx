@@ -190,7 +190,7 @@ describe('the pulse classes exist in both stylesheets', () => {
       [HUD_CSS, HUD_BRAND_PULSE_CLASS.split(' ').at(-1) as string]
     ] as const) {
       const blocks = css
-        .split('@media (prefers-reduced-motion: reduce)')
+        .split("@scope (:root[data-nt-reduce-motion='on'])")
         .slice(1)
         .map((rest) => rest.slice(0, rest.indexOf('}\n}') + 3))
       const block = blocks.find((b) => b.includes(`.${cls}`))

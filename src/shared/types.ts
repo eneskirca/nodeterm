@@ -38,6 +38,7 @@ import type { BoardDispatch } from './board-dispatch'
 import type { CodexAccount } from './codex-account'
 import type { ClaimResult, ProjectLimitState } from './project-limit'
 import type { NotchAlign } from './notch-hud'
+import type { SystemPreference } from './system-preference'
 import type { ProjectIcon, ProjectIconPickResult } from './project-icon'
 import type { AlertSoundKind, AlertSoundSaveResult, CustomAlertSounds } from './alert-sound'
 import type { CanvasLayout, LayoutViewports } from './canvas-layout'
@@ -2339,6 +2340,8 @@ export interface Settings {
    *  The node header's mascot is not affected. Default ON; read through `pulseBoardRunning`, so only
    *  a literal false stops it. */
   boardRunningPulse: boolean
+  /** Reduce interface motion in nodeterm, following the OS by default. */
+  reduceMotion: SystemPreference
   /** The Liquid Glass slider (Settings → Appearance), 0 = Clear … 1 = Tinted. null = the Readable
    *  tick, where text keeps 4.5:1 (renderer/lib/glassContrast.ts `resolveGlassSlider`). */
   glassTint: number | null
@@ -2643,6 +2646,7 @@ export const DEFAULT_SETTINGS: Settings = {
   showResumeCard: false,
   canvasDots: true,
   boardRunningPulse: true,
+  reduceMotion: 'system',
   glassTint: null,
   glassBlurWhileMoving: true,
   usagePercentMode: 'remaining',

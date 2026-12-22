@@ -5,6 +5,7 @@ import { IPC } from "../shared/ipc";
 import { isNewProjectStorage } from "../shared/project-storage";
 import { platform } from "./platform";
 import { DEFAULT_SETTINGS, type Settings } from "../shared/types";
+import { normalizeSystemPreference } from "../shared/system-preference";
 
 /**
  * Merge a possibly-partial/legacy `Settings` object over `DEFAULT_SETTINGS`. A plain
@@ -104,6 +105,7 @@ function mergeSettings(saved: Partial<Settings> | null | undefined): Settings {
   const legacyGlass = (saved as { glassTerminals?: unknown } | null | undefined)?.glassTerminals;
   if (legacyGlass === true && merged.appTheme === "auto") merged.appTheme = "liquid-glass";
   delete (merged as { glassTerminals?: unknown }).glassTerminals;
+  merged.reduceMotion = normalizeSystemPreference(merged.reduceMotion);
   return merged;
 }
 
