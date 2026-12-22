@@ -52,14 +52,17 @@ describe('SettingsStore nested-default merge', () => {
   })
 
   it.each([
-    [{}, 'system'],
-    [{ reduceMotion: 'on' }, 'on'],
-    [{ reduceMotion: 'off' }, 'off'],
-    [{ reduceMotion: true }, 'system']
-  ])('loads the Reduce Motion preference from %j', (saved, reduceMotion) => {
+    [{ appTheme: 'dark' }, 'on', 'system'],
+    [{ appTheme: 'light' }, 'off', 'system'],
+    [{ appTheme: 'auto' }, 'system', 'system'],
+    [{ appTheme: 'liquid-glass', appDarkMode: 'off', reduceMotion: 'on' }, 'off', 'on'],
+    [{ appTheme: 'dark', appDarkMode: 'system', reduceMotion: 'off' }, 'system', 'off'],
+    [{ appDarkMode: 1, reduceMotion: true }, 'system', 'system']
+  ])('loads system preferences from %j', (saved, darkMode, reduceMotion) => {
     writeFileSync(path.join(dir, 'settings.json'), JSON.stringify(saved), 'utf-8')
     const store = new SettingsStore()
     store.init()
+    expect(store.get().appDarkMode).toBe(darkMode)
     expect(store.get().reduceMotion).toBe(reduceMotion)
   })
 

@@ -28,7 +28,6 @@ import { SearchableRow } from '../SearchableRow'
 import { FieldRow } from '../FieldRow'
 import { GlassSlider } from '../GlassSlider'
 import { Switch } from '@renderer/ui/Switch'
-import { SegmentedPill } from '@renderer/ui/SegmentedPill'
 import { SystemPreferenceToggle } from '@renderer/ui/SystemPreferenceToggle'
 import { normalizeSystemPreference } from '@shared/system-preference'
 import {
@@ -62,9 +61,13 @@ import { SectionReset } from '../SectionReset'
 import { APPEARANCE_RESET_KEYS } from '@renderer/lib/settingsReset'
 
 const ROWS = {
-  appTheme: {
-    title: 'Appearance',
-    keywords: ['appearance', 'theme', 'light', 'dark', 'mode', 'colour', 'color', 'chrome', 'liquid', 'glass', 'blur', 'translucent', 'frosted']
+  darkMode: {
+    title: 'Color theme',
+    keywords: ['appearance', 'theme', 'light', 'dark', 'color scheme', 'system preference']
+  },
+  liquidGlass: {
+    title: 'Liquid Glass',
+    keywords: ['appearance', 'theme', 'glass', 'wallpaper', 'blur']
   },
   uiScale: {
     title: 'UI scale',
@@ -510,7 +513,8 @@ function WallpaperPicker(): React.JSX.Element {
 }
 
 export function AppearanceSection({ isActive }: { isActive: boolean }): React.JSX.Element {
-  const appTheme = useSettings((s) => s.settings.appTheme)
+  const liquidGlass = isLiquidGlass(useSettings((s) => s.settings.appTheme))
+  const darkMode = normalizeSystemPreference(useSettings((s) => s.settings.appDarkMode))
   const accent = useSettings((s) => s.settings.accent)
   const hiddenNodeMenuItems = useSettings((s) => s.settings.hiddenNodeMenuItems)
   const hiddenHeaderButtons = useSettings((s) => s.settings.hiddenHeaderButtons)
@@ -529,9 +533,9 @@ export function AppearanceSection({ isActive }: { isActive: boolean }): React.JS
   // Glass over plain black reads as a dark theme with smudges, so choosing Liquid Glass with no
   // wallpaper also picks one. Only when there is none: a wallpaper the user chose is never
   // replaced, and re-checked after the (possibly slow, first-run thumbnail) stills listing.
-  const chooseAppTheme = async (v: typeof appTheme): Promise<void> => {
-    update({ appTheme: v })
-    if (!isLiquidGlass(v)) return
+  const setLiquidGlass = async (enabled: boolean): Promise<void> => {
+    update({ appTheme: enabled ? 'liquid-glass' : 'auto' })
+    if (!enabled) return
     const hasWallpaper = () =>
       normalizeWallpaper(useSettings.getState().settings.desktopWallpaper).kind !== 'none'
     if (hasWallpaper()) return
@@ -548,31 +552,42 @@ export function AppearanceSection({ isActive }: { isActive: boolean }): React.JS
       isActive={isActive}
       searchEntries={ENTRIES}
     >
-      <SearchableRow {...ROWS.appTheme}>
+      <SearchableRow {...ROWS.darkMode}>
         <FieldRow
-          label="Appearance"
-          description={
-            'Follow terminal matches the theme picked in Settings → Terminal. Liquid Glass does too, and frosts the whole interface over the desktop wallpaper, without window colour accents.' +
-            (isLiquidGlass(appTheme)
-              ? ' Regular text keeps 4.5:1 contrast on glass; secondary text and coloured output can fade over bright wallpaper.'
-              : '')
-          }
+          label="Color theme"
+          description="Choose Light or Dark, or follow your system appearance."
           control={
-            <SegmentedPill
-              value={appTheme}
-              options={[
-                { value: 'auto', label: 'Follow terminal' },
-                { value: 'dark', label: 'Dark' },
-                { value: 'light', label: 'Light' },
-                { value: 'liquid-glass', label: 'Liquid Glass' }
-              ]}
-              onChange={(v) => void chooseAppTheme(v)}
-              ariaLabel="Appearance"
+            <SystemPreferenceToggle
+              kind="theme"
+              value={darkMode}
+              onChange={(value) => update({ appDarkMode: value })}
+              ariaLabel="Color theme"
             />
           }
         />
       </SearchableRow>
-      {isLiquidGlass(appTheme) && (
+      <SearchableRow {...ROWS.reduceMotion}>
+        <FieldRow
+          label="Reduce Motion"
+          description="Limit interface motion in nodeterm or follow your system’s accessibility setting."
+          control={
+            <SystemPreferenceToggle
+              kind="motion"
+              value={reduceMotion}
+              onChange={(value) => update({ reduceMotion: value })}
+              ariaLabel="Reduce Motion"
+            />
+          }
+        />
+      </SearchableRow>
+      <SearchableRow {...ROWS.liquidGlass}>
+        <FieldRow
+          label="Liquid Glass"
+          description="Show the wallpaper through translucent app surfaces."
+          control={<Switch checked={liquidGlass} onChange={setLiquidGlass} ariaLabel="Liquid Glass" />}
+        />
+      </SearchableRow>
+      {liquidGlass && (
         <SearchableRow {...ROWS.glassTint}>
           <FieldRow
             label="Glass"
@@ -595,7 +610,7 @@ export function AppearanceSection({ isActive }: { isActive: boolean }): React.JS
           />
         </SearchableRow>
       )}
-      {isLiquidGlass(appTheme) && (
+      {liquidGlass && (
         <SearchableRow {...ROWS.glassBlurWhileMoving}>
           <FieldRow
             label="Keep blur while moving"
@@ -679,19 +694,6 @@ export function AppearanceSection({ isActive }: { isActive: boolean }): React.JS
               checked={showCanvasDots(canvasDots)}
               onChange={(v) => update({ canvasDots: v })}
               ariaLabel="Show grid dots"
-            />
-          }
-        />
-      </SearchableRow>
-      <SearchableRow {...ROWS.reduceMotion}>
-        <FieldRow
-          label="Reduce Motion"
-          description="Limit interface motion in nodeterm or follow your system’s accessibility setting."
-          control={
-            <SystemPreferenceToggle
-              value={reduceMotion}
-              onChange={(value) => update({ reduceMotion: value })}
-              ariaLabel="Reduce Motion"
             />
           }
         />

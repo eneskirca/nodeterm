@@ -257,10 +257,8 @@ export const TERMINAL_THEMES: readonly TerminalTheme[] = [
     label: 'nodeterm Light',
     dark: false,
     theme: {
-      // The counterpart to `nodeterm-dark`: this background IS the light app palette's `--bg`, so
-      // picking it — which is also what flips the chrome light, via appTheme 'auto' — leaves the
-      // terminal and the window around it the same colour, instead of a pale rectangle sitting on
-      // cream. Deliberately not white; see the light block in styles.css for why.
+      // The counterpart to `nodeterm-dark`: use the app's light background so the terminal and
+      // surrounding window share the same colour when the app uses the light palette.
       background: '#fbf8f3',
       foreground: '#3a3028',
       cursor: '#5c4a38',

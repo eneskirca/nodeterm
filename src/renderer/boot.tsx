@@ -1,6 +1,7 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App'
+import { useSettings } from './state/settings'
 import { ensureClaudeCliCaps, ensureCursorCliCaps, ensureGrokCliCaps } from './state/permissionMode'
 import { ensureCodexIdentityCaps } from './state/codexIdentity'
 import { ensureCodexCliCaps } from './state/codexCli'
@@ -70,6 +71,10 @@ void ensureCodexCliCaps()
 // of a `${env:…}`-referencing custom agent refuses via missingEnv rather than blocking boot.
 void refreshAgentEnv()
 
-// Note: StrictMode is intentionally not used — its double mount in dev would open
-// two PTY sessions per terminal node.
-ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(<App />)
+function renderApp(): void {
+  // StrictMode's extra dev mount would open two PTY sessions per terminal node.
+  ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(<App />)
+}
+
+// Use the saved palette for the first content paint, including an upgrade with no local cache.
+void useSettings.getState().hydrate().then(renderApp, renderApp)

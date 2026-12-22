@@ -237,8 +237,7 @@
 }
 
 /* ---- Light appearance ----------------------------------------------------------------------
-   Set by App.tsx from `settings.appTheme` (see lib/appTheme.ts); absent = dark, so an install
-   that never picks one is byte-for-byte unchanged.
+   Set by App.tsx from the resolved Dark Mode preference (see lib/appTheme.ts).
 
    Almost all of this is `--tint-rgb`. Flipping it to black turns every one of the ~280
    lighten-the-surface overlays into darken-the-surface, at the exact alpha each already used —
@@ -10186,8 +10185,16 @@ button.group-node__setup:disabled {
   gap: 10px;
 }
 
+@media (prefers-color-scheme: dark) {
+  .system-preference-control[data-kind='theme'] {
+    --system-preference-side-fill: inset(0 0 0 50%);
+    --system-preference-off-color: var(--muted);
+    --system-preference-on-color: var(--text);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .system-preference-control {
+  .system-preference-control[data-kind='motion'] {
     --system-preference-side-fill: inset(0 0 0 50%);
     --system-preference-off-color: var(--muted);
     --system-preference-on-color: var(--text);
