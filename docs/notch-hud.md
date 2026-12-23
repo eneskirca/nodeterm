@@ -16,8 +16,22 @@ alwaysOnTop:true, focusable:false, skipTaskbar:true}` + `setAlwaysOnTop(true,'sc
 `renderer.input`) sharing the existing preload plus a small HUD-specific API.
 
 - **Geometry** is the pure `hudGeometry` (`notch-hud-geometry.ts`, unit-tested); the controller
-  only feeds it `screen.getPrimaryDisplay()` — the PRIMARY display's LIVE bounds on every call,
-  never a cached rectangle. The window spans the full top edge (`bounds`,
+  only feeds it the display chosen by the pure `pickHudDisplay` (same file) — its LIVE bounds on
+  every call, never a cached rectangle. **Which display: the one whose notch we can DETECT, primary
+  or not, else the primary one** (issue #1277: with an external display primary, the HUD used to
+  leave the notch and float on the external as a pill).
+
+  | displays | HUD on | shape (side center, offset 0) |
+  |---|---|---|
+  | notched built-in only | built-in | fused |
+  | notched built-in + external, either one primary | built-in | fused |
+  | external only (lid closed) | primary | pill |
+  | built-in without a notch + external | primary | pill |
+  | external primary, no menu bar on the built-in ("Displays have separate Spaces" off) | primary | pill |
+
+  The last row is why the rule is not simply "the built-in display": without a reserved strip the
+  notch is undetectable, and a pill placed there would sit behind it. The side and offset settings
+  do not take part in the choice, so moving a slider never moves the capsule to another monitor. The window spans the full top edge (`bounds`,
   `y = bounds.y`), sized to `bar + HUD_WINDOW_HEIGHT` (+ a positive vertical offset, so a lowered
   panel is not clipped) so the EXPANDED box clears the top strip in
   either layout; we never resize the frame except for that offset (`setTunables` → `reposition`).
