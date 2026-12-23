@@ -149,7 +149,8 @@ function extraRows(group: CommandGroup, o: ShortcutSectionsOptions): ShortcutRow
       // Shift+1 is nobody else's key on any surface. Both live in lib/zoomShortcut.ts, which is
       // matched on `e.code` and therefore is not a registry binding.
       row(['⌘', '0'], 'Zoom to 100%'),
-      row(['⇧', '1'], 'Fit view')
+      // The focus condition is spelled out because in a terminal or a text field it types `!` (#1399).
+      row(['⇧', '1'], 'Fit view (while the canvas has focus)')
     ]
   }
   return []

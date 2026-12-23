@@ -87,6 +87,10 @@ afterAll(() => {
   fs.rmSync(tmp, { recursive: true, force: true })
 })
 
+// Above `waitForPaneCwd`'s 10 s deadline: under vitest's 5 s default a pane that settles in 6 s would
+// still fail, and one that never settles would only ever report a timeout.
+const REAL_TMUX_TIMEOUT_MS = 30_000
+
 describe('pane_current_path across delete → recreate (real tmux)', () => {
   it('a deleted-then-recreated start dir stays STALE for the live session, and a healthy one is ok', () => {
     if (!tmuxOk) return
@@ -121,7 +125,7 @@ describe('pane_current_path across delete → recreate (real tmux)', () => {
       expect(afterDelete.endsWith(' (deleted)')).toBe(true)
       expect(afterRecreate.endsWith(' (deleted)')).toBe(true)
     }
-  })
+  }, REAL_TMUX_TIMEOUT_MS)
 
   it('a NEW session created after the recreation starts in the recreated directory', () => {
     if (!tmuxOk) return
@@ -133,5 +137,5 @@ describe('pane_current_path across delete → recreate (real tmux)', () => {
     const reported = waitForPaneCwd('fresh', dir)
     expect(classifyPaneCwd(reported, dirExists)).toBe('ok')
     expect(fs.realpathSync(reported)).toBe(fs.realpathSync(dir))
-  })
+  }, REAL_TMUX_TIMEOUT_MS)
 })

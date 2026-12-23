@@ -1,9 +1,10 @@
 import { execFileSync, spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
 import os from 'os'
 import path from 'path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { quoteRemotePath } from '../shared/ssh'
+import { installBsdChmod } from './bsd-chmod.test-stand-in'
 import {
   remoteAtomicWrite,
   REMOTE_WRITE_NO_DIR,
@@ -315,37 +316,13 @@ describe('remoteAtomicWrite', { timeout: REAL_SHELL_TIMEOUT_MS }, () => {
 
 // BSD/macOS chmod does not permute: its getopt stops at the MODE operand, so in `chmod 600 -- f`
 // the `--` is a FILE operand ("chmod: --: No such file or directory", exit 1) and the publish never
-// happens. GNU chmod with POSIXLY_CORRECT parses the same way, which is how CI can stand in for a
-// macOS host. `chmod <mode> -- <temp>` shipped from v0.3.3 for the hook endpoint and node tokens.
+// happens. `installBsdChmod` refuses that spelling itself, which is how CI can stand in for a macOS
+// host. `chmod <mode> -- <temp>` shipped from v0.3.3 for the hook endpoint and node tokens.
 describe.skipIf(!SHELL || process.platform === 'win32')('publishing under a non-permuting chmod (BSD/macOS)', () => {
   function bsdChmodPath(): string {
     const bin = mkdtempSync(path.join(os.tmpdir(), 'nt-bsd-chmod-'))
     roots.push(bin)
-    const real = execFileSync(SHELL!, ['-c', 'command -v chmod'], { encoding: 'utf8' }).trim()
-    // Ubuntu 26.04 (`ubuntu-latest`) ships Rust `uutils-coreutils` as `/usr/bin/chmod`, whose clap
-    // parser ignores `POSIXLY_CORRECT=1` and still strips `--` after the mode operand. Enforce BSD
-    // non-permuting semantics directly in the stand-in: every argument after `<mode>` is a literal
-    // file operand, so `--` (or any `-*` operand after `<mode>`) must exist as `./$arg`.
-    const script = [
-      '#!/bin/sh',
-      'mode=$1',
-      'shift',
-      'for arg do',
-      '  case "$arg" in',
-      '    -*)',
-      '      if [ ! -e "./$arg" ]; then',
-      '        echo "chmod: $arg: No such file or directory" >&2',
-      '        exit 1',
-      '      fi',
-      '      ;;',
-      '  esac',
-      'done',
-      'export POSIXLY_CORRECT=1',
-      `exec '${real}' "$mode" "$@"`,
-      ''
-    ].join('\n')
-    writeFileSync(path.join(bin, 'chmod'), script)
-    chmodSync(path.join(bin, 'chmod'), 0o755)
+    installBsdChmod(bin)
     return `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`
   }
 

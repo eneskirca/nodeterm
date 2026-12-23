@@ -4334,7 +4334,10 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
     `customTitle` (the `/rename` name) else the latest `ai-title`'s `aiTitle` (auto name). Exposed
     over `pty.readSessionName`. `TerminalNode` polls it (~4 s) **only once this node's own sessionId
     is known** and **while the title still auto-tracks** (`data.titleAuto`, default true on agent
-    nodes), and adopts it as the `title`. `term.onTitleChange` now feeds the `session` chip only.
+    nodes), and adopts it as the `title`. `term.onTitleChange` now feeds the `session` chip only,
+    through `sessionNameFromTitle` (`lib/sessionTitle.ts`): the CLI animates a spinner in its title
+    (`◐ name` / `◑ name` / `✳ name`), and an uncleaned frame is a new `session` value, so each one
+    rewrote the whole `nodeterm.agentStatus` table (loop items included).
     **A poll of an unchanged transcript reads no bytes**: the local read is gated on the resolved
     path's (size, mtime) (`titleCache`, bounded at 500, a failed tail read never cached), and the
     remote one (`main/remote-title-reader.ts`) on the remote context tail's `offsetFor` for the SAME
@@ -8606,6 +8609,9 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
   the viewport and casts it to the team session — so it refuses while the kanban board is up and
   while focus is in a text surface (input/textarea/contenteditable/Monaco/xterm, where Shift+1 is
   just the `!` key), and on auto-repeat (both actions animate; a held chord would restart the tween).
+  From inside a terminal the direct key is a chord the user records for the registry command
+  `canvas.fitAll`: it ships unbound and is `allowInTerminal` for that reason (issue #1399), so it
+  fires under app-first and stays with the shell under terminal-first.
   Desktop ⌘0 does NOT arrive as a keydown: the default menu's `resetZoom` accelerator wins, so
   `main/index.ts` intercepts it in `before-input-event` and forwards `app:zoom-actual-size`, which
   re-asks the same refusals. Server Edition needs no intercept (no menu; Chrome/Firefox hand ⌘0 to
@@ -11502,7 +11508,8 @@ directory", exit 1) and the `&&` chain never publishes. `mkdir -p --`, `mv -f --
 fine (their `--` comes before any operand). That spelling shipped from v0.3.3 (fbc65ad8) for the
 hook endpoint and node tokens, so `setup()` returned null on every macOS SSH host — no status
 hooks, canvas control or context link there. The real-shell tests put a non-permuting chmod
-(`POSIXLY_CORRECT=1` GNU chmod) first on PATH for every mode-bearing caller.
+(`installBsdChmod`, `src/main/bsd-chmod.test-stand-in.ts`) first on PATH for every mode-bearing
+caller. A `POSIXLY_CORRECT=1` wrapper is not enough: Ubuntu 26.04's uutils chmod ignores it.
 **Canvas control and context link install as ONE chain** (`RemoteHooks.installAgentTools`): they
 merge different blocks into the same AGENTS.md / GEMINI.md, and the transaction lets only one of two
 racing writers publish a snapshot — fired side by side they lost 16–19 of 48 blocks over 8 fresh
