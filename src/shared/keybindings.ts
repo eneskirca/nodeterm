@@ -58,6 +58,8 @@ export type CommandId =
   | 'panel.sourceControl'
   | 'panel.sessions'
   | 'app.reopenLastClosed'
+  | 'project.next'
+  | 'project.prev'
   | 'canvas.undo'
   | 'canvas.redo'
   | 'canvas.goBack'
@@ -80,20 +82,30 @@ export type CommandId =
   | 'node.newAgent.grok'
   | 'node.newAgent.copilot'
   | 'node.newAgent.antigravity'
+  | 'node.newAgent.cursor'
   | 'node.newSticky'
   | 'node.newBrowser'
   | 'node.newWebView'
   | 'node.newDino'
+  | 'node.newWhiteboard'
   | 'node.newFile'
   | 'node.focusLeft'
   | 'node.focusRight'
   | 'node.focusUp'
   | 'node.focusDown'
+  | 'node.nextNeedingYou'
   | 'node.maximize'
   | 'node.zoneLeft'
   | 'node.zoneRight'
   | 'node.zoneUp'
   | 'node.zoneDown'
+  | 'node.zoneLeftThird'
+  | 'node.zoneCenterThird'
+  | 'node.zoneRightThird'
+  | 'node.zoneTopLeft'
+  | 'node.zoneTopRight'
+  | 'node.zoneBottomLeft'
+  | 'node.zoneBottomRight'
   | 'node.close'
   | 'node.toggleMarkdown'
   | 'board.openCard'
@@ -139,6 +151,16 @@ export const COMMAND_DEFINITIONS: readonly CommandDefinition[] = [
     defaultBindings: both('Cmd+Shift+L'), allowInTerminal: true },
   { id: 'app.reopenLastClosed', title: 'Reopen last closed', group: 'General', scope: 'app',
     defaultBindings: both('Cmd+Shift+T'), allowInTerminal: true },
+  // Chrome's tab-cycling chords, on the project tab strip. `Ctrl` is the LITERAL Control key on
+  // every platform (mac included — ⌘Tab is the OS app switcher), which is also what Chrome uses.
+  // allowWhileTyping + allowInTerminal: like the browser's, it switches from wherever focus is —
+  // Ctrl+Tab types nothing in an input and xterm has no use for it. A browser reserves both
+  // chords for its own tabs and never delivers them to the page, so in the Server Edition these
+  // only fire once rebound.
+  { id: 'project.next', title: 'Next project tab', group: 'General', scope: 'app',
+    defaultBindings: both('Ctrl+Tab'), allowInTerminal: true, allowWhileTyping: true },
+  { id: 'project.prev', title: 'Previous project tab', group: 'General', scope: 'app',
+    defaultBindings: both('Ctrl+Shift+Tab'), allowInTerminal: true, allowWhileTyping: true },
 
   // Canvas — inert while the kanban board is open (scope 'canvas'), blocked while typing.
   { id: 'canvas.undo', title: 'Undo', group: 'Canvas', scope: 'canvas',
@@ -200,6 +222,8 @@ export const COMMAND_DEFINITIONS: readonly CommandDefinition[] = [
     scope: 'canvas', defaultBindings: both() },
   { id: 'node.newAgent.antigravity', title: `New ${AGENT_CONFIG.antigravity.label} node`,
     group: 'Nodes', scope: 'canvas', defaultBindings: both() },
+  { id: 'node.newAgent.cursor', title: `New ${AGENT_CONFIG.cursor.label} node`, group: 'Nodes',
+    scope: 'canvas', defaultBindings: both() },
   { id: 'node.newSticky', title: 'New sticky note', group: 'Nodes', scope: 'canvas',
     defaultBindings: both() },
   { id: 'node.newBrowser', title: 'New browser node', group: 'Nodes', scope: 'canvas',
@@ -207,6 +231,8 @@ export const COMMAND_DEFINITIONS: readonly CommandDefinition[] = [
   { id: 'node.newWebView', title: 'New web view node', group: 'Nodes', scope: 'canvas',
     defaultBindings: both() },
   { id: 'node.newDino', title: 'New dino node', group: 'Nodes', scope: 'canvas',
+    defaultBindings: both() },
+  { id: 'node.newWhiteboard', title: 'New whiteboard', group: 'Nodes', scope: 'canvas',
     defaultBindings: both() },
   { id: 'node.newFile', title: 'New file…', group: 'Nodes', scope: 'canvas',
     defaultBindings: both() },
@@ -234,6 +260,13 @@ export const COMMAND_DEFINITIONS: readonly CommandDefinition[] = [
   { id: 'node.focusDown', title: 'Focus node below', group: 'Nodes', scope: 'canvas',
     defaultBindings: { darwin: ['Cmd+ArrowDown'], other: ['Ctrl+Shift+ArrowDown'] },
     allowInTerminal: true },
+  // Travel to the agent that has waited longest for you (waiting/blocked), across projects; each
+  // press steps to the next one, without going through the sidebar. Ships UNBOUND — every obvious chord already has an owner, and a default
+  // would steal it from a user who never asked. Scope 'canvas' + allowInTerminal for the
+  // node.focus* reason: the hand that wants to move is in a terminal, and over the kanban board
+  // there is no canvas to land on. The queue is built on demand per press (lib/nextNeedingYou).
+  { id: 'node.nextNeedingYou', title: 'Go to next agent needing you', group: 'Nodes',
+    scope: 'canvas', defaultBindings: both(), allowInTerminal: true },
   // The header maximize toggle's chord (issue #399): fill the viewport with the node under the
   // keyboard (else the single selected node), or restore it. allowInTerminal for focus-mode's
   // reason — the hand that wants more rows is already typing in the terminal being enlarged.
@@ -246,7 +279,6 @@ export const COMMAND_DEFINITIONS: readonly CommandDefinition[] = [
   // default is Ctrl+Alt (literal Control, not Cmd). Off-mac the halves ship UNBOUND: Ctrl+Alt+Arrow
   // would trip the speech.dictation hold chord there ('Cmd+Alt' resolves to Ctrl+Alt held — the
   // exact trap the node.focus* comment documents), and Ctrl+Shift+Arrow is those focus commands.
-  // Quarters and thirds have no commands — the node context menu's "Snap to zone" carries them.
   { id: 'node.zoneLeft', title: 'Snap node to left half', group: 'Nodes', scope: 'canvas',
     defaultBindings: { darwin: ['Ctrl+Alt+ArrowLeft'], other: [] }, allowInTerminal: true },
   { id: 'node.zoneRight', title: 'Snap node to right half', group: 'Nodes', scope: 'canvas',
@@ -255,6 +287,24 @@ export const COMMAND_DEFINITIONS: readonly CommandDefinition[] = [
     defaultBindings: { darwin: ['Ctrl+Alt+ArrowUp'], other: [] }, allowInTerminal: true },
   { id: 'node.zoneDown', title: 'Snap node to bottom half', group: 'Nodes', scope: 'canvas',
     defaultBindings: { darwin: ['Ctrl+Alt+ArrowDown'], other: [] }, allowInTerminal: true },
+  // Thirds and quarters (issue #1169): the rest of the zone list, same rules as the halves, but
+  // shipped UNBOUND on every platform. There is no free chord family left for seven more zones
+  // (Ctrl+Alt+Arrow is the halves', Ctrl+Shift+Arrow and Cmd+Arrow are focus), and a default here
+  // would steal a key from somebody's shell via allowInTerminal. The user binds the ones they use.
+  { id: 'node.zoneLeftThird', title: 'Snap node to left third', group: 'Nodes', scope: 'canvas',
+    defaultBindings: both(), allowInTerminal: true },
+  { id: 'node.zoneCenterThird', title: 'Snap node to center third', group: 'Nodes', scope: 'canvas',
+    defaultBindings: both(), allowInTerminal: true },
+  { id: 'node.zoneRightThird', title: 'Snap node to right third', group: 'Nodes', scope: 'canvas',
+    defaultBindings: both(), allowInTerminal: true },
+  { id: 'node.zoneTopLeft', title: 'Snap node to top left quarter', group: 'Nodes', scope: 'canvas',
+    defaultBindings: both(), allowInTerminal: true },
+  { id: 'node.zoneTopRight', title: 'Snap node to top right quarter', group: 'Nodes', scope: 'canvas',
+    defaultBindings: both(), allowInTerminal: true },
+  { id: 'node.zoneBottomLeft', title: 'Snap node to bottom left quarter', group: 'Nodes', scope: 'canvas',
+    defaultBindings: both(), allowInTerminal: true },
+  { id: 'node.zoneBottomRight', title: 'Snap node to bottom right quarter', group: 'Nodes', scope: 'canvas',
+    defaultBindings: both(), allowInTerminal: true },
   // Main-process intercepted today (unconditional): keep firing everywhere.
   { id: 'node.close', title: 'Close node / window', group: 'Nodes', scope: 'app',
     defaultBindings: both('Cmd+W'), allowInTerminal: true, allowWhileTyping: true },

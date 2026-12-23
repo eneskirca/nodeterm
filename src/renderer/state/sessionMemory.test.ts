@@ -153,3 +153,65 @@ describe('failure semantics', () => {
     expect(useSessionMemory.getState().loading).toBe(false)
   })
 })
+
+describe('"nodeterm itself" group', () => {
+  const APP = { ok: true, groups: [{ kind: 'gpu', count: 1, mb: 1600 }], totalMb: 1600 }
+
+  it('carries the group from an answered sweep, and drops it when the sweep failed or the scope changed', async () => {
+    read.mockResolvedValueOnce({ ok: true, rows: [], mem: null, app: APP })
+    await useSessionMemory.getState().refreshFull('', 'p1')
+    expect(useSessionMemory.getState().app).toEqual(APP)
+    // ok:false: nothing from that report is adopted, the group included.
+    read.mockResolvedValueOnce({ ok: false, rows: [], mem: null, app: APP })
+    await useSessionMemory.getState().refreshFull('', 'p1')
+    expect(useSessionMemory.getState().app).toBeUndefined()
+    read.mockResolvedValueOnce({ ok: true, rows: [], mem: null, app: APP })
+    await useSessionMemory.getState().refreshFull('', 'p1')
+    // Leaving this machine for an SSH host must not keep this machine's processes on screen.
+    useSessionMemory.getState().startHostPoll('user@host', 'ssh1')
+    expect(useSessionMemory.getState().app).toBeUndefined()
+  })
+
+  it('a rejected call clears it too', async () => {
+    useSessionMemory.setState({ app: APP as never })
+    read.mockRejectedValueOnce(new Error('bridge down'))
+    await useSessionMemory.getState().refreshFull('', 'p1')
+    expect(useSessionMemory.getState().app).toBeUndefined()
+  })
+})
+
+describe('what a full sweep records about itself', () => {
+  it('stamps when it landed and which measure it is in', async () => {
+    vi.setSystemTime(5_000_000)
+    read.mockResolvedValue({ ok: true, rows: [], mem: null, metric: 'footprint' })
+    await useSessionMemory.getState().refreshFull('', 'p1')
+    expect(useSessionMemory.getState().measuredAt).toBe(5_000_000)
+    expect(useSessionMemory.getState().metric).toBe('footprint')
+  })
+
+  it('keeps no stamp from a sweep that could not run', async () => {
+    read.mockResolvedValue({ ok: true, rows: [], mem: null, metric: 'rss' })
+    await useSessionMemory.getState().refreshFull('', 'p1')
+    read.mockResolvedValue({ ok: false, rows: [], mem: null })
+    await useSessionMemory.getState().refreshFull('', 'p1')
+    expect(useSessionMemory.getState().measuredAt).toBeNull()
+    expect(useSessionMemory.getState().metric).toBeUndefined()
+  })
+
+  it('keeps no stamp from a rejected call', async () => {
+    read.mockResolvedValue({ ok: true, rows: [], mem: null, metric: 'rss' })
+    await useSessionMemory.getState().refreshFull('', 'p1')
+    read.mockRejectedValue(new Error('bridge down'))
+    await useSessionMemory.getState().refreshFull('', 'p1')
+    expect(useSessionMemory.getState().measuredAt).toBeNull()
+  })
+
+  it("drops another machine's stamp when the scope changes", async () => {
+    read.mockResolvedValue({ ok: true, rows: [], mem: null, metric: 'footprint' })
+    await useSessionMemory.getState().refreshFull('', 'p1')
+    useSessionMemory.getState().startHostPoll('user@host', 'p2')
+    await flush()
+    expect(useSessionMemory.getState().measuredAt).toBeNull()
+    expect(useSessionMemory.getState().metric).toBeUndefined()
+  })
+})

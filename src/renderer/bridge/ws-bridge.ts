@@ -1,5 +1,6 @@
 import type { ChatCatalog } from '@shared/chat-catalog'
 import type { NormalizedAgentEvent } from '../../shared/agents/normalize'
+import type { AgentStatusSnapshotEntry } from '../../shared/agent-status-snapshot'
 import { subscribeAgentReplay } from '../../shared/agent-replay-subscription'
 import type { DesktopWallpaper, WallpaperStill } from '../../shared/wallpaper'
 import type { AlertSoundSaveResult } from '../../shared/alert-sound'
@@ -27,11 +28,21 @@ import {
   type RpcMessage
 } from '../../shared/rpc'
 import { IPC } from '../../shared/ipc'
-import type { ChatPromptResult } from '../../shared/text-delivery'
+import type {
+  ChatDraftPutResult,
+  ChatDraftTakeResult,
+  ChatInterruptResult,
+  ChatPromptResult,
+  EmptyPromptResult
+} from '../../shared/text-delivery'
+import type { ChatScreenRead } from '../../shared/agents/claude-screen'
 import type { GitHubControlApi, GitHubIssuesApi } from '../../shared/github-issues'
 import {
   UNKNOWN_CLAUDE_CLI_CAPS,
   UNKNOWN_GROK_CLI_CAPS,
+  UNKNOWN_CURSOR_CLI_CAPS,
+  type CursorApi,
+  type CursorCliCaps,
   type BoardLogApi,
   type LogApi,
   type LogRecord,
@@ -59,6 +70,7 @@ import {
   type GitApi,
   type MemInfo,
   type NodeTerminalApi,
+  type PaneKeysResult,
   type PresenceApi,
   type PtyApi,
   type PtyCreateOptions,
@@ -81,19 +93,12 @@ import {
 import type { PeerIdentity } from '../../shared/presence'
 import type { PaneOwner } from '../../shared/agents/pane-owner-predicate'
 import type { LaunchIntentExecutionResult } from '../../shared/types'
+import type { WhiteboardFile, WhiteboardSaveResult } from '../../shared/whiteboard'
+import { fitsOneWsFrame } from '../../shared/ws-frame'
 import { buildStubApi, unsupported } from './stubs'
 import { sanitizeStationNotices } from '@shared/station-notice'
 import { sanitizeOutcomeRecords } from '@shared/station-outcome'
 import { sanitizeHandoverRecords } from '@shared/station-handover'
-import type {
-  ControlChangeResult,
-  ControlSupport,
-  CreateWatchLinkResult,
-  RevokeAllOutcome,
-  WatchChatMessage,
-  WatchLinkNotice,
-  WatchLinkView
-} from '@shared/watch-link-types'
 import { mountPickerRoot, openDirectoryPicker } from './dialog-picker'
 import { encodePcmForWire } from './speech-encode'
 import { type FrameTransport, WebSocketFrameTransport } from './frame-transport'
@@ -294,6 +299,27 @@ export function buildRealApi(
       client.request(IPC.ptySendText, persistKey, text, opts?.enter) as Promise<boolean>,
     sendChatPrompt: (persistKey, text, agentId) =>
       client.request(IPC.ptySendChatPrompt, persistKey, text, agentId) as Promise<ChatPromptResult>,
+    sendToEmptyPrompt: (persistKey, text, agentId) =>
+      client.request(IPC.ptySendToEmptyPrompt, persistKey, text, agentId) as Promise<EmptyPromptResult>,
+    // Real: core registers it. A failed read is "could not tell", never a dialog.
+    readChatScreen: (persistKey, agentId) =>
+      client
+        .request(IPC.ptyReadChatScreen, persistKey, agentId)
+        .catch(() => ({ screen: { kind: 'unknown' }, suggestion: null })) as Promise<ChatScreenRead>,
+    // Real: core registers it. A failed request (a relay host refusing a non-editor) is `failed`.
+    interruptChat: (persistKey, agentId, sentText) =>
+      client
+        .request(IPC.ptyInterruptChat, persistKey, agentId, sentText)
+        .catch(() => ({ sent: false, reason: 'failed' })) as Promise<ChatInterruptResult>,
+    // Real: core registers both. A failed request is `failed`, which changes nothing on either side.
+    putChatDraft: (persistKey, agentId, text) =>
+      client
+        .request(IPC.ptyPutChatDraft, persistKey, agentId, text)
+        .catch(() => ({ put: false, reason: 'failed' })) as Promise<ChatDraftPutResult>,
+    takeChatDraft: (persistKey, agentId) =>
+      client
+        .request(IPC.ptyTakeChatDraft, persistKey, agentId)
+        .catch(() => ({ taken: false, reason: 'failed' })) as Promise<ChatDraftTakeResult>,
     // A failed read is unknown, never evidence that persistence is available.
     tmuxStatus: () =>
       client
@@ -301,20 +327,23 @@ export function buildRealApi(
         .catch(() => ({ available: false, installCommand: null, installLabel: null, platform: null, persistence: null })) as Promise<TmuxStatus>,
     // Unknown on failure (null), never a rejection: the restart poller reads null as "not a
     // shell yet" and gives up on its own deadline.
-    paneCommand: (persistKey) =>
-      client.request(IPC.ptyPaneCommand, persistKey).catch(() => null) as Promise<string | null>,
+    paneCommand: (persistKey, opts) =>
+      client.request(IPC.ptyPaneCommand, persistKey, opts).catch(() => null) as Promise<string | null>,
     // Real: core registers it. Unknown (null) on failure — a relay host refuses it to a non-editor
     // (EDITOR_ONLY), which reads as "no live cwd" and file links keep the node's launch cwd.
     paneCwd: (persistKey) =>
       client.request(IPC.ptyPaneCwd, persistKey).catch(() => null) as Promise<string | null>,
+    // Real: core registers it (host-only; a relay host refuses it). Never rejects.
+    sendPaneKeys: (nodeId, data) =>
+      client.request(IPC.ptySendPaneKeys, nodeId, data).catch(() => ({ ok: false, reason: 'failed' })) as Promise<PaneKeysResult>,
     // Documented degrade (#925): the Server Edition starts nodes through its HeadlessNodeFactory,
     // never through the browser renderer, so there is nothing for this to call.
     launchHeadless: () => unsupported('pty.launchHeadless'),
     // A REAL implementation, not a stub: core registers the handler, so the server this browser is
     // served from answers it. The hibernation exit fails CLOSED on a null, so a stub here would
     // have silently switched Eco off for the whole Server Edition rather than degrade it.
-    paneOwner: (persistKey) =>
-      client.request(IPC.ptyPaneOwner, persistKey).catch(() => null) as Promise<PaneOwner | null>,
+    paneOwner: (persistKey, opts) =>
+      client.request(IPC.ptyPaneOwner, persistKey, opts).catch(() => null) as Promise<PaneOwner | null>,
     terminateForeground: (persistKey, expectedAgentId) =>
       client.request(IPC.ptyTerminateForeground, persistKey, expectedAgentId).catch(() => false) as Promise<boolean | 'unsupported'>,
     // REAL: core registers it, so a server running on Windows answers with its own session host.
@@ -356,6 +385,10 @@ export function buildRealApi(
   const workspace: WorkspaceApi = {
     load: () => client.request(IPC.workspaceLoad) as Promise<Workspace>,
     save: (ws: Workspace, opts?: WorkspaceSaveOptions) => client.request(IPC.workspaceSave, ws, opts) as Promise<void>,
+    // REAL: core's WorkspaceStore registers it, and it is the whole point on this surface — two
+    // browser tabs on one project must not both type a launch (#1173).
+    claimLaunch: (nodeId: string, command: string, manual: boolean) =>
+      client.request(IPC.workspaceClaimLaunch, nodeId, command, manual) as Promise<'claimed' | 'elsewhere'>,
     // REAL: WorkspaceStore (core) registers IPC.workspaceProbeFolder, so the server serves it.
     // Stubbing it to `null` meant "Open folder…" on a repo that already carries a committed
     // .nodeterm/project.json concluded there was no project there, created an EMPTY one, and the
@@ -367,6 +400,19 @@ export function buildRealApi(
     projectFileState: (folder: string) =>
       client.request(IPC.workspaceProjectFileState, folder) as ReturnType<
         WorkspaceApi['projectFileState']
+      >,
+    // REAL: core registers both (issue #1145), and the Server Edition stores projects the same way.
+    releaseFolderFiles: (projectId: string, removeTracked: boolean) =>
+      client.request(IPC.workspaceReleaseFolderFiles, projectId, removeTracked) as ReturnType<
+        WorkspaceApi['releaseFolderFiles']
+      >,
+    prepareFolderStorage: (projectId: string) =>
+      client.request(IPC.workspacePrepareFolderStorage, projectId) as ReturnType<
+        WorkspaceApi['prepareFolderStorage']
+      >,
+    projectStorage: (projectId: string) =>
+      client.request(IPC.workspaceProjectStorage, projectId) as ReturnType<
+        WorkspaceApi['projectStorage']
       >,
     // REAL: core broadcasts IPC.workspaceMigrated after a v2→v3 migration (workspace-store.ts).
     onMigrated: (cb) => client.subscribe(IPC.workspaceMigrated, cb as Listener),
@@ -674,6 +720,18 @@ export function buildFilesApi(
       client.request(IPC.filesSaveCanvasImage, projectId, name, dataBase64) as Promise<
         string | null
       >,
+    // Real: the whiteboard's side file sits beside the server's project.json.
+    // The server closes the WHOLE socket (code 1009) on a client frame over WS_MAX_PAYLOAD, so a
+    // board too big for one frame is refused here, before sending — the node shows "Not saved"
+    // instead of the browser tab losing its connection to every terminal.
+    saveWhiteboard: (projectId, nodeId, scene, thumbnailBase64, expectedRev) =>
+      fitsOneWsFrame([projectId, nodeId, scene, thumbnailBase64, expectedRev])
+        ? (client.request(IPC.filesSaveWhiteboard, projectId, nodeId, scene, thumbnailBase64, expectedRev) as Promise<
+            WhiteboardSaveResult | string | null
+          >)
+        : Promise.resolve(null),
+    readWhiteboard: (projectId, nodeId, sourceId, withScene) =>
+      client.request(IPC.filesReadWhiteboard, projectId, nodeId, sourceId, withScene) as Promise<WhiteboardFile | null>,
     // Real: the browser holds the picked sound's bytes and the data dir is the server's, so the
     // server stores it and serves it back by kind (issue #289). The browser's own path never leaves
     // the browser — a host-local path would not exist on the server anyway.
@@ -685,6 +743,7 @@ export function buildFilesApi(
 
   const context: ContextApi = {
     onUpdate: (listener) => client.subscribe(IPC.contextUpdate, listener as Listener),
+    onRemoteControl: (listener) => client.subscribe(IPC.agentRemoteControl, listener as Listener),
     ensure: (sessionId, cwd, accountId, nodeId, agentId) =>
       client.cast(IPC.contextEnsure, sessionId, cwd, accountId, nodeId, agentId)
   }
@@ -801,6 +860,7 @@ export function buildAgentApi(
 ): Pick<
   NodeTerminalApi,
   | 'onAgentStatus'
+  | 'agentStatusSnapshot'
   | 'onSubagentActivity'
   | 'onUnreadClear'
   | 'answerPermission'
@@ -817,6 +877,9 @@ export function buildAgentApi(
       (cb) => client.subscribe(IPC.agentStatus, cb as Listener),
       () => client.request(IPC.agentSubagentSnapshot) as Promise<NormalizedAgentEvent[]>, listener
     ),
+    // REAL request: the core's mirror answers it, so a browser tab (and, through relay-api's spread,
+    // a relay tab, whose host narrows it for a non-editor) starts from the states the host holds.
+    agentStatusSnapshot: () => client.request(IPC.agentStatusSnapshot) as Promise<AgentStatusSnapshotEntry[]>,
     // REAL forward: the Server Edition writes its own agent-status mirror, and the phone reads it
     // over its SSH browse path — a browser canvas hibernating a node must reach that file too.
     reportHibernated: (nodeId, on) => {
@@ -1035,50 +1098,6 @@ export function buildTriggersApi(client: RpcClient): Pick<NodeTerminalApi, 'trig
   }
 }
 
-/**
- * The Server Edition's live links — the REAL bridge, backed by the same core service the desktop
- * registers (src/core/watch-link/service.ts). Its browser tabs are the server's own user (owner
- * clients), so the host-only `watchLink:` prefix does not refuse them. Until that edition has a license
- * layer the service answers create `unsupported` and list `[]` (R43). Kept OUT of every builder a relay
- * tab spreads (and out of the scoped-guest / access-policy BUILDERS lists): a relay tab shows another
- * machine's terminals, which are not this browser's to publish — relay-api.ts takes the inert stub.
- * A dropped socket answers create `network`; revoke and revokeAll reject, so the UI can say the stop
- * did not reach the server.
- */
-export function buildWatchLinkApi(client: RpcClient): Pick<NodeTerminalApi, 'watchLink'> {
-  return {
-    watchLink: {
-      create: (req) =>
-        (client.request(IPC.watchLinkCreate, req) as Promise<CreateWatchLinkResult>).catch(
-          (): CreateWatchLinkResult => ({ ok: false, error: 'network' })
-        ),
-      list: () => (client.request(IPC.watchLinkList) as Promise<WatchLinkView[]>).catch(() => []),
-      revoke: async (linkId) => {
-        await client.request(IPC.watchLinkRevoke, linkId)
-      },
-      // Rejects on a dropped socket, like revoke: the server half did not happen and the UI must say so.
-      revokeAll: () => client.request(IPC.watchLinkRevokeAll) as Promise<RevokeAllOutcome>,
-      kick: (linkId, viewerId) =>
-        (client.request(IPC.watchLinkKick, linkId, viewerId) as Promise<boolean>).catch(() => false),
-      sendChat: (linkId, text) =>
-        (client.request(IPC.watchLinkChatSend, linkId, text) as Promise<WatchChatMessage | null>).catch(() => null),
-      chatHistory: (linkId) =>
-        (client.request(IPC.watchLinkChatHistory, linkId) as Promise<WatchChatMessage[]>).catch(() => []),
-      setControl: (linkId, enabled) =>
-        (client.request(IPC.watchLinkSetControl, linkId, enabled) as Promise<ControlChangeResult>).catch(() => false),
-      setPassword: (linkId, password) =>
-        (client.request(IPC.watchLinkSetPassword, linkId, password) as Promise<ControlChangeResult>).catch(() => false),
-      allowControl: (linkId) => (client.request(IPC.watchLinkAllowControl, linkId) as Promise<boolean>).catch(() => false),
-      controlSupport: (nodeId) =>
-        (client.request(IPC.watchLinkControlSupport, nodeId) as Promise<ControlSupport>).catch((): ControlSupport => 'unknown'),
-      onState: (cb) => client.subscribe(IPC.watchLinkState, ((links: WatchLinkView[]) => cb(links)) as Listener),
-      onChat: (cb) =>
-        client.subscribe(IPC.watchLinkChat, ((linkId: string, msg: WatchChatMessage) => cb(linkId, msg)) as Listener),
-      onNotice: (cb) => client.subscribe(IPC.watchLinkNotice, ((n: WatchLinkNotice) => cb(n)) as Listener)
-    }
-  }
-}
-
 export function buildSessionMemoryApi(client: RpcClient): Pick<NodeTerminalApi, 'sessionMemory'> {
   return {
     sessionMemory: {
@@ -1108,7 +1127,9 @@ export function buildWallpaperApi(client: RpcClient): Pick<NodeTerminalApi, 'wal
     wallpaper: {
       listStills: () => client.request(IPC.wallpaperListStills) as Promise<WallpaperStill[]>,
       load: (w: DesktopWallpaper) => client.request(IPC.wallpaperLoad, w) as Promise<string | null>,
-      importImage: (p: string) => client.request(IPC.wallpaperImport, p) as Promise<DesktopWallpaper>
+      importImage: (p: string) => client.request(IPC.wallpaperImport, p) as Promise<DesktopWallpaper>,
+      listAerials: () => client.request(IPC.wallpaperListAerials) as Promise<WallpaperStill[]>,
+      aerialClips: (w: DesktopWallpaper) => client.request(IPC.wallpaperAerialClips, w) as Promise<string[]>
     }
   }
 }
@@ -1190,6 +1211,16 @@ export function buildGrokApi(client: RpcClient): GrokApi {
   }
 }
 
+/** cursor's model catalogue over WS-RPC: a REAL handler server-side (`registerCursorCliIpc`). */
+export function buildCursorApi(client: RpcClient): CursorApi {
+  return {
+    cliCaps: () =>
+      (client.request(IPC.cursorCliCaps) as Promise<CursorCliCaps>).catch(
+        () => UNKNOWN_CURSOR_CLI_CAPS
+      )
+  }
+}
+
 /**
  * The two transcript READ channels, now that `registerTranscriptIpc` serves them in the server
  * shell too. Before this the browser had no handler at all: the stub rejected, the ⌘M panel never
@@ -1204,9 +1235,10 @@ export function buildTranscriptApi(
 ): Pick<NodeTerminalApi, 'chat'> & { claudeReadTranscript: ClaudeApi['readTranscript'] } {
   return {
     chat: {
-      // `page` rides through untouched: the server validates it (`normalizeChatPage`) — the
-      // browser is the untrusted side of this wire, so checking it here would prove nothing.
-      readTranscript: (sessionId, cwd, accountId, nodeId, agentId, page) =>
+      // `page` and `subagent` ride through untouched: the server validates both
+      // (`normalizeChatPage`, `normalizeSubagentArg`) — the browser is the untrusted side of this
+      // wire, so checking them here would prove nothing.
+      readTranscript: (sessionId, cwd, accountId, nodeId, agentId, page, subagent) =>
         client.request(
           IPC.chatReadTranscript,
           sessionId,
@@ -1214,7 +1246,8 @@ export function buildTranscriptApi(
           accountId,
           nodeId,
           agentId,
-          page
+          page,
+          subagent
         ) as Promise<ChatTranscriptResult>,
       // A REAL implementation, not a stub: the server runs on the machine holding these
       // transcripts, so its answer is as good as the desktop's local leg. A failed request
@@ -1423,7 +1456,6 @@ export async function installWsBridge(): Promise<boolean> {
     ...buildSpeechApi(client),
     ...buildUsageApi(client),
     ...buildSessionMemoryApi(client),
-    ...buildWatchLinkApi(client),
     ...buildRecentConversationsApi(client),
     ...buildWallpaperApi(client),
     ...buildRunConfigApi(client),
@@ -1438,7 +1470,8 @@ export async function installWsBridge(): Promise<boolean> {
       return {
         chat: t.chat,
         claude: { ...buildClaudeApi(client, stubApi.claude), readTranscript: t.claudeReadTranscript },
-        grok: buildGrokApi(client)
+        grok: buildGrokApi(client),
+        cursor: buildCursorApi(client)
       }
     })(),
     // Web replacement for the Electron native dialog: an in-app server-directory browser over

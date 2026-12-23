@@ -1,3 +1,4 @@
+import { CANVAS_BACKING_MAX, CANVAS_BACKING_MIN, resolveCanvasBacking } from '@shared/canvas-backing'
 import { useEffect, useState } from 'react'
 import { useSettings } from '../../../state/settings'
 import { useWallpaperBackgroundFor } from '../../../state/wallpaper'
@@ -9,6 +10,7 @@ import {
 } from '@renderer/lib/glassContrast'
 import { useGlassA11y } from '@renderer/lib/useGlassA11y'
 import { showCanvasDots } from '@renderer/lib/canvasDots'
+import { pulseBoardRunning } from '@renderer/lib/boardRunningPulse'
 import {
   defaultWallpaper,
   GRADIENT_WALLPAPERS,
@@ -70,6 +72,14 @@ const ROWS = {
     title: 'Tab bar height',
     keywords: ['tab', 'bar', 'height', 'strip', 'top', 'title bar', 'thickness', 'compact', 'dense']
   },
+  stickyNoteBacking: {
+    title: 'Sticky note background',
+    keywords: ['sticky', 'note', 'notes', 'transparency', 'transparent', 'opacity', 'opaque', 'solid', 'see-through', 'background', 'readability']
+  },
+  groupFrameBacking: {
+    title: 'Group frame background',
+    keywords: ['group', 'frame', 'frames', 'transparency', 'transparent', 'opacity', 'opaque', 'solid', 'see-through', 'background']
+  },
   markdownFont: {
     title: 'Markdown font',
     keywords: ['markdown', 'font', 'family', 'typeface', 'chat', 'preview', 'reading', 'output', 'text', 'serif', 'sans']
@@ -81,7 +91,7 @@ const ROWS = {
   accent: { title: 'Accent', keywords: ['accent', 'color', 'theme', 'appearance'] },
   wallpaper: {
     title: 'Desktop wallpaper',
-    keywords: ['wallpaper', 'background', 'desktop', 'image', 'picture', 'gradient', 'sonoma', 'canvas']
+    keywords: ['wallpaper', 'background', 'desktop', 'image', 'picture', 'gradient', 'sonoma', 'canvas', 'aerial', 'aerials', 'video', 'shuffle', 'moving']
   },
   windowTitle: {
     title: 'Window title',
@@ -109,6 +119,10 @@ const ROWS = {
     title: 'Show grid dots',
     keywords: ['grid', 'dots', 'dot', 'canvas', 'background', 'pattern']
   },
+  boardRunningPulse: {
+    title: 'Pulse RUNNING on board cards',
+    keywords: ['running', 'badge', 'chip', 'board', 'kanban', 'card', 'animation', 'motion', 'pulse', 'static']
+  },
   resumeCard: {
     title: 'Resume card',
     keywords: ['resume', 'where you left off', 'breadcrumb', 'card', 'popup', 'trail']
@@ -119,7 +133,7 @@ const ROWS = {
   },
   headerButtons: {
     title: 'Terminal header buttons',
-    keywords: ['terminal', 'header', 'buttons', 'icons', 'hide']
+    keywords: ['terminal', 'header', 'buttons', 'icons', 'hide', 'context', 'meter', 'model', 'usage']
   },
   reset: {
     title: 'Reset appearance',
@@ -249,6 +263,37 @@ function TabBarHeightRow(): React.JSX.Element {
   )
 }
 
+/** How solid a sticky note / group frame is behind its colour tint (issue #1113). 0 = the
+ *  original see-through look; the tint itself never changes. */
+function CanvasBackingRow({ kind }: { kind: 'stickyNoteBacking' | 'groupFrameBacking' }): React.JSX.Element {
+  const value = useSettings((s) => s.settings[kind])
+  const update = useSettings((s) => s.update)
+  const sticky = kind === 'stickyNoteBacking'
+  const label = sticky ? 'Sticky note background' : 'Group frame background'
+  return (
+    <FieldRow
+      label={label}
+      htmlFor={kind}
+      description={sticky
+        ? `How much of what lies behind a sticky note shows through it: 0% is see-through (default), 100% is solid. The note keeps its colour either way.`
+        : `How much of the canvas shows through a group frame: 0% is see-through (default), 100% is solid. The frame keeps its colour either way.`}
+      control={
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <NumberField
+            value={resolveCanvasBacking(value)}
+            min={CANVAS_BACKING_MIN}
+            max={CANVAS_BACKING_MAX}
+            step={10}
+            ariaLabel={label}
+            onChange={(v) => update({ [kind]: resolveCanvasBacking(v) })}
+          />
+          <span style={{ opacity: 0.6 }}>%</span>
+        </div>
+      }
+    />
+  )
+}
+
 /** Applies to the ⌘M output and chat views and the editor's Markdown preview (@shared/markdown-font). */
 function MarkdownFontRows(): React.JSX.Element {
   const family = useSettings((s) => s.settings.markdownFontFamily)
@@ -353,6 +398,7 @@ function WallpaperPicker(): React.JSX.Element {
   const yourImageBg = useWallpaperBackgroundFor(yourImage)
   const update = useSettings((s) => s.update)
   const [stills, setStills] = useState<WallpaperStill[] | null>(null)
+  const [aerials, setAerials] = useState<WallpaperStill[]>([])
   const [error, setError] = useState<string | null>(null)
   useEffect(() => {
     let live = true
@@ -360,6 +406,11 @@ function WallpaperPicker(): React.JSX.Element {
       .listStills()
       .then((list) => live && setStills(list))
       .catch(() => live && setStills([]))
+    // Empty off macOS, in the Server Edition and on a relay tab: the group then does not render.
+    window.nodeTerminal.wallpaper
+      .listAerials()
+      .then((list) => live && setAerials(list))
+      .catch(() => {})
     return () => {
       live = false
     }
@@ -429,6 +480,25 @@ function WallpaperPicker(): React.JSX.Element {
         )}
       </div>
       {error && <p className="mt-2 text-[12px] text-danger">{error}</p>}
+      {aerials.length > 0 && (
+        <>
+          <h4 className="mt-4 text-[13px] font-medium text-text">Aerials</h4>
+          <div className="mt-3 flex flex-wrap gap-2">
+            {aerials.map((a) => (
+              <WallpaperTile
+                key={a.id}
+                label={a.label}
+                selected={is({ kind: 'preset', id: a.id })}
+                background={a.thumb ? `center / cover no-repeat url("${a.thumb}")` : undefined}
+                onClick={() => pick({ kind: 'preset', id: a.id })}
+              >
+                {a.thumb ? null : a.label}
+              </WallpaperTile>
+            ))}
+          </div>
+          <p className="mt-2 text-[12px] text-muted">Download more aerials in System Settings → Wallpaper.</p>
+        </>
+      )}
     </div>
   )
 }
@@ -440,6 +510,7 @@ export function AppearanceSection({ isActive }: { isActive: boolean }): React.JS
   const hiddenHeaderButtons = useSettings((s) => s.settings.hiddenHeaderButtons)
   const showResumeCard = useSettings((s) => s.settings.showResumeCard)
   const canvasDots = useSettings((s) => s.settings.canvasDots)
+  const boardRunningPulse = useSettings((s) => s.settings.boardRunningPulse)
   const glassSlider = resolveGlassSlider(useSettings((s) => s.settings.glassTint))
   const glassA11y = useGlassA11y()
   const glassLocked = glassA11y.reduceTransparency || glassA11y.moreContrast
@@ -504,7 +575,7 @@ export function AppearanceSection({ isActive }: { isActive: boolean }): React.JS
                 : glassA11y.moreContrast
                 ? 'Increase Contrast is on in your system settings, so glass stays at Tinted with stronger edges.'
                 : glassSlider < GLASS_READABLE_TICK
-                ? 'Clearer than Readable: text can fade over bright parts of the wallpaper.'
+                ? 'Clearer than Readable: more of the wallpaper shows through, and terminal text stays readable.'
                 : 'Regular text keeps 4.5:1 contrast over any wallpaper.'
             }
             control={
@@ -537,6 +608,12 @@ export function AppearanceSection({ isActive }: { isActive: boolean }): React.JS
       </SearchableRow>
       <SearchableRow {...ROWS.tabBarHeight}>
         <TabBarHeightRow />
+      </SearchableRow>
+      <SearchableRow {...ROWS.stickyNoteBacking}>
+        <CanvasBackingRow kind="stickyNoteBacking" />
+      </SearchableRow>
+      <SearchableRow {...ROWS.groupFrameBacking}>
+        <CanvasBackingRow kind="groupFrameBacking" />
       </SearchableRow>
       <MarkdownFontRows />
       <SearchableRow {...ROWS.accent}>
@@ -599,6 +676,19 @@ export function AppearanceSection({ isActive }: { isActive: boolean }): React.JS
           }
         />
       </SearchableRow>
+      <SearchableRow {...ROWS.boardRunningPulse}>
+        <FieldRow
+          label="Pulse RUNNING on board cards"
+          description="Fade the RUNNING chip on a board card in and out a few times when its agent starts working. Off keeps the chip, held still. The node header is unchanged."
+          control={
+            <Switch
+              checked={pulseBoardRunning(boardRunningPulse)}
+              onChange={(v) => update({ boardRunningPulse: v })}
+              ariaLabel="Pulse RUNNING on board cards"
+            />
+          }
+        />
+      </SearchableRow>
       <SearchableRow {...ROWS.resumeCard}>
         <FieldRow
           label="Resume card"
@@ -634,7 +724,8 @@ export function AppearanceSection({ isActive }: { isActive: boolean }): React.JS
         <div>
           <h4 className="text-[13px] font-medium text-text">Terminal header buttons</h4>
           <p className="mt-1 text-[13px] leading-relaxed text-muted">
-            Which icon buttons the terminal node header shows. Close and the terminal Search
+            Which icon buttons the terminal node header shows. The model &amp; context meter
+            hides on kanban cards and in the card modal too. Close and the terminal Search
             button are always shown, as are the right-click menu's destructive and recovery
             actions (Delete, Restart agent).
           </p>

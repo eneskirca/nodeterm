@@ -2,9 +2,11 @@ import { registerUpdatePrepIpc } from './update-prep'
 import { installOpenLinks } from './open-link-wiring'
 import { nodetermUrlFromArgv } from '../shared/open-link'
 import { createRemoteContextEnsure } from '../core/remote-context-ensure'
+import { removeRetiredLiveLinkData } from '../core/retired-data-cleanup'
 import { isKnownRemoteCodexAccount } from '../core/remote-ssh/codex-home'
 import { createRemoteCodexContext, type RemoteCodexContextTarget } from '../core/remote-ssh/codex-context'
 import { subagentReplay } from '../core/subagent-replay'
+import { registerAgentStatusSnapshotIpc } from '../core/agent-status-snapshot'
 import { grokHomeDir, grokSessionDir, grokSessionsDir } from '../core/agents/grok-paths'
 import { join, resolve, posix } from 'path'
 import { startSessionNameSweep, displayNodeTitle } from '../core/session-name-sweep'
@@ -22,6 +24,14 @@ import { IPC } from '../shared/ipc'
 // in-memory and redacted at its push boundary; the panel/IPC side is gated on the setting.
 const logBuffer = new LogBuffer()
 installLogSink(logBuffer)
+// Process-death telemetry: a GPU-process crash used to leave
+// no trace at all. Registered here, before 'ready', because the GPU process launches during boot
+// and can die there. LOG ONLY — Chromium respawns the GPU process itself; see process-health-log.ts.
+const childProcessGoneLine = createChildProcessGoneLog()
+app.on('child-process-gone', (_event, details) => {
+  const { level, msg } = childProcessGoneLine(details)
+  console[level](`[process] ${msg}`)
+})
 import { nativeMux, setNativeWindowsAgentOptIn, useNativeSsh } from '../core/remote-ssh/native/native-runtime'
 import { writeFilesToClipboard } from './clipboard-files'
 import { writeWindowsFileDrop } from './clipboard-files-win'
@@ -83,6 +93,7 @@ import {
   isDeliverRequest,
   messagingEnabledVia,
   onMessagingAgentEvent,
+  ptyPaneProbeDeps,
   setDeliveryQueue,
   type AgentMessagingDeps
 } from '../core/agents/agent-messaging'
@@ -109,21 +120,12 @@ import { boardLogRemotePath } from '../core/board-log'
 import { PtyManager } from '../core/pty-manager'
 import { desktopHeadlessRequest, launchHeadless } from '../core/headless-launch'
 import { WorkspaceStore } from '../core/workspace-store'
+import type { RemoteNodeInput } from '../core/project-node-append'
 import type { CardLabelEdit } from '../core/project-kanban-write'
 import { WorkspaceWatcher } from '../core/workspace-watcher'
 import { SettingsStore } from '../core/settings-store'
 import { registerAgentEnvIpc } from '../core/agent-env-ipc'
-import { allocateRelayClientId, presenceHub } from '../core/presence/hub'
-import {
-  createWatchLinkService,
-  registerWatchLinkIpc,
-  sendToOwners,
-  workspaceNodeState,
-  type WatchLinkService
-} from '../core/watch-link/service'
-import { createWatchLinkApi } from '../core/watch-link/api'
-import { WatchLinkStore } from '../core/watch-link/store'
-import { createWatchPty, watchRemoteFor, watchRemoteRecords, type WatchRemote } from '../core/watch-link/pty-seam'
+import { presenceHub } from '../core/presence/hub'
 import { SshStore } from './ssh-store'
 import { GitService } from '../core/git-service'
 import { ProjectTrustStore } from '../core/project-trust-store'
@@ -167,7 +169,7 @@ import {
 } from '../core/commit-message'
 import { initUpdater, type UpdaterHandle } from './updater'
 import { requestRendererFlush } from './renderer-flush'
-import { fetchCheck } from '../core/check'
+import { configureCheck, fetchCheck, fetchPopupImage } from '../core/check'
 import {
   hookServer,
   OPEN_PROJECT_CONTROL_REFUSAL,
@@ -188,6 +190,7 @@ import {
 import { answerHeldPermission, isStructuredTicket, type HeldPermissionIo } from '../core/agents/permission-decision'
 import type { AnswerPermissionPayload } from '../shared/agents/permission-answer'
 import { setMainWindow, getMainWindow, sendToMain, closeAction, createCrashReloadPolicy } from './main-window'
+import { createChildProcessGoneLog, createHangTracker, formatRenderProcessGone } from './process-health-log'
 import { WINDOW_VISIBILITY_EVENTS, windowVisibilitySignal } from './window-visibility'
 import {
   MENU_ITEM_ID_CLOSE,
@@ -228,6 +231,7 @@ import {
   recordRawToolEvent,
   recordContextUsage,
   setMirrorSettingsProvider,
+  mirrorClaudeSessionIdFlag,
   setMirrorLiveNodesProvider,
   setMirrorUsageProvider,
   buildMirrorUsage,
@@ -245,7 +249,8 @@ import {
   workingNodes,
   mirrorEntry,
   pendingTicketsFor,
-  openAskFor
+  openAskFor,
+  nodesForAgentSession
 } from '../core/agent-status-mirror'
 import { mirrorCustomAgents } from '../core/mirror-custom-agents'
 import { paneOwnerProject } from '../core/agents/pane-ownership'
@@ -279,18 +284,22 @@ import { createBackgroundTray, type BackgroundTray } from './tray'
 import { normalizeUnread, trayIconPath, type TrayState } from './tray-model'
 import { planBadge, rasterizeBadge } from './taskbar-badge'
 import { createSubagentTail } from '../core/subagent-tail'
+import { createCursorSubagentTracker } from '../core/cursor-subagents'
 import { ClaudeSubagentLifecycle } from '../core/claude-subagent-lifecycle'
 import { claudeSubagentTranscriptPath, isClaudeAgentId } from '../shared/agents/claude-subagents'
 import { createContextTail, type TaskNotification } from '../core/context-tail'
+import { remoteControlHandler } from '../core/remote-control-scan'
 import { registerContextEnsureIpc } from '../core/context-ensure'
 import { grokContextParse, GROK_SIGNALS_FILE } from '../core/grok-signals'
+import { applyCursorRaw, cursorContextParse, readCursorContextSource, releaseCursorRaw } from '../core/cursor-chat'
 import { GROK_CHAT_HISTORY_FILE } from '../core/agents/grok-paths'
 import { createGrokSubagentFormatter } from '../core/grok-subagent-format'
 import { geminiContextParse } from '../core/gemini-session'
+import { antigravityContextParse, rememberAntigravityModel } from '../core/antigravity-session'
 import { codexContextParse, codexContextModel } from '../core/codex-session'
 import { createCodexSubagentFormatter } from '../core/codex-subagent-format'
 import { codexHome } from '../core/usage/codex-usage'
-import { isAsyncSubagentLaunch, grokRawFields, type NormalizedAgentEvent } from '../shared/agents/normalize'
+import { isAsyncSubagentLaunch, isCursorPayload, grokRawFields, type NormalizedAgentEvent } from '../shared/agents/normalize'
 import { applyGrokHookSession } from '../core/grok-hook-session'
 import { agentAccountColor } from '../shared/agents/account-color'
 import { capabilityAgentId } from '../shared/agents/config'
@@ -338,12 +347,14 @@ import { sessionName } from '../core/tmux-naming'
 import { posixQuote, sshHostKey, type SshConnection } from '../shared/ssh'
 import { buildHandoff, type HandoffRemote } from './handoff'
 import { contextLinkShimPath, initContextLink, setNodeTranscript } from '../core/context-link'
+import { wireClaudePaneOrigin } from '../core/agents/claude-pane-origin'
 import { transcriptPathOf } from '../core/context-link-core'
 import { initCanvasControl, canvasControlShimPath } from './canvas-control'
 import { DRY_RUN_VERBS, dryRunRequested, dryRunRefusal } from '../shared/control-verbs'
-import { issueFlagRefusal } from '../core/canvas-control-core'
+import { browserFlagRefusal, issueFlagRefusal } from '../core/canvas-control-core'
 import { afterPrFlagRefusal } from '../shared/pr-wait'
 import { arrangeArgsRefusal } from '../shared/arrange-verb'
+import { geometryArgsRefusal } from '../shared/geometry-verbs'
 import { CONTROL_REQUEST_TIMEOUT_MS } from '../shared/control-confirm'
 import { createControlForwarder, type ControlForwardReply } from './control-forward'
 import { claimOpenedBrowser } from './browser-open-claim'
@@ -358,7 +369,9 @@ import {
 } from './window-state'
 import { remoteCodexUsageTargets } from '../core/usage/remote-codex-usage'
 import { remoteUsageTargets } from '../core/usage/remote-claude-usage'
-import { initLicense, isPremium, getStoredEntitlement } from '../core/license'
+import { initLicense, isPremium, getStoredEntitlement, setLicenseNetworkConsent } from '../core/license'
+import { initProjectLimit } from '../core/project-limit'
+import { readMachineHashResult } from '../core/machine-id'
 import { WhisperModelStore } from '../core/speech/whisper-models'
 import { SpeechService } from '../core/speech/speech-service'
 import { registerSpeechIpc } from '../core/speech/register-ipc'
@@ -367,11 +380,15 @@ import { initCodexAccounts } from './codex-accounts'
 import { claudeCliCaps, registerClaudeCliIpc, type ClaudeCliCaps } from '../core/claude-cli'
 import type { CodexCliCaps } from '../shared/types'
 import { registerGrokCliIpc } from '../core/grok-cli'
+import { registerCursorCliIpc } from '../core/cursor-cli'
 import { refreshCodexIdentityCaps, registerCodexIdentityIpc } from '../core/codex-identity-caps'
 import { codexCliCaps, registerCodexCliIpc } from '../core/codex-cli'
-import { registerWallpaperIpc, setWallpaperImageOps } from '../core/wallpaper'
+import { registerWallpaperIpc, setWallpaperImageOps, setWallpaperMediaUrl } from '../core/wallpaper'
 import { nativeImageWallpaperOps } from './wallpaper-native-image'
 import { registerRunConfigIpc, stopAllRunWatches } from '../core/run-service'
+import { registerSimulatorIpc, setSimulatorNodeRefusal, shutdownOwnedSimulators, stopAllSimulators } from '../core/simulator/simulator-service'
+import { SIMULATOR_SSH_HINT } from '../shared/simulator'
+import { stopAllRecordings } from '../core/simulator/simulator-actions'
 import {
   bindCodexThreadIdentity,
   setCodexThreadIdentityAuthSecret,
@@ -434,7 +451,7 @@ import {
 } from './media-protocol'
 import { initPlatform, platform } from '../core/platform'
 import { electronPlatform } from './platform-electron'
-import { registerPeerSink, unregisterPeerSink, wirePeerRegistry } from './peer-registry'
+import { wirePeerRegistry } from './peer-registry'
 import { WEBGL_CONTEXT_CAP_DESKTOP } from '../shared/webgl'
 
 // Dev-only: NT_MULTI lets a SECOND instance run (host + client testing on one machine) with an
@@ -580,10 +597,6 @@ wirePeerRegistry({
 // Set once the app window is ready; used by the quit hooks to tear down SSH-project masters and
 // (via the closures below) to resolve a live SSH project's ControlMaster for remote workspace IO.
 let sshProjectManager: ReturnType<typeof initSshProject> | undefined
-// Live links (src/core/watch-link/service.ts). Assigned in `whenReady`; declared here because the
-// workspace store's `onPersist`, the license callback and the quit handler read it at call time (the
-// boot workspace load's `onPersist` runs before the assignment — a later `const` would be a TDZ throw).
-let watchLinks: WatchLinkService | null = null
 
 // The standalone Codex relay bundle (`out/main/codex-relay.js`, built by scripts/build-codex-relay.mjs
 // after electron-vite build), uploaded to a Linux host for managed Codex accounts. Read once, beside
@@ -636,8 +649,6 @@ const workspaceWatcher = new WorkspaceWatcher({
 workspaceStore.onPersist = () => {
   workspaceWatcher.sync()
   refreshNodeTokens()
-  // A node the store now provably holds nowhere (a delete, the canvas authority's op) ends its links.
-  watchLinks?.onWorkspaceChanged()
 }
 // "Which host owns this node?", answered WITHOUT a live session — the persisted index, not the
 // in-memory `Session`. A delete arrives precisely when there may be nothing attached (an app
@@ -665,6 +676,10 @@ ptyManager.setRemoteNodeOwner((nodeId) => {
     remote: ref ? { conn: ref.conn, controlPath: ref.controlPath } : undefined
   }
 })
+// The core half of "a remote node is never spawned locally" for a node whose OWN fields do not say
+// it is remote (issue #1186): those fields arrive through the SSH project's shared file, which the
+// host's desktop also writes. The owning project's index entry is the machine-local fact.
+ptyManager.setSshProjectCheck((projectId) => workspaceStore.sshProjectIds().includes(projectId))
 // WHERE a phone's relay `pty.attach` runs, and with what env — decided in core
 // (`PtyManager.prepareRelayAttach` / `core/relay-attach-plan.ts`) from THIS machine's records, never
 // from the phone's words. Before this the relay attach ran `tmux new-session -A` on the LOCAL socket
@@ -1376,7 +1391,23 @@ function createWindow(): BrowserWindow {
     })
   }
   const crashReload = createCrashReloadPolicy()
+  // Renderer hangs: Electron declares one after its own input-ack timeout and clears it on the
+  // next ack. One line when declared, one with the duration when it ends; logged, never acted on.
+  const hangs = createHangTracker()
+  win.on('unresponsive', () => {
+    const line = hangs.unresponsive(Date.now())
+    if (line) console[line.level](`[process] ${line.msg}`)
+  })
+  win.on('responsive', () => {
+    const line = hangs.responsive(Date.now())
+    if (line) console[line.level](`[process] ${line.msg}`)
+  })
   win.webContents.on('render-process-gone', (_event, details) => {
+    // The ring's only record that the page died — the reload below wipes the renderer's own console.
+    const gone = formatRenderProcessGone(details)
+    console[gone.level](`[process] ${gone.msg}`)
+    // A hang open on the dead page ends with it; the reloaded page's first hang is a new one.
+    hangs.reset()
     ptyManager.dropClient(presenceId)
     // A dead renderer sends no disarm and no focus-lost report. The reloaded page mounts no
     // recorder and no terminal, so without this the user would come back to an app where ⌘W does
@@ -1651,8 +1682,9 @@ app.whenReady().then(async () => {
     console.warn('[model-gateway] could not migrate the legacy API key to secret storage', error)
   }
   // Agent-integration consent (issue #744): an install from before this feature (our own hook
-  // scripts / shims are on disk) is grandfathered as enabled, so nobody's badges or canvas control
-  // silently stop on upgrade. Decided BEFORE the renderer can load settings and before any install.
+  // scripts are on disk) is grandfathered as enabled, so nobody's badges or canvas control silently
+  // stop on upgrade. Decided BEFORE the renderer can load settings and before any install, and once
+  // per install: a first boot without evidence is marked fresh and never grandfathered later (#1149).
   try {
     const grandfathered = resolveIntegrationConsentAtBoot(
       settingsStore.get(),
@@ -1710,6 +1742,7 @@ app.whenReady().then(async () => {
   // Invariant 11 for probes: registered in BOTH shells, or session-id minting silently works on
   // the desktop and not in the browser, with nothing to say which.
   registerGrokCliIpc()
+  registerCursorCliIpc()
   registerCodexIdentityIpc()
   // What THIS machine's codex accepts for `--ask-for-approval`. Lazy + memoized inside the probe,
   // so registering it costs nothing until the first Codex launch line asks.
@@ -1717,8 +1750,14 @@ app.whenReady().then(async () => {
   // Windows has no sips: convert (thumbnails, Windows stills, oversized imports) with Chromium's
   // own decoder. macOS keeps sips and Linux keeps no converter, byte for byte.
   if (process.platform === 'win32') setWallpaperImageOps(nativeImageWallpaperOps)
+  // Aerial wallpapers (macOS) stream through nt-media://; core allowlists only the clips and
+  // thumbnails its own manifest scan found.
+  setWallpaperMediaUrl(allowMediaPath)
   registerWallpaperIpc(settingsStore)
   registerRunConfigIpc()
+  registerSimulatorIpc()
+  // A node of an SSH project would show THIS machine's devices inside another machine's project.
+  setSimulatorNodeRefusal((nodeId) => (workspaceStore.sshProjectIdForNode(nodeId) !== undefined ? `${SIMULATOR_SSH_HINT}.` : null))
   // Warm the `claude --version` probe now (it spawns a login shell + node, ~sub-second) so the
   // renderer's first `claude.cliCaps()` — awaited on the launch path of a cold-restored agent
   // node — resolves from cache instead of racing the probe into a conservative "no auto".
@@ -2004,7 +2043,15 @@ app.whenReady().then(async () => {
     if (target) void shell.openExternal(target)
   })
 
+  // The open-project count rides /v1/check only while the Settings → Privacy telemetry toggle is
+  // on, and only once the workspace index is known (core/check.ts). Both read per call.
+  configureCheck({
+    openProjects: () => workspaceStore.openProjectCount(),
+    telemetryEnabled: () => settingsStore.get().telemetryEnabled
+  })
   ipcMain.handle(IPC.announcementsFetch, async () => (await fetchCheck()).messages)
+  ipcMain.handle(IPC.announcementsPopups, async () => (await fetchCheck()).popups)
+  ipcMain.handle(IPC.announcementsPopupImage, (_e, sha256: string) => fetchPopupImage(String(sha256)))
   ipcMain.handle(IPC.appUpdatePolicy, async () => (await fetchCheck()).update)
 
   // Writable base dir for app-managed files (e.g. default git worktree location). On the platform:
@@ -2099,8 +2146,11 @@ app.whenReady().then(async () => {
   // `localProjectCwd` is how a canvas image finds the project's own `.nodeterm/images/`. It
   // answers undefined for an SSH project (its cwd is on the host, and the image node reads
   // locally) and for a relay tab (not in this index at all) — both take the app-local fallback.
+  // `whiteboardLocation` is the same idea for a whiteboard, except that a folder project kept in app
+  // data keeps its boards in its own app-data root (see `whiteboardLocationForProject`).
   registerFsHandlers(corePlatform, {
-    localProjectCwd: (projectId: string) => workspaceStore.localCwdForProject(projectId)
+    localProjectCwd: (projectId: string) => workspaceStore.sideFilesFolderForProject(projectId),
+    whiteboardLocation: (projectId: string) => workspaceStore.whiteboardLocationForProject(projectId)
   })
 
   const githubSecret = new ElectronGitHubSecretStore(app.getPath('userData'), safeStorage)
@@ -2193,7 +2243,7 @@ app.whenReady().then(async () => {
         }
         return { kind: 'remote', remoteCwd: ref.remoteCwd, exec, fingerprint }
       }
-      const cwd = workspaceStore.localCwdForProject(projectId)
+      const cwd = workspaceStore.boardLogRootForProject(projectId)
       if (cwd) return { kind: 'local', cwd }
       return { kind: 'unsupported' }
     }
@@ -2205,7 +2255,7 @@ app.whenReady().then(async () => {
   // here; everything that authorizes or performs the delivery reads MAIN's stores. See
   // src/core/agents/agent-messaging.ts for the whole map.
   const messagingDeps: AgentMessagingDeps = {
-    paneOwner: (id) => ptyManager.paneOwner(id),
+    ...ptyPaneProbeDeps(ptyManager),
     sendEnvelope: (id, envelope, expected) => ptyManager.sendEnvelope(id, envelope, expected),
     envelopePasteReady: (id) => ptyManager.envelopePasteReady(id),
     // Attached OR released-but-running: see AgentMessagingDeps.hasLiveSession.
@@ -2270,14 +2320,20 @@ app.whenReady().then(async () => {
   // (the station's `openedBy` plus that agent's rope to it), never from the renderer; the canvas
   // leg (board-log line + chip) needs no switch, the pane leg is the messaging service above with
   // every one of its gates, the per-project `agentMessaging` switch included.
+  // Shared with `report-outcome --notify-opener` (#1356): same recipient, same delivery.
+  const stationOpener = {
+    recipientFor: (id: string) => stationRecipient(workspaceStore.persistedCanvases(), id),
+    deliver: (notice: Parameters<typeof deliverStationNotice>[0]) =>
+      deliverStationNotice(notice, messagingDeps)
+  }
   const stationNotices = new StationNoticeMonitor({
     now: () => Date.now(),
-    recipientFor: (id) => stationRecipient(workspaceStore.persistedCanvases(), id),
+    recipientFor: stationOpener.recipientFor,
     // The mirror's correlated, unanswered question — the one fact that says a station is really
     // waiting on a human (station-notice.ts: permission prompts are not a trigger).
     pendingQuestionOf: (id) => mirrorEntry(id)?.pendingQuestion?.toolUseId,
     appendBoardLog: (projectId, entry) => appendBoardLogVia(boardLogRouter, projectId, entry),
-    deliver: (notice) => deliverStationNotice(notice, messagingDeps),
+    deliver: stationOpener.deliver,
     publish: (views) => sendToMain(IPC.stationNoticeChanged, views),
     // The memoized index scan, not `getNode` (which re-parses a project file per call): the sweep
     // asks this for every node it tracks.
@@ -2485,7 +2541,6 @@ app.whenReady().then(async () => {
   // here, and its sender leg (board-log line in the sender's project) resolves projects through the
   // index, which nothing else has loaded yet at this point of boot (the renderer's own
   // `workspace.load` comes later). Read-only load (`sideline: false`), like the relay path's.
-  // Shared with the live links' `init()` below, which must not judge a node gone before this read.
   const bootWorkspaceLoad = workspaceStore.load({ sideline: false })
   void restoreDeliveryQueue(messagingDeps.queue, deliveryQueueFile, {
     ready: bootWorkspaceLoad
@@ -2622,6 +2677,9 @@ app.whenReady().then(async () => {
     return {
       claudePermissionMode: s.claudePermissionMode,
       autoSupported: localClaudeCaps?.autoPermissionMode === true,
+      // A phone starting a Claude session here may then mint `--session-id` and register the node
+      // with it (MirrorSettings.claudeSessionIdFlag). Unprobed / older CLI ⇒ absent ⇒ bare command.
+      ...mirrorClaudeSessionIdFlag(localClaudeCaps?.sessionIdFlag),
       ...(localCodexCaps?.approvalValues
         ? { codexApprovalValues: localCodexCaps.approvalValues }
         : {}), // unprobed ⇒ absent ⇒ the reader uses the baseline vocabulary
@@ -2866,6 +2924,8 @@ app.whenReady().then(async () => {
         claudePermissionMode: s.claudePermissionMode,
         // The phone launches claude on the REMOTE host — its CLI is the gate, never the local one.
         autoSupported: sshProjectManager?.remoteAutoPermFor(projectId) === true,
+        // Same rule for `--session-id`: the HOST's own `claude --help` answered, or nothing rides.
+        ...mirrorClaudeSessionIdFlag(sshProjectManager?.remoteClaudeSessionIdFlagFor(projectId)),
         // `codexApprovalValues` is deliberately ABSENT from an SSH slice: the session runs the HOST's
         // codex, the only remote codex probe asks about `--no-daemon` (not the approval vocabulary),
         // and publishing this machine's vocabulary for another machine's binary is the cross-host
@@ -2899,7 +2959,7 @@ app.whenReady().then(async () => {
   // which need the raw transcript_path the NormalizedAgentEvent intentionally drops.
   const subagentTail = createSubagentTail(({ toolUseId, chunk }) => {
     subagentReplay.touch(toolUseId) // a streaming subagent is alive: keep it in the reload replay
-    if (!win.isDestroyed()) win.webContents.send(IPC.agentSubagentActivity, { toolUseId, chunk })
+    corePlatform.broadcast(IPC.agentSubagentActivity, { toolUseId, chunk })
   })
   // Claude's two subagent signal paths merged into one card per child (native SubagentStart/Stop
   // win once a session sends them — core/claude-subagent-lifecycle.ts). Every normalized event
@@ -2929,7 +2989,7 @@ app.whenReady().then(async () => {
     for (const [nid, sid] of nodeContextSession) if (sid === sessionId) nodeId = nid
     if (!nodeId) return
     const ev = recordQuestionResult(nodeId, sessionId, toolUseId)
-    if (ev) sendToMain(IPC.agentStatus, ev)
+    if (ev) corePlatform.broadcast(IPC.agentStatus, ev)
   }
   /**
    * The transcript recorded an interrupt marker (Esc / Ctrl+C). Claude sends no hook for an
@@ -2962,17 +3022,27 @@ app.whenReady().then(async () => {
     // Through the lifecycle like every other event: in a session that sends native hooks the card
     // is keyed by the child's agent_id, and this tool-keyed end is re-keyed onto it (idempotent).
     for (const out of claudeSubagents.apply(taskDoneEvent)) {
-      sendToMain(IPC.agentStatus, out)
+      corePlatform.broadcast(IPC.agentStatus, out)
       recordAgentEvent(out)
     }
     subagentTail.finish(n.toolUseId)
     remoteSubagentTail.untrack(n.toolUseId)
     nodeSubagents.get(nodeId)?.delete(n.toolUseId)
   }
+  // Cursor's subagent END (its hooks never send one) and child tail; same tracker in the server.
+  const cursorSubagents = createCursorSubagentTracker({
+    tail: subagentTail,
+    emit: (ev) => {
+      corePlatform.broadcast(IPC.agentStatus, ev)
+      recordAgentEvent(ev)
+    }
+  })
   // Every context tail pushes through here, so an agent's meter reaches the renderer, the Notch HUD
-  // and the phone's context ring identically whichever CLI produced the numbers.
+  // and the phone's context ring identically whichever CLI produced the numbers. `broadcast` is the
+  // main window (sendToMain) plus every non-quiet relay peer. A joined team tab does not subscribe
+  // `context:update`, so its meter stays empty (docs/hosted-team-relay.md, follow-ups).
   const pushContextUpdate = (payload: unknown): void => {
-    if (!win.isDestroyed()) win.webContents.send(IPC.contextUpdate, payload)
+    corePlatform.broadcast(IPC.contextUpdate, payload)
     // Feed the macOS Notch HUD the model name (keyed by sessionId; no-op off/non-darwin).
     notchHudOnContextUpdate(payload as Parameters<typeof notchHudOnContextUpdate>[0])
     // Feed the mirror's per-node context ring (mobile-usage-inbox). The context tail keys by
@@ -2985,7 +3055,12 @@ app.whenReady().then(async () => {
       }
     }
   }
-  const contextTail = createContextTail(pushContextUpdate, { onTaskNotification, onToolResult, onTurnInterrupted })
+  // Claude Remote Control on/off, read from the transcript (no hook exists). ONE handler for the
+  // local and the SSH tail; the Server Edition wires the same core helper.
+  const onRemoteControl = remoteControlHandler(nodeContextSession, (u) =>
+    corePlatform.broadcast(IPC.agentRemoteControl, u)
+  )
+  const contextTail = createContextTail(pushContextUpdate, { onTaskNotification, onToolResult, onTurnInterrupted, onRemoteControl })
   // ONE TAIL PER AGENT, each with its own parser — not one tail switching on an agent id, which
   // would mean changing `ContextTail.track(sessionId, path)` and the four call sites that depend on
   // it. The poller (offset reads, torn-line carry, change-gated push) is written once in
@@ -3007,6 +3082,16 @@ app.whenReady().then(async () => {
     parse: grokContextParse,
     wholeFile: true
   })
+  // cursor's fourth tail. Its numbers are in a SQLite store, not a text file, so `readSource` replaces
+  // the byte read (stat-gated on the db + WAL). Same construction in both shells (invariant 11).
+  const cursorContextTail = createContextTail(pushContextUpdate, {
+    parse: cursorContextParse,
+    readSource: readCursorContextSource
+  })
+  const antigravityContextTail = createContextTail(pushContextUpdate, {
+    parse: antigravityContextParse,
+    wholeFile: true
+  })
   // Remote (SSH-project) counterparts: a node whose pty runs on a remote host has its Claude
   // transcript on that host, so its meter / subagent transcript / search must read over the
   // project's ControlMaster. One RemoteFile bound to the SSH-project manager's own ssh runner
@@ -3016,7 +3101,7 @@ app.whenReady().then(async () => {
   const remoteFile = new RemoteFile((args) =>
     sshProjectManager ? sshProjectManager.sshRun(args) : Promise.resolve({ code: 1, stdout: '' })
   )
-  const remoteContextTail = createRemoteContextTail(win, remoteFile, { onTaskNotification, onToolResult, onTurnInterrupted })
+  const remoteContextTail = createRemoteContextTail(win, remoteFile, { onTaskNotification, onToolResult, onTurnInterrupted, onRemoteControl })
   const remoteCodexContextTail = createRemoteContextTail((usage) => {
     const scoped = remoteCodexContext.publish(usage)
     if (scoped) pushContextUpdate(scoped)
@@ -3050,7 +3135,7 @@ app.whenReady().then(async () => {
     onTrack: (nodeId, sessionId) => { nodeContextSession.set(nodeId, sessionId) },
     onClear: (nodeId, sessionId) => {
       notchHudOnContextUpdate({ nodeId, sessionId, cleared: true })
-      if (!win.isDestroyed()) win.webContents.send(IPC.contextUpdate, { nodeId, sessionId, cleared: true,
+      corePlatform.broadcast(IPC.contextUpdate, { nodeId, sessionId, cleared: true,
         usedTokens: 0, windowTokens: 0, usedPercent: 0, model: null, updatedAt: Date.now() })
     }
   })
@@ -3246,7 +3331,10 @@ app.whenReady().then(async () => {
       // Tri-state: a clean miss on the host ('absent') and a failure to ask ('unreadable') end
       // differently — "no transcript" vs "couldn't read" — on the ⌘M panel and the phone alike.
       refFor: (q) => locateRemoteRef(q, sshTargetForNode),
-      readPage: (ref, before, maxBytes) => remoteFile.readTranscriptPage(ref, before, maxBytes)
+      readPage: (ref, before, maxBytes) => remoteFile.readTranscriptPage(ref, before, maxBytes),
+      // A subagent's file, derived from the parent ref, passes the SAME host jail the parent did.
+      isSafePath: (p, ref) =>
+        isSafeRemoteTranscriptPath(p, sshProjectManager?.remoteHomeForControlPath(ref.controlPath) ?? undefined)
     }),
     // CODEX's own two legs (`readChatTranscript` routes a codex node here, never through claude's
     // `pathFor` / `readRemotePage` above): the hint its context tail learned from a hook, and the
@@ -3314,6 +3402,10 @@ app.whenReady().then(async () => {
           return codexContextTail
         case 'gemini':
           return geminiContextTail
+        case 'cursor':
+          return cursorContextTail
+        case 'antigravity':
+          return antigravityContextTail
         default:
           return undefined
       }
@@ -3396,7 +3488,10 @@ app.whenReady().then(async () => {
       // A station that starts a DIFFERENT session drops the report its old one made — before the
       // renderer hears the event, so no `--after-success` can fire on it in between.
       stationOutcomes.onAgentEvent(enriched)
-      sendToMain(IPC.agentStatus, enriched)
+      // The main window and every non-quiet relay peer: a joined team tab keeps the host's agent
+      // status in its own session store (a scoped guest hears only its project's nodes —
+      // filterScopedEvent).
+      corePlatform.broadcast(IPC.agentStatus, enriched)
       // Feed the macOS Notch HUD its prompt (ev.task on newTurn) + subagent grouping (no-op off/non-darwin).
       notchHudOnAgentEvent(enriched)
       // Agent messaging taps the SAME stream: the sender's newTurn resets its fan-out budget, and
@@ -3408,6 +3503,8 @@ app.whenReady().then(async () => {
     }
   }
   hookServer.setListener(emitAgentStatus)
+  // Cursor NEEDS YOU: up to three pane reads per tool call still pending (core/agents/cursor-approval.ts).
+  hookServer.setPaneReader((nodeId) => ptyManager.captureSession(nodeId))
   // Deterministic hook-reply approvals (docs/hook-reply-approvals.md): the canvas Approve/Deny
   // buttons (and any relay client) answer a held Claude permission hook here. Route by the node's
   // project: an SSH project's hook runs on the REMOTE host (write over its ControlMaster), a local
@@ -3447,6 +3544,8 @@ app.whenReady().then(async () => {
   // (phone Inbox archives the card) and re-sends an 'end' live-update so the paired phone dismisses
   // its lingering DONE Live Activity. Fire-and-forget; the mirror no-ops with no unresolved done.
   corePlatform.handle(IPC.agentSubagentSnapshot, () => subagentReplay.snapshot())
+  // The host's per-node agent states off the mirror, for a relay tab that joins late (bug D).
+  registerAgentStatusSnapshotIpc(corePlatform)
   corePlatform.handle(IPC.agentAckDone, (nodeId: string) => {
     ackDone(nodeId)
   })
@@ -3494,11 +3593,18 @@ app.whenReady().then(async () => {
   // once a minute. The send goes through `sendToMain`, which resolves the window AT SEND TIME and
   // no-ops while it is closed (macOS keeps the app alive without one) — the monitor's own
   // try/catch is the backstop, not the primary.
+  //
+  // The kernel leg (macOS only — absent elsewhere) is the one that actually fires there: the byte
+  // leg is silent on darwin and main's RSS never nears 4 GB. It runs the renderer levers ONLY, on an
+  // escalation of `kern.memorystatus_vm_pressure_level` (at most once per KERNEL_LEVER_GAP_MS at
+  // the same severity, so a flapping level does not re-run them); a kernel CRITICAL deliberately does
+  // NOT sweep the reaper yet — that is a separate, separately measured step (#211).
   createMemoryPressureMonitor({
     onPressure: (severity) => {
       sendToMain(IPC.appMemoryPressure, severity)
       if (severity === 'critical') void sessionReaper.sweep()
-    }
+    },
+    onKernelPressure: (severity) => sendToMain(IPC.appMemoryPressure, severity)
   }).start()
   // Pty-device pressure (core/pty-pressure.ts): the OTHER way this machine runs out, and the one
   // that actually happened. The memory monitor above could not see it — during the 2026-08-11
@@ -3535,6 +3641,17 @@ app.whenReady().then(async () => {
     unmeasuredSessions: () => ptyManager.zellijSessionCount(),
     // Windows (no tmux): the session host's sessions; undefined where it is not the backend.
     sessionHost: () => ptyManager.sessionHostListing(),
+    // The panel's "nodeterm itself" group: pids, types and CPU time only. Memory
+    // is NOT taken from here — on macOS `memory.workingSetSize` is resident size and misses the GPU
+    // helper's IOSurfaces (footprint 1557-1845 MB vs 96-153 MB), and `privateBytes` is Windows-only;
+    // core looks each pid up in the sweep's own footprint table instead. Called once per panel
+    // sweep, never on a timer.
+    appProcesses: () =>
+      app.getAppMetrics().map((m) => ({
+        pid: m.pid,
+        type: m.type,
+        ...(typeof m.cpu.cumulativeCPUUsage === 'number' ? { cpuSeconds: m.cpu.cumulativeCPUUsage } : {})
+      })),
     remote: {
       // Identity, not liveness: a DISCONNECTED SSH project is still someone else's machine, and
       // `connectedHosts()` alone would answer "local" for it — exactly the window the service's
@@ -3565,50 +3682,9 @@ app.whenReady().then(async () => {
       }
     }
   })
-  // Live links (docs/live-links.md): a Pro, read-only, expiring browser link to one terminal, hosted
-  // by this machine over the E2E relay. The viewer is a QUIET, SELF-PACED relay peer (never in a
-  // broadcast, never a pause ticket); the pty seam and the node-gone rule are core's, shared with the
-  // Server Edition. `init()` decides nothing before the boot workspace load (R40): an empty answer
-  // while the index is still being read is not evidence that a node is gone.
-  // Where a watcher join goes (core's ONE rule, over this machine's records and its live masters).
-  const watchRemote = (nodeId: string): WatchRemote =>
-    watchRemoteFor(nodeId, watchRemoteRecords(workspaceStore, (connectionId) => sshProjectManager?.refForProject(connectionId)))
-  watchLinks = createWatchLinkService({
-    api: createWatchLinkApi({ apiBase: RELAY_API_BASE }),
-    relayUrl: RELAY_URL,
-    // Sealed through the keychain seam; if it refuses, links live in memory and the owner is told.
-    store: new WatchLinkStore({
-      file: join(corePlatform.userDataDir, 'watch-links.json'),
-      seal: corePlatform.sealSecret?.bind(corePlatform),
-      unseal: corePlatform.unsealSecret?.bind(corePlatform)
-    }),
-    entitlement: getStoredEntitlement,
-    relayAllowed,
-    nodeState: (nodeId) => workspaceNodeState(workspaceStore, nodeId),
-    workspaceReady: () => bootWorkspaceLoad,
-    clients: {
-      attach: (sink) => {
-        const id = allocateRelayClientId()
-        // No presence join: a viewer puts no cursor or facepile on the owner's canvas.
-        registerPeerSink(id, sink, { quiet: true, selfPaced: true })
-        return id
-      },
-      // → presenceHub.leave (a no-op for an id that never joined) and PtyManager.dropClient.
-      detach: (id) => unregisterPeerSink(id)
-    },
-    // A node whose session lives in a HOST's tmux — every node of an SSH project, and a remote-tmux node
-    // in a LOCAL project (`ssh` + `sshRemoteTmux`, served by the project's host attachment) — is watched
-    // on that host over the master this machine holds for it, or not at all: `requireRemote` for every
-    // such node, the remote fields from this machine's own records (core's `watchRemoteFor`).
-    pty: createWatchPty(ptyManager, watchRemote),
-    // Can a Control link type into this node? A node in a HOST's tmux (the same `watchRemoteFor` answer:
-    // Zellij is a local-only backend) is not decided by this machine's backend choice: 'ok' (a host
-    // with no tmux at all answers every keystroke false, which the link host reports as dropped).
-    controlSupport: (nodeId) => (watchRemote(nodeId).requireRemote ? 'ok' : ptyManager.nodeControlSupport(nodeId)),
-    emit: (channel, ...args) => sendToOwners(corePlatform, channel, ...args)
-  })
-  registerWatchLinkIpc(corePlatform, watchLinks)
-  void watchLinks.init()
+  // Live links were retired (2026-11): remove the old store's files (sealed link secrets, password
+  // hashes) from userData once per boot. Never throws; ENOENT is the normal case.
+  void removeRetiredLiveLinkData(corePlatform.userDataDir)
   // Dev-server ports (CLAUDE.md → Dev-server ports). Same identity predicate and the same
   // exit-code-gated runner shape as session memory above; forwarding rides the project's master.
   const devPorts = startDevPortsService({
@@ -3736,6 +3812,21 @@ app.whenReady().then(async () => {
   const SUBAGENT_TOOLS = new Set(['Agent', 'Task'])
   // Hook server validates session-env capacity and caller identity once for both shells.
   hookServer.setRawListener((agentId, nodeId, payload, _meta) => {
+    if (agentId === 'cursor') {
+      // One shared step (core/cursor-chat.ts `applyCursorRaw`): subagent cards, the meter, and the
+      // child-event guard. A remote node gets cards but no meter (its chat is on the host).
+      applyCursorRaw(
+        {
+          tail: cursorContextTail,
+          subagents: cursorSubagents,
+          nodeSession: nodeContextSession,
+          isRemote: (id) => !!(ptyManager.sshRemoteForNode(id) || workspaceStore.sshProjectIdForNode(id))
+        },
+        nodeId,
+        payload
+      )
+      return
+    }
     if (agentId === 'grok') {
       // This branch records two associations, neither of which grok's envelope states outright.
       // Everything the claude path does below hangs off `transcript_path`. Grok DOES send one --
@@ -3888,11 +3979,31 @@ app.whenReady().then(async () => {
       if (p.hook_event_name === 'SessionEnd' && p.session_id) tail.untrack(p.session_id)
       return
     }
+    if (agentId === 'antigravity') {
+      const p = payload as {
+        conversationId?: string
+        transcriptPath?: string
+        modelName?: string
+      }
+      rememberAntigravityModel(p.modelName)
+      const transcriptPath = safeTranscriptPath(p.transcriptPath)
+      if (p.conversationId && transcriptPath) {
+        antigravityContextTail.track(p.conversationId, transcriptPath)
+      }
+      if (nodeId && p.conversationId) nodeContextSession.set(nodeId, p.conversationId)
+      if (nodeId && p.conversationId && transcriptPath) {
+        setNodeTranscript(nodeId, p.conversationId, transcriptPath)
+      }
+      return
+    }
     if (agentId !== 'claude') return
     // Mirror the per-node "what it's doing now" activity line for the phone (mobile-usage-inbox).
     // Runs BEFORE the local/remote split so it covers remote (SSH) nodes too — it needs only
     // tool_name/tool_input, never the transcript path the split routes on.
     recordRawToolEvent(nodeId, payload)
+    // Cursor runs claude.sh too (Claude settings import), often with a CHILD's chat id: recording it
+    // here re-pointed the node's session, so the parent's cursor tail leaked past pty:destroy.
+    if (isCursorPayload(payload)) return
     // Claude's native subagent hooks, BEFORE the child-event gate below: that gate ignores every
     // agent_id-tagged payload, and these carry the CHILD's agent_id with the PARENT's
     // transcript_path. All they drive here is the child's own transcript tail, started at
@@ -4047,6 +4158,9 @@ app.whenReady().then(async () => {
   const releaseNodeTails = (nodeId: string): void => {
     claudeSubagents.forgetNode(nodeId)
     remoteCodexContext.release(nodeId)
+    cursorSubagents.release(nodeId)
+    releaseCursorRaw(nodeId)
+    hookServer.releaseCursorNode(nodeId)
     const sessionId = nodeContextSession.get(nodeId)
     if (sessionId) {
       // Untrack both tails — untracking a non-tracked session is a no-op, so this is safe
@@ -4059,6 +4173,8 @@ app.whenReady().then(async () => {
       geminiContextTail.untrack(sessionId)
       codexContextTail.untrack(sessionId)
       grokContextTail.untrack(sessionId)
+      cursorContextTail.untrack(sessionId)
+      antigravityContextTail.untrack(sessionId)
       remoteContextTail.untrack(sessionId)
       remoteTranscriptBySession.delete(sessionId)
       locatedTranscriptSessions.delete(sessionId)
@@ -4080,6 +4196,17 @@ app.whenReady().then(async () => {
   // host's tails too, instead of leaking them.
   corePlatform.on(IPC.ptyDestroy, (nodeId: string) => releaseNodeTails(nodeId))
   corePlatform.on(IPC.ptyRecycle, (nodeId: string) => releaseNodeTails(nodeId))
+  // Which claude may speak for a node (#1112, #1153): the pane tty from THIS shell's PtyManager.
+  // Same call as the Server Edition's (hook-verified-parity.test.ts).
+  wireClaudePaneOrigin({
+    hooks: hookServer,
+    paneOwner: (nodeId) => ptyManager.paneOwner(nodeId),
+    cannotRead: (nodeId) =>
+      !ptyManager.sshRemoteForNode(nodeId) && !!workspaceStore.sshProjectIdForNode(nodeId),
+    on: (channel, cb) => corePlatform.on(channel, cb),
+    destroyChannel: IPC.ptyDestroy,
+    recycleChannel: IPC.ptyRecycle
+  })
   // Agent canvas control: the spawned agent's `nodeterm` CLI POSTs a verb to the hook server,
   // which we forward to the renderer and await a reply. A pending-request map (keyed by a random
   // requestId) bridges the two async hops; both the reply and the timeout below clear the entry.
@@ -4253,6 +4380,9 @@ app.whenReady().then(async () => {
     revokeAllBrowser(browserRevocation, { userStopped: false })
     // Reload-on-save watchers die with the app; the runs themselves live on in tmux.
     stopAllRunWatches()
+    // Simulator views' helpers exit with their stdin; end them explicitly at quit.
+    stopAllSimulators()
+    stopAllRecordings()
   })
   ipcMain.on(
     IPC.agentControlResult,
@@ -4448,6 +4578,10 @@ app.whenReady().then(async () => {
     // renderer resolves `#N` against the project's repository and re-parses with the same grammar.
     const issueRefusal = issueFlagRefusal(verb, args)
     if (issueRefusal) return { ok: false, error: issueRefusal, message: issueRefusal }
+    // `browser` / `open-browser` unknown flags (#539): same placement, same reason — without it a
+    // desktop `open-browser --width 375` answered a normal `opened browser <id>`.
+    const browserRefusal = browserFlagRefusal(verb, args)
+    if (browserRefusal) return { ok: false, error: browserRefusal, message: browserRefusal }
     // `--after-pr` / `--pr-deadline`: same placement and same reason. Whether the pull request
     // exists in the board's repository is the renderer's question (`resolvePrWaitFor`).
     const afterPrRefusal = afterPrFlagRefusal(verb, args)
@@ -4462,6 +4596,11 @@ app.whenReady().then(async () => {
     // ran as a grid.
     const arrangeRefusal = verb === 'arrange' ? arrangeArgsRefusal(args) : null
     if (arrangeRefusal) return { ok: false, error: arrangeRefusal, message: arrangeRefusal }
+    // `resize` / `place` / `list --geometry` / a coordinate or size flag on `move` (issue #1288): same
+    // placement, same reason — without it `move --nodes a --x 10` reached the renderer and pulled a
+    // framed node out to the top level, and a bad `--width` would be the renderer's to explain.
+    const geometryRefusal = geometryArgsRefusal(verb, args)
+    if (geometryRefusal) return { ok: false, error: geometryRefusal, message: geometryRefusal }
     // A station's report about ITSELF: recorded in main's store, board-logged on its own card, and
     // never forwarded — there is no canvas work in it, and the renderer hears the store's push.
     if (verb === 'report-outcome') {
@@ -4471,7 +4610,8 @@ app.whenReady().then(async () => {
           store: stationOutcomes,
           now: () => Date.now(),
           projectIdOfNode,
-          appendBoardLog: (projectId, entry) => appendBoardLogVia(boardLogRouter, projectId, entry)
+          appendBoardLog: (projectId, entry) => appendBoardLogVia(boardLogRouter, projectId, entry),
+          opener: stationOpener
         }
       )
     }
@@ -4701,9 +4841,29 @@ app.whenReady().then(async () => {
     buildMirrorUsage(usageService.snapshot(), settingsStore.get().claudeAccounts ?? [], Date.now())
   )
   initTelemetry(() => settingsStore.get())
-  // A license change (activate, refresh, a lapsed token replaced) re-arms every live link the API
-  // refused: a link host whose 7-day entitlement expired under it stops minting until then (R41).
-  initLicense(() => watchLinks?.onEntitlementChanged())
+  // The free-tier open-project limit (core/project-limit.ts). Its state goes to THIS machine's
+  // window only: sendToMain, never platform().broadcast, which also fans out to every relay peer
+  // (the state carries this host's Pro and DO_NOT_TRACK facts). The Server Edition does not run it.
+  // Its first check read waits for the boot workspace load, the one the delivery queue waits on: read
+  // before the index is loaded, the open-project count is unknown and would not ride that read.
+  const projectLimit = initProjectLimit({
+    openProjects: () => workspaceStore.openProjectCount(),
+    machineHash: readMachineHashResult,
+    notify: (s) => sendToMain(IPC.projectLimitChanged, s),
+    ready: bootWorkspaceLoad
+  })
+  settingsStore.onChange(() => projectLimit.pushIfChanged())
+  // DO_NOT_TRACK consent for license and allowance calls (docs/project-limit.md): Settings →
+  // Privacy, read on every gated call so revoking it applies at once. Installed BEFORE initLicense,
+  // whose launch refresh runs immediately. Only `licenseNetworkGate()` callers read it — never
+  // telemetry or the check feed. (Giving consent does not trigger a refresh: license.ts exposes
+  // none, so the next license call is the 6 h refresh, an activate or an upgrade; a claim reads the
+  // gate itself.)
+  setLicenseNetworkConsent(() => settingsStore.get().licenseNetworkConsent === true)
+  // A license change can change Pro for the project limit, which nothing else would tell the renderer.
+  initLicense(() => {
+    projectLimit.pushIfChanged()
+  })
   // Lazy getter: sshProjectManager is created just below, so a remote account op (which only runs
   // after the user has connected an SSH project) always sees the live manager.
   initClaudeAccounts(() => sshProjectManager)
@@ -4719,11 +4879,10 @@ app.whenReady().then(async () => {
   const hostBridge = {
     git: gitService,
     // `accountId` = the managed Claude account the phone launched the session under. It has to be
-    // declared here too, or the wire's honest shape stops at this boundary (see RemoteNodeInput).
-    registerNode: (
-      projectId: string,
-      node: { id: string; title?: string; agentId?: string; accountId?: string }
-    ) =>
+    // declared here too, or the wire's honest shape stops at this boundary — which is why this takes
+    // the registrar's own `RemoteNodeInput` instead of re-listing its fields: a hand-copied shape is
+    // where `agentSessionId` (the id the phone launched the agent with) would have stopped next.
+    registerNode: (projectId: string, node: RemoteNodeInput) =>
       workspaceStore.appendRemoteNode(
         projectId,
         node,
@@ -4960,7 +5119,10 @@ app.whenReady().then(async () => {
       nodeOfSession: (sessionId) => ptyManager.nodeOfSession(sessionId),
       projectCwd: (projectId) => workspaceStore.localCwdForProject(projectId),
       projectIsRemote: (projectId) => !!workspaceStore.projectTargetInfo(projectId)?.ssh,
-      hostDataDir: app.getPath('userData')
+      hostDataDir: app.getPath('userData'),
+      // A `context:update` is keyed by the agent session; the mirror says which node runs it, so a
+      // guest gets a meter only for a session of the shared project.
+      nodesOfAgentSession: (sessionId) => nodesForAgentSession(sessionId)
     }
   })
   // Standing (phone) relay host: keep a host connection registered so a paired phone can reach
@@ -5428,10 +5590,6 @@ app.on('before-quit', (e) => {
   }
   quitFlushed = true
   e.preventDefault()
-  // Live links: tell every viewer the host is stopping while the relay sockets are still up, before
-  // killAll tears their pty subscriptions out from under the link hosts. The records stay on disk (the
-  // links resume at the next launch); the last write the service issued lands inside the raced flush.
-  const watchLinksStopped = watchLinks?.shutdown()
   // Pending throttled .nodeterm mirror writes must land BEFORE the ControlMasters die — killing
   // a master mid-write used to leave a truncated project.json on the server. The masters are
   // therefore kept up through the raced flush and dropped on the second before-quit pass.
@@ -5440,11 +5598,14 @@ app.on('before-quit', (e) => {
   // restart-to-update flushes earlier, in the updater — on macOS its windows are gone by now.
   // The renderer's save can itself queue a throttled SSH mirror write AFTER the first remote
   // flush took its snapshot, so the remote flush runs again once the renderer answered.
+  // Simulators a Simulator node booted run headless, so nothing would show them after we quit:
+  // shut those down (and only those). Started now so it overlaps the flush; it bounds itself
+  // (OWNED_SHUTDOWN_TIMEOUT_MS) and never throws, so quit is never held by a device.
+  const simulatorsDown = shutdownOwnedSimulators()
   const flush = Promise.allSettled([
     requestRendererFlush(getMainWindow()?.webContents, ipcMain).then(() => remoteWorkspaceIO.flush()),
     remoteWorkspaceIO.flush(),
-    ptyManager.killAll(),
-    watchLinksStopped
+    ptyManager.killAll()
   ])
   void Promise.race([flush, new Promise((r) => setTimeout(r, 1500))])
     // Then let whisper go. A dictation still transcribing when Electron tears down the main
@@ -5452,6 +5613,7 @@ app.on('before-quit', (e) => {
     // Napi::ThreadSafeFunction::CallJS) — see SpeechService.shutdown. It needs its own budget
     // because the 1500ms cap above is shorter than a transcription, and it costs nothing at
     // all when dictation is idle, which is nearly always.
+    .then(() => simulatorsDown)
     .then(() => speechService.shutdown())
     .finally(() => app.quit())
 })

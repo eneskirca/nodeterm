@@ -17,6 +17,7 @@
 import {
   UNKNOWN_CLAUDE_CLI_CAPS,
   UNKNOWN_GROK_CLI_CAPS,
+  UNKNOWN_CURSOR_CLI_CAPS,
   UNKNOWN_CODEX_IDENTITY_CAPS,
   UNKNOWN_CODEX_CLI_CAPS,
   type ClaudeUsage,
@@ -26,6 +27,7 @@ import {
   type UpdatePolicy
 } from '../../shared/types'
 import { E_UNSUPPORTED } from '../../shared/rpc'
+import { INACTIVE_PROJECT_LIMIT, type ClaimResult, type ProjectLimitState } from '../../shared/project-limit'
 import { isMacPlatform } from '../../shared/platform-utils'
 import { effectiveBindings, terminalShortcutPolicy } from '../lib/keybindingOverrides'
 import type { ContextElement } from '../lib/keyContext'
@@ -130,6 +132,7 @@ export function buildStubApi(): Omit<
   | 'canvas'
   | 'dialog'
   | 'onAgentStatus'
+  | 'agentStatusSnapshot'
   | 'onSubagentActivity'
   | 'onUnreadClear'
   | 'answerPermission'
@@ -268,7 +271,10 @@ export function buildStubApi(): Omit<
       prepareQuit: noop
     },
     announcements: {
-      fetch: () => Promise.resolve([])
+      fetch: () => Promise.resolve([]),
+      // The Server Edition does not read the check feed, so there is never a popup to show.
+      popups: () => Promise.resolve([]),
+      popupImage: () => Promise.resolve(null)
     },
     license: {
       upgrade: U('license.upgrade'),
@@ -280,6 +286,18 @@ export function buildStubApi(): Omit<
       // reject rather than answer a fabricated "0 devices" — the same degrade as getStatus above.
       detail: U('license.detail'),
       releaseOthers: U('license.releaseOthers'),
+      onChange: noopUnsub
+    },
+    projectLimit: {
+      // The Server Edition has no open-project gate (docs/project-limit.md), so it answers the
+      // dormant state and every open stays synchronous. Resolved, not rejected: unlike
+      // `license.getStatus`, this is read on the open path, and "inactive" is the true answer here
+      // rather than "unknown". `claim` answers `disabled` (this shell never talks to the license
+      // server) for the same reason: a refusal `ClaimResult` names, where an E_UNSUPPORTED throw is
+      // outside the contract.
+      state: (): Promise<ProjectLimitState> => Promise.resolve(INACTIVE_PROJECT_LIMIT),
+      claim: (): Promise<ClaimResult> =>
+        Promise.resolve({ ok: false, error: 'disabled', state: INACTIVE_PROJECT_LIMIT }),
       onChange: noopUnsub
     },
     contextLink: {
@@ -342,7 +360,28 @@ export function buildStubApi(): Omit<
       // are pure CSS and need no bridge), and import refuses.
       listStills: () => Promise.resolve([]),
       load: () => Promise.resolve(null),
-      importImage: U('wallpaper.importImage')
+      importImage: U('wallpaper.importImage'),
+      listAerials: () => Promise.resolve([]),
+      aerialClips: () => Promise.resolve([])
+    },
+    simulator: {
+      devices: () => Promise.resolve({ devices: [] }),
+      boot: () => Promise.resolve({ ok: false as const, error: 'Simulator views are only available in the desktop app.' }),
+      // DESKTOP only, deliberately not bridged: the helper talks to the simulator frameworks
+      // of the machine it runs on, and a Server Edition / relay tab's canvas is on another one. The
+      // node is not offered there; these say why if reached anyway.
+      start: () => Promise.resolve({ ok: false as const, error: 'Simulator views are only available in the desktop app.' }),
+      stop: () => Promise.resolve(),
+      input: () => Promise.resolve(false),
+      shutdown: () => Promise.resolve(false),
+      action: () => Promise.resolve({ ok: false as const, error: 'Simulator views are only available in the desktop app.' }),
+      state: () => Promise.resolve({}),
+      screenshot: () => Promise.resolve({ ok: false as const, error: 'Simulator views are only available in the desktop app.' }),
+      startRecording: () => Promise.resolve({ ok: false as const, error: 'Simulator views are only available in the desktop app.' }),
+      stopRecording: () => Promise.resolve({ ok: false as const, error: 'Not recording.' }),
+      isRecording: () => Promise.resolve(false),
+      onFrame: () => () => {},
+      onStatus: () => () => {}
     },
     runConfig: {
       // Superseded by the real WS-backed namespace in ws-bridge (registerRunConfigIpc runs in the
@@ -397,6 +436,10 @@ export function buildStubApi(): Omit<
       // Nothing taken is the honest answer where no shell can look, and it degrades to today's
       // behaviour: mint freely. Overridden by the real WS-backed namespace in ws-bridge.
       takenSessionIds: () => Promise.resolve([])
+    },
+    cursor: {
+      // Overridden by the real WS-backed namespace in ws-bridge. Never rejects: empty = no picker.
+      cliCaps: () => Promise.resolve(UNKNOWN_CURSOR_CLI_CAPS)
     },
     agent: {
       // No env snapshot outside the desktop window: the stub (and ws-bridge, identically) answers
@@ -500,6 +543,8 @@ export function buildStubApi(): Omit<
       start: U('relayHost.start'),
       invite: U('relayHost.invite'),
       stop: U('relayHost.stop'),
+      // Nothing can be hosted here (start/invite are unsupported), so nothing is refused either.
+      scopeProblems: async () => ({}),
       revoke: noop,
       onPeerPending: noopUnsub,
       confirm: noop,
@@ -690,25 +735,6 @@ export function buildStubApi(): Omit<
       list: async () => [],
       onChanged: noopUnsub
     },
-    // Live links are created on the machine that runs the terminal. The Server Edition overrides this
-    // with the real bridge (`buildWatchLinkApi`); a relay tab keeps it — the peer's terminals are not
-    // this machine's to publish (and every `watchLink:` channel is host-only on the peer anyway).
-    watchLink: {
-      create: async () => ({ ok: false, error: 'unsupported' }),
-      list: async () => [],
-      revoke: async () => {},
-      revokeAll: async () => 'unsupported' as const,
-      kick: async () => false,
-      sendChat: async () => null,
-      chatHistory: async () => [],
-      setControl: async () => false,
-      setPassword: async () => false,
-      allowControl: async () => false,
-      controlSupport: async () => 'unknown' as const,
-      onState: noopUnsub,
-      onChat: noopUnsub,
-      onNotice: noopUnsub
-    },
     // Governs nothing by default. The Server Edition overrides it with the real bridge
     // (`buildCanvasAuthorityApi`); a relay tab answers from its own connection (relay-api.ts).
     canvasAuthority: {
@@ -733,6 +759,7 @@ export function buildStubApi(): Omit<
     | 'canvas'
     | 'dialog'
     | 'onAgentStatus'
+    | 'agentStatusSnapshot'
     | 'onSubagentActivity'
     | 'onUnreadClear'
     | 'answerPermission'

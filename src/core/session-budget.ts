@@ -35,7 +35,7 @@ import os from 'os'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { TMUX_SOCKET } from './tmux-naming'
-import { RMT_TMUX_SOCKET } from './remote-ssh/control-master'
+import { LEGACY_RMT_TMUX_SOCKET } from './remote-ssh/control-master'
 import { readMemInfo, type MemInfo } from './session-memory'
 
 const runAsync = promisify(execFile)
@@ -408,8 +408,11 @@ export function parseSessionList(stdout: string): SessionInfo[] {
  * critical one sweeps the reaper: we would cull sessions on a machine macOS says is fine. That is
  * the same class of mistake as the bug this started with, reached from the other direction.
  *
- * Follow-up (unchanged in shape, sharper in target): give this leg macOS's REAL pressure signal —
- * `kern.memorystatus_vm_pressure_level`, or the `memory_pressure` tool — rather than a byte count.
+ * That follow-up is now a SEPARATE leg, not this one: memory-pressure.ts reads macOS's real signal,
+ * `kern.memorystatus_vm_pressure_level`, through its own reader and its own callback, and fires the
+ * renderer's reclaim levers on escalations only. It deliberately does not come back through here:
+ * `planReap` shares this reader, so a kernel level fed in as a MemInfo would hand the reaper a new
+ * cull trigger. Keep this `null` on darwin.
  */
 export function hostMemReader(platform: NodeJS.Platform = process.platform): () => MemInfo | null {
   return platform === 'darwin' ? (): null => null : readMemInfo
@@ -434,9 +437,10 @@ export interface SessionHostReaperBackend {
 export interface SessionReaperOpts {
   /** Lazy tmux binary resolver (PtyManager resolves after init; null = tmux unavailable → no-op). */
   tmuxBin: () => string | null
-  /** tmux sockets to sweep. Default: the local socket + the SSH-remote socket — a host that serves
-   *  SSH projects accumulates sessions on `nodeterm-rmt`, and its own nodeterm-server (this
-   *  process) is the natural owner of reaping them; the desktops that spawned them may be gone. */
+  /** tmux sockets to sweep. Default: the one socket every nodeterm uses on this host (local AND
+   *  SSH projects since the 2026-11 unification) + the legacy SSH-remote socket, where a host that
+   *  served SSH projects to older builds still holds sessions nobody will re-attach; its own
+   *  nodeterm-server (this process) is the natural owner of reaping them. */
   sockets?: string[]
   /**
    * The tmux sessions THIS process holds a control-mode client on, per socket — a per-session
@@ -460,7 +464,7 @@ export interface SessionReaperOpts {
    * it is attached to, so nothing here ever owes a subtraction of two.
    *
    * Per SOCKET, not per name: `nt-<node>` is only unique within a socket, and a genuinely attached
-   * session of the same name on `nodeterm-rmt` must keep its exemption.
+   * session of the same name on the legacy `nodeterm-rmt` must keep its exemption.
    */
   shadowed?: (socket: string) => Iterable<string>
   /**
@@ -508,7 +512,7 @@ export const SESSION_SWEEP_INTERVAL_MS = 10 * 60_000
  * FRESH listing at kill time (a session that got attached between plan and kill is spared).
  */
 export function createSessionReaper(opts: SessionReaperOpts): SessionReaper {
-  const sockets = opts.sockets ?? [TMUX_SOCKET, RMT_TMUX_SOCKET]
+  const sockets = opts.sockets ?? [TMUX_SOCKET, LEGACY_RMT_TMUX_SOCKET]
   const exec =
     opts.exec ??
     (async (bin: string, args: string[]): Promise<string> => {
