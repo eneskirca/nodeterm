@@ -216,6 +216,30 @@ describe('the last KNOWN state is kept for the sidebar only (issue #1523)', () =
     expect(st.lastSeen?.at).toBe(Date.now())
   })
 
+  it('a stateless event forgets a remembered question, approval or turn: the needs-you notice must not count it', async () => {
+    const { waitingBeforeRestart } = await import('../lib/nextNeedingYou')
+    const project = {
+      id: 'p',
+      name: 'P',
+      color: '#fff',
+      nodes: [{ id: 'r', kind: 'terminal' as const, title: 'r', color: '#fff', agentId: 'claude' as const }]
+    }
+    for (const state of ['waiting', 'blocked', 'working'] as const) {
+      vi.useFakeTimers()
+      const storage = memStorage()
+      const run1 = await boot(storage)
+      run1.useAgentStatus.getState().setState('r', state, 'claude')
+      run1.useAgentStatus.getState().setState('r', undefined, 'claude') // the CLI started again
+      expect(run1.useAgentStatus.getState().byId.r.lastSeen?.known).toBeUndefined()
+      vi.advanceTimersByTime(60_000)
+      const run2 = await boot(storage)
+      const lookup = lookupFromMap(run2.useAgentStatus.getState().byId)
+      expect(waitingBeforeRestart([project], null, 'p', lookup)).toBe(0)
+      const unknown = buildStatusList([project], null, 'p', lookup, '').find((g) => g.kind === 'unknown')!
+      expect(unknown.rows.map((x) => x.id)).toEqual(['r'])
+    }
+  })
+
   it('an event that asserts a state sets both', async () => {
     const now = Date.now()
     const { useAgentStatus } = await boot(

@@ -439,8 +439,9 @@ export interface LastSeen {
    *  or SessionEnd). Read by the bulk-pause gate (`idleForPause`), so it keeps exactly this
    *  meaning. */
   state?: AgentState
-  /** DISPLAY ONLY (issue #1523): the last state any event asserted. A stateless event moves `at`
-   *  and clears `state` but keeps this (`nextLastSeen`); an explicit SessionEnd clears it
+  /** DISPLAY ONLY (issue #1523): the state the last event asserted, or a `done` remembered across
+   *  the stateless events since. A stateless event moves `at` and clears `state` but keeps a `done`
+   *  here (`nextLastSeen`), and only a `done`; an explicit SessionEnd clears it
    *  (`setSessionEnded`), since a shell owns that pane now. Read by the sessions sidebar's section,
    *  label and tooltip only, as `known ?? state` (a clock saved before this field has only
    *  `state`). Never read by a gate. Persisted only when it differs from `state`. */
@@ -453,11 +454,14 @@ export interface LastSeen {
 /**
  * The clock a hook event leaves behind: `at` always moves and `state` is exactly the event's (a
  * stateless SessionStart / SessionEnd clears it, as before — bulk pause reads it). `known` is the
- * event's state, or when it has none the previous last-known one (issue #1523), for the sidebar
- * only. Fresh object, never `restored`.
+ * event's state, or when it has none a previous `done` (issue #1523), for the sidebar only. Only
+ * `done` is carried: a SessionStart is a CLI back at its prompt, so a question, an approval or a turn
+ * from before it is over, and a remembered `waiting` would be counted as "was waiting before the
+ * restart" by the needs-you notice (`waitingBeforeRestart`), which reads the same row field.
+ * Fresh object, never `restored`.
  */
 export function nextLastSeen(prev: LastSeen | undefined, at: number, state: AgentState | undefined): LastSeen {
-  const known = state ?? prev?.known ?? prev?.state
+  const known = state ?? ((prev?.known ?? prev?.state) === 'done' ? 'done' : undefined)
   const out: LastSeen = { at }
   if (state) out.state = state
   if (known) out.known = known
