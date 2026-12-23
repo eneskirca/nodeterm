@@ -149,6 +149,13 @@ describe('all-projects board: what a change re-renders', () => {
     expect(renders).toEqual({ cards: 1, columns: 0 })
   })
 
+  it('jumping to a lane highlights it without redrawing its columns', () => {
+    renders.cards = renders.columns = 0
+    act(() => useViewMode.getState().setHighlightedSwimlaneId('b'))
+    expect(document.querySelector('.kanban-swimlane--highlight')?.id).toBe('swimlane-b')
+    expect(renders).toEqual({ cards: 0, columns: 0 })
+  })
+
   it('a project that never saved a board keeps one default board across renders', () => {
     replaceProject('b', () => ({ kanban: undefined }))
     renders.cards = renders.columns = 0
