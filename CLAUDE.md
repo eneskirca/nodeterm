@@ -7314,6 +7314,14 @@ about which machine they describe. Reading + parsing is `core/session-memory.ts`
   past a grace window, so on that host its kill list was **EMPTY** — 60 `nt-` sessions, 50 attached,
   0 eligible — while 31 GB sat there. An open canvas is attached, and attached is untouchable.
   Retargeting it is a separate change with separate risk; this feature adds **sight**, not policy.
+- **The reaper's COUNT cap covers only sessions this instance owns (2026-12); only memory or pty
+  pressure may reap another nodeterm's.** The socket is shared, and a desktop's sessions on its SSH
+  host all read "detached" when the laptop sleeps, queued stations silent the longest. Ownership is
+  `isForeignSession` (`session-budget.ts`): a session-env `SSH_CONNECTION` or
+  `NODETERM_HOOK_ENDPOINT` that is not ours; no evidence = ours. So keep `SSH_CONNECTION` in both
+  confs' `update-environment`, keep the hook endpoint on every local `-e`, and keep the rule a core
+  default (no shell wires it). Desktop and Server Edition alike; the Windows session host has no
+  owner column, so all of its sessions count; mobile needs no change.
 - **`ok:false` is not `ok:true` with no rows** — the rule the whole feature exists to honour, and
   every layer preserves it. A sweep fails (no tmux, unreadable process table, **no socket answered**,
   a missing or out-of-order marker in the SSH reply, a rejected call) ⇒ `ok:false` and no rows; the

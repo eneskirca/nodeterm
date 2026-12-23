@@ -110,6 +110,28 @@ Retargeting the reaper is a separate change with separate risk (it would start k
 user is looking at). This feature adds **sight**, not policy: it shows the 31 GB and lets a human
 decide. The one thing it shares with the reaper is `readMemInfo` (§3).
 
+### The count cap covers only this instance's own sessions (2026-12)
+
+Desktop SSH projects spawn on the host's own `node-terminal` socket, so a nodeterm server on that
+host sees them. Measured on a 64 GB Linux host with healthy memory: the server's count cap reaped 71
+of a desktop's sessions on two days, the queued stations first (an idle shell is the longest-silent
+session there is). The cap now neither counts nor takes a session that belongs to another nodeterm;
+memory and pty pressure still reap any idle detached one.
+
+`isForeignSession` decides, from two values the existing `list-windows` already returns at no extra
+cost (a tmux format falls through to the session environment): an `SSH_CONNECTION` that is not our
+own (tmux sets or clears it on every create and attach, so it covers SSH plain terminals, which
+carry no `-e`), or a `NODETERM_HOOK_ENDPOINT` that is not our own (a second instance on the same
+machine). No evidence means ours.
+
+- **Desktop**: unchanged for a single-user machine; it now also spares a local server's and a
+  phone's sessions.
+- **Server Edition**: the same rule, from the same core default; neither shell wires anything.
+- **Mobile**: no change in the apps. A session last viewed by a phone over SSH is spared by the cap.
+- **Windows session host**: unchanged; its listing carries no owner, so every session is ours.
+- **macOS as an SSH host**: there is no memory term there, so only pty pressure reaps a foreign
+  session.
+
 
 ### The reaper does not cull on a byte watermark on macOS either
 
