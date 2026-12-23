@@ -510,9 +510,14 @@ function syncMotion(): void {
 motionQuery?.addEventListener('change', syncMotion)
 syncMotion()
 
-window.hud.onRows((push: HudPush) => {
-  motionPreference = push.reduceMotion
+function setMotionPreference(next: SystemPreference): void {
+  if (next === motionPreference) return
+  motionPreference = next
   syncMotion()
+}
+
+window.hud.onRows((push: HudPush) => {
+  setMotionPreference(push.reduceMotion)
   applyGeometry(push)
   render(push.rows ?? [])
 })
