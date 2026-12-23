@@ -61,13 +61,13 @@ import { SectionReset } from '../SectionReset'
 import { APPEARANCE_RESET_KEYS } from '@renderer/lib/settingsReset'
 
 const ROWS = {
-  darkMode: {
+  colorTheme: {
     title: 'Color theme',
-    keywords: ['appearance', 'theme', 'light', 'dark', 'color scheme', 'system preference']
+    keywords: ['appearance', 'theme', 'light', 'dark', 'mode', 'colour', 'chrome', 'color scheme', 'system preference']
   },
   liquidGlass: {
     title: 'Liquid Glass',
-    keywords: ['appearance', 'theme', 'glass', 'wallpaper', 'blur']
+    keywords: ['appearance', 'theme', 'glass', 'wallpaper', 'blur', 'translucent', 'frosted']
   },
   uiScale: {
     title: 'UI scale',
@@ -552,7 +552,7 @@ export function AppearanceSection({ isActive }: { isActive: boolean }): React.JS
       isActive={isActive}
       searchEntries={ENTRIES}
     >
-      <SearchableRow {...ROWS.darkMode}>
+      <SearchableRow {...ROWS.colorTheme}>
         <FieldRow
           label="Color theme"
           description="Choose Light or Dark, or follow your system appearance."
