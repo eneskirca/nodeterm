@@ -218,6 +218,14 @@ describe('assignments', () => {
     expect(resolveColumnRef(board(), 'Ungrouped')).toBeNull()
     expect(resolveColumnRef(board(), 'nope')).toBeUndefined()
   })
+  it('resolveColumnRef: accents fold, and an exact title beats a folded one', () => {
+    const k: ProjectKanban = { ...board(), columns: [
+      { id: 'folded', title: 'Revisão', color: '#fff' },
+      { id: 'plain', title: 'Revisao', color: '#fff' }
+    ] }
+    expect(resolveColumnRef(k, 'revisao')).toBe('plain')
+    expect(resolveColumnRef({ ...k, columns: [k.columns[0]] }, 'revisao')).toBe('folded')
+  })
 })
 
 describe('columnForNode', () => {

@@ -7,9 +7,10 @@ import { useBoardWallpaperStyle } from '../../state/wallpaper'
 import { AerialWallpaper } from '../AerialWallpaper'
 import {
   addColumn, assignNodes, assignedTo, boardLabels, cardMatchesLabelFilter, cardMeta, columnForNode,
-  compareSwimlanePriority, deleteColumn, labelsForCard, moveColumn,
-  nextColumnColor, pruneAssignments, recolorColumn, renameColumn, swimlanePriorityTier, unassigned, defaultKanban, AT_COLUMN_END
+  deleteColumn, labelsForCard, moveColumn,
+  nextColumnColor, pruneAssignments, recolorColumn, renameColumn, unassigned, defaultKanban, AT_COLUMN_END
 } from '../../lib/kanban'
+import { swimlaneOrder } from '../../lib/swimlaneOrder'
 import { KanbanColumn, type KanbanLane } from './KanbanColumn'
 import { SessionCard } from './SessionCard'
 import { toKanbanSessionState } from '../../canvas/toKanbanSessionState'
@@ -132,36 +133,6 @@ function storedSessionsFor(nodes: readonly CanvasNodeState[]): KanbanSession[] {
   }
   return cached
 }
-
-const projectActivityAt: Record<string, number> = {}
-const prevProjectBoardSig = new Map<string, string>()
-
-function boardActivitySig(board: ProjectKanban | undefined): string {
-  return board?.assignments.map((a) => `${a.nodeId}:${a.columnId}`).join('|') ?? ''
-}
-
-function touchProjectActivity(projectId: string, at = Date.now()): number {
-  projectActivityAt[projectId] = at
-  return at
-}
-
-function syncProjectBoardActivity(projects: readonly { id: string; kanban?: ProjectKanban }[]): void {
-  for (const p of projects) {
-    const sig = boardActivitySig(p.kanban)
-    const prev = prevProjectBoardSig.get(p.id)
-    if (prev === undefined) {
-      prevProjectBoardSig.set(p.id, sig)
-    } else if (prev !== sig) {
-      prevProjectBoardSig.set(p.id, sig)
-      touchProjectActivity(p.id)
-    }
-  }
-}
-
-syncProjectBoardActivity(useProjects.getState().projects)
-useProjects.subscribe((state) => {
-  syncProjectBoardActivity(state.projects)
-})
 
 const Swimlane = memo(function Swimlane({
   projectId, projectName, projectIndex, projectColor, board, sessions, ropes, nodes, onChangeBoard, onOpenNode, onCreateNode, onDeleteNode, onDeleteNodes, selectionOwner, onSelectionOwner, onRenameNode, onEditSticky, onBrowserNav, onSetIcon, modalNodeId, modalView, onModalChange, liveTeams, highlight, nodeActionItems, sessionActionItems, onAiName, onSetColor, onRunQueued
@@ -595,7 +566,6 @@ export const GlobalKanbanView = memo(function GlobalKanbanView({ live = null, on
   const [autoSort, setAutoSort] = useState(true)
   const kanbanLayout = useViewMode((s) => s.kanbanLayout)
   const baseEntries = useMemo(() => {
-    syncProjectBoardActivity(openProjects)
     return openProjects.map((p, originalIdx) => {
       const board = p.kanban ?? defaultBoardFor(p.id)
       const isLive = live !== null && live.projectId === p.id
@@ -606,19 +576,12 @@ export const GlobalKanbanView = memo(function GlobalKanbanView({ live = null, on
   const registryVersion = useSessionRegistryVersion()
   const computeSortOrderSig = useCallback(() => {
     if (!autoSort) return ''
-    return baseEntries
-      .map((e) => ({
-        originalIdx: e.originalIdx,
-        priority: swimlanePriorityTier(
-          e.board,
-          e.sessions,
-          agentStatusForProject(e.project.id).store.getState().byId,
-          projectActivityAt[e.project.id] ?? 0
-        )
+    return swimlaneOrder(
+      baseEntries.map((e) => ({
+        sessions: e.sessions,
+        statusById: agentStatusForProject(e.project.id).store.getState().byId
       }))
-      .sort(compareSwimlanePriority)
-      .map((x) => x.originalIdx)
-      .join(',')
+    ).join(',')
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoSort, baseEntries, registryVersion])
   const subscribeSortOrder = useCallback(
@@ -680,7 +643,6 @@ export const GlobalKanbanView = memo(function GlobalKanbanView({ live = null, on
     // host's to change, and a move here would only diverge.
     const session = sessionForProject(projectId)
     if (isHostedReadOnly(session.id)) return
-    touchProjectActivity(projectId)
     const prev = useProjects.getState().getProject(projectId)?.kanban ?? defaultKanban(projectId)
     useProjects.getState().setProjectKanban(projectId, next)
     markWorkspaceDirty()
@@ -704,7 +666,6 @@ export const GlobalKanbanView = memo(function GlobalKanbanView({ live = null, on
   }, [])
 
   const onCreateNode = useCallback((projectId: string, choice: KanbanCreateChoice, columnId: string | null) => {
-    touchProjectActivity(projectId)
     // Delegate to Canvas's createNodeInColumn which correctly mounts the TerminalNode
     // and starts the tmux session (via transport.create). Direct store manipulation
     // would leave the tmux session unstarted for non-active projects, causing the
@@ -788,13 +749,14 @@ export const GlobalKanbanView = memo(function GlobalKanbanView({ live = null, on
         <span className="kanban-swimlane__hint">{openProjects.length} projects — {mod}+1..{Math.min(9, openProjects.length)} to jump</span>
       </div>
       <div className="global-kanban__scroll">
-        {laneEntries.map(({ project: p, board, isLive, sessions }, idx) => {
+        {laneEntries.map(({ project: p, board, isLive, sessions, originalIdx }) => {
           return (
             <Swimlane
               key={p.id}
               projectId={p.id}
               projectName={p.name}
-              projectIndex={idx + 1}
+              // The TAB number, also when sorted: it is the digit Cmd/Ctrl+1..9 jumps by.
+              projectIndex={originalIdx + 1}
               projectColor={p.color}
               board={board}
               sessions={sessions}

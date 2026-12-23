@@ -62,7 +62,7 @@ export type StatusGroup = 'attention' | 'unread' | 'working' | 'idle' | 'unknown
  * then what is live, then the settled ones. Unread sits high (second) so unlooked-at results are
  * prominent even though, by membership priority, a still-RUNNING session stays under Running.
  */
-const STATUS_GROUP_ORDER: StatusGroup[] = ['attention', 'unread', 'working', 'idle', 'unknown']
+export const STATUS_GROUP_ORDER: readonly StatusGroup[] = ['attention', 'unread', 'working', 'idle', 'unknown']
 
 const STATUS_GROUP_LABEL: Record<StatusGroup, string> = {
   attention: 'Need attention',
