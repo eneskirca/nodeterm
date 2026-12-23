@@ -1,6 +1,6 @@
 import { KanbanScopeSwitch } from './KanbanScopeSwitch'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { KanbanColumnCategory, KanbanLabel, KanbanSavedView, KanbanViewQuery, ProjectKanban } from '@shared/types'
+import type { KanbanColumnCategory, KanbanLabel, KanbanSavedView, KanbanViewQuery, PendingLaunch, ProjectKanban } from '@shared/types'
 import { deleteView, renameView, sameViewQuery, saveView, updateView, viewQuery } from '@shared/kanban-views'
 import { promptDialog } from '../promptDialog'
 import {
@@ -17,8 +17,9 @@ import { useViewMode } from '../../state/viewMode'
 import { useProjects } from '../../state/projects'
 import { useSettings } from '../../state/settings'
 import { useBoardWallpaperStyle } from '../../state/wallpaper'
+import { AerialWallpaper } from '../AerialWallpaper'
 import {
-  AT_COLUMN_END, addColumn, assignNode, assignedTo, boardLabels, cardAssignees, cardMatchesLabelFilter, cardMeta, columnForNode,
+  AT_COLUMN_END, addColumn, assignNodes, assignedTo, boardLabels, cardAssignees, cardMatchesLabelFilter, cardMeta, columnForNode,
   deleteColumn, labelsForCard, moveColumn,
   nextColumnColor, pruneAssignments, recolorColumn, renameColumn, setColumnCategory, unassigned
 } from '../../lib/kanban'
@@ -35,14 +36,18 @@ import { GitHubPullCard } from './GitHubPullCard'
 import { kanbanSource, sourceVisible } from '../../lib/kanbanSources'
 import type { ModalSpawn } from './ModalTerminal'
 import { ContextMenu, type MenuItem } from '../ContextMenu'
-import { IconAgent, IconBranch, IconExternal, IconNote, IconSwitch, IconTerminal, IconTrash, IconWeb } from '../icons'
+import { buildBulkCardMenuItems, buildCardMenuItems, bulkMoveTargets } from './cardMenu'
+import { CardSelectionBar } from './CardSelectionBar'
+import { useCardSelection } from './useCardSelection'
+import { dragGroup, inBoardOrder } from '../../lib/cardSelection'
+import { IconAgent, IconBranch, IconExternal, IconNote, IconTerminal, IconWeb } from '../icons'
 import { issueWorktreeMenuRow, type IssueWorktreeMenuAnswer } from '../../lib/issueWorktree'
 import type { GitHubCloseReason, GitHubIssueCardView } from '@shared/github-issues'
 import { issueKey, issueRefFromHtmlUrl, issueUrl, type IssueRef } from '@shared/github-issue-ref'
 import { NO_ISSUE_RUNS, boundRunsByIssue, type IssueRun } from '../../lib/issueRuns'
 import { useGitHubIssues } from '../../state/githubIssues'
-import { useAgentStatus } from '../../state/agentStatus'
-import { useSession } from '../../session/session'
+import { agentStatusForProject, useSession, useSessionRegistryVersion } from '../../session/session'
+import { ProjectSessionScope } from '../../session/owning-project'
 import { KanbanSourceFilter, type KanbanSource } from './KanbanSourceFilter'
 import { GitHubIssueSummaryModal } from './GitHubIssueSummaryModal'
 import { ConfirmDialog } from '../ConfirmDialog'
@@ -91,6 +96,12 @@ export interface KanbanSession {
   /** The branch of the worktree the node's enclosing group is bound to (`data.worktree.branch`,
    *  nearest bound ancestor). A pull request whose head is this branch links to the card. */
   worktreeBranch?: string
+  /** The node's held launch (terminal cards only) — shown as QUEUED with a ▶ on the card and in its
+   *  modal. */
+  pendingLaunch?: PendingLaunch
+  /** The node's first-open `initialCommand` is still set: with no reported delivery and no hold, the
+   *  launch is merely in flight and the chip hides (the node hides it too — `firstOpenInFlight`). */
+  launchFirstOpen?: boolean
 }
 
 /** What the per-column "+ New" menu can create. */
@@ -122,6 +133,10 @@ export interface KanbanViewProps {
   onEditSticky: (nodeId: string, text: string) => void
   /** Permanently delete a node (ends its session) — routed through the canvas confirm. */
   onDeleteNode: (nodeId: string) => void
+  /** Permanently delete SEVERAL nodes at once (the multi-select bar / menu) — one canvas confirm
+   *  for all of them. Optional: a board without it selects and moves cards but offers no bulk
+   *  Delete. */
+  onDeleteNodes?: (nodeIds: string[]) => void
   /** Reports which node's card modal is open (null = none) so the canvas can target it — e.g.
    *  the dictation shortcut dictates into the open card's session, not a canvas selection. */
   onModalNodeChange: (nodeId: string | null) => void
@@ -130,11 +145,22 @@ export interface KanbanViewProps {
   /** Set (or clear, with `undefined`) a node's icon — the card modal's icon button. */
   onSetIcon: (nodeId: string, icon: NodeIcon | undefined) => void
   /**
-   * The node's "Switch Claude/Codex account ▸" rows — the SAME builder the canvas node menu uses
-   * (`accountSwitchRows` in Canvas), so a card offers exactly what its node does. Optional: a board
-   * with no canvas behind it (a test, a future read-only view) simply shows no rows.
+   * The node's own rows for its card menu — the SAME builder the canvas node menu and the sessions
+   * sidebar use (lib/nodeActionItems), narrowed by Canvas to `BOARD_NODE_ACTION_IDS`: stop agent
+   * control, color, icon, refresh terminal, restart, switch model, Switch
+   * Claude/Codex account, pause. Optional: a board with no canvas behind it (a test, a future
+   * read-only view) shows none.
    */
-  accountMenuItems?: (nodeId: string) => MenuItem[]
+  nodeActionItems?: (nodeId: string) => MenuItem[]
+  /** The card modal's ⋯ session rows (same builder, narrowed to `BOARD_MODAL_ACTION_IDS`).
+   *  Optional: no ⋯ button without it. */
+  sessionActionItems?: (nodeId: string) => MenuItem[]
+  /** "Name with AI" on a card (Canvas `aiNameSession`, the sessions sidebar's funnel). Optional. */
+  onAiName?: (nodeId: string) => void
+  /** Set a card's node color — the card modal's Color button. Optional: no button without it. */
+  onSetColor?: (nodeId: string, color: string) => void
+  /** Start a card's held launch now (its QUEUED chip's ▶) — Canvas's `run` path. */
+  onRunQueued?: (nodeId: string) => void
   /** The board moving a session card itself because its linked pull requests merged (Canvas owns
    *  the compare-and-set + board-log line). Optional: without it nothing ever auto-moves. */
   onAutoMoveFromPulls?: (
@@ -143,7 +169,7 @@ export interface KanbanViewProps {
   /**
    * "Start with agent ▸" rows for a GitHub issue card — the canvas's own agent + account picker
    * (`agentCreationEntries`), pointed at starting a bound session on that issue. Optional for the
-   * same reason as `accountMenuItems`: a board with no canvas behind it offers none.
+   * same reason as `nodeActionItems`: a board with no canvas behind it offers none.
    */
   issueAgentMenu?: (issue: GitHubIssueCardView) => MenuItem[]
   /**
@@ -234,14 +260,27 @@ function useCanvasCovered(): void {
 
 export const KanbanView = memo(function KanbanView({
   board, sessions, onChange, onOpenNode, onCreateNode, onRenameNode, onEditSticky, onDeleteNode,
-  onModalNodeChange, onBrowserNav, onSetIcon, accountMenuItems, onAutoMoveFromPulls, issueAgentMenu,
+  onDeleteNodes, onModalNodeChange, onBrowserNav, onSetIcon, nodeActionItems, sessionActionItems, onAiName, onSetColor, onRunQueued, onAutoMoveFromPulls, issueAgentMenu,
   issueWorktreeMenu, teams, onIssueMoved
 }: KanbanViewProps) {
   useCanvasCovered()
   const { api } = useSession()
   const dragRef = useRef<Drag>(null)
+  // The multi-selection as the drop handlers need it (they are declared before the board order
+  // the selection hook is built from): the selected ids and the order to move them in.
+  const selectedRef = useRef<{ ids: readonly string[]; order: readonly string[] }>({ ids: [], order: [] })
   // One card modal at a time; a deleted node closes it via the byId.has render guard.
   const [modalNodeId, setModalNodeId] = useState<string | null>(null)
+  // The card the menu's "Open card in chat / markdown view" opened. Paired with the open card so
+  // stepping to another card (J/K) or closing the modal never carries the view along.
+  const [mdOpenFor, setMdOpenFor] = useState<string | null>(null)
+  useEffect(() => {
+    if (mdOpenFor !== null && modalNodeId !== mdOpenFor) setMdOpenFor(null)
+  }, [modalNodeId, mdOpenFor])
+  const openCard = useCallback((nodeId: string, view?: 'md') => {
+    setMdOpenFor(view === 'md' ? nodeId : null)
+    setModalNodeId(nodeId)
+  }, [])
   // Right-click card menu (open on canvas / move / delete).
   const [cardMenu, setCardMenu] = useState<{ x: number; y: number; nodeId: string } | null>(null)
   // Board label filter — transient (per board session; resets when you leave the board). Empty =
@@ -277,6 +316,33 @@ export const KanbanView = memo(function KanbanView({
   const projectId = useProjects((s) => s.activeProjectId)
   const projectName = useProjects((s) => s.projects.find((p) => p.id === s.activeProjectId)?.name)
   const projectColor = useProjects((s) => s.projects.find((p) => p.id === s.activeProjectId)?.color)
+  // The agent-status store of the session this board's PROJECT belongs to: a team tab's cards read
+  // its relay session's store (they share node ids with the handed-off SSH project, whose entries
+  // are the default store's). Every card, the chips' signature and the open card's read mark use it.
+  const registryVersion = useSessionRegistryVersion()
+  const statusStore = useMemo(
+    () => agentStatusForProject(projectId).store,
+    // `registryVersion`: a reconnect swaps the project's session (and so its store) under the same
+    // id, and an unbind sends it to the offline session's; the memo must re-resolve on either.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [projectId, registryVersion]
+  )
+  // The card face's Ports chip: this board is always the project on the canvas, which is the one
+  // the dev-port scanner covers. Stable identities, because SessionCard is memoized.
+  const portsRemote = useProjects((s) => !!s.getProject(projectId)?.ssh)
+  const cardPorts = useMemo(() => ({ projectId, remote: portsRemote }), [projectId, portsRemote])
+  // A relay / team tab's cards show no subagent chip (SessionCard's `relayProject`). The board
+  // renders a project the store holds, where this is `isRemoteProjectId`'s answer.
+  const relayProject = useProjects((s) => !!s.getProject(projectId)?.remote)
+  const openPort = useCallback(
+    (nodeId: string, url: string) => {
+      // Same hand-over as the card modal's chip: the browser node is placed beside the node ON THE
+      // CANVAS, so the board hands over to the canvas to show it.
+      window.dispatchEvent(new CustomEvent('nodeterm:open-url-node', { detail: { url, sourceNodeId: nodeId } }))
+      onOpenNode(nodeId)
+    },
+    [onOpenNode]
+  )
   // Per-user display: whether `closed` columns are on screen (localStorage, never the board).
   const showClosed = useKanbanDisplay((s) => s.byProject[projectId]?.showClosed === true)
   const setShowClosed = useKanbanDisplay((s) => s.setShowClosed)
@@ -357,9 +423,11 @@ export const KanbanView = memo(function KanbanView({
     setLabelFilter((f) => (f.includes(id) ? f.filter((x) => x !== id) : [...f, id]))
   // Report the open node to the canvas (dictation shortcut targeting) and mark its completion read.
   // This clears notification affordances only; the live `done` state remains waiting for a prompt.
+  // On the board project's own store: a relay card's read stays on this desktop (that store sends
+  // no ack to the host) and never clears the handed-off SSH project's entry under the same id.
   useEffect(() => {
     onModalNodeChange(modalNodeId)
-    if (modalNodeId) useAgentStatus.getState().clearUnread(modalNodeId)
+    if (modalNodeId) statusStore.getState().clearUnread(modalNodeId)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [modalNodeId])
   // Someone asked for a card while the board is up (notch Go, a notification, ⌘K…). Open it here
@@ -532,7 +600,7 @@ export const KanbanView = memo(function KanbanView({
   // running / needs-you / unread fact does) — never `byId`, which changes on every hook event of
   // every node and would re-render the whole board each time.
   const chipCards = useMemo<StatusChipCard[]>(() => sessions.map((s) => ({ id: s.id, kind: s.kind })), [sessions])
-  const statusSig = useAgentStatus((st) => statusChipSig(st.byId, chipCards))
+  const statusSig = statusStore((st) => statusChipSig(st.byId, chipCards))
   const statusFacts = useMemo(() => parseStatusChipSig(statusSig), [statusSig])
   const statusCounts = useMemo(() => chipCounts(statusFacts), [statusFacts])
   const toggleStatusChip = (chip: StatusChip): void =>
@@ -596,7 +664,11 @@ export const KanbanView = memo(function KanbanView({
         if (columnId !== null) commit(moveColumn(board, drag.id, columnId))
         // a column dropped on Ungrouped is a no-op — Ungrouped is always first
       } else if (isProviderDrag(drag)) requestGitHubMove(drag.issue, columnId)
-      else commit(assignNode(board, drag.id, columnId, AT_COLUMN_END))
+      else {
+        // Dragging one of several selected cards carries the whole selection (lib/cardSelection).
+        const moving = dragGroup(selectedRef.current.order, selectedRef.current.ids, drag.id)
+        commit(assignNodes(board, moving, columnId, AT_COLUMN_END))
+      }
     },
     [board, commit, requestGitHubMove]
   )
@@ -620,7 +692,10 @@ export const KanbanView = memo(function KanbanView({
         const i = ids.indexOf(targetNodeId)
         beforeId = i >= 0 && i + 1 < ids.length ? ids[i + 1] : AT_COLUMN_END
       }
-      commit(assignNode(board, drag.id, columnId, beforeId))
+      // A selection drag lands the whole group at the drop line (an anchor that is itself moving
+      // resolves to the next card that stays — `assignNodes`).
+      const moving = dragGroup(selectedRef.current.order, selectedRef.current.ids, drag.id)
+      commit(assignNodes(board, moving, columnId, beforeId))
     },
     [board, commit, requestGitHubMove, sessionIds]
   )
@@ -766,6 +841,16 @@ export const KanbanView = memo(function KanbanView({
       ...shownColumns.map((col) => (columnCards.byColumn.get(col.id) ?? NO_CARDS).map((c) => c.id))
     ]
   }, [columnCards, shownColumns, ungroupedShown, source])
+  // Multi-select over the same order the keys walk: ⌘/Ctrl-click, Shift-click, then one bar for
+  // the lot. GitHub cards are not in it — their column is the provider's, and deleting one is not
+  // a board action.
+  const boardOrder = useMemo(() => navColumns.flat(), [navColumns])
+  const selection = useCardSelection(boardOrder)
+  const selectedInOrder = useMemo(() => inBoardOrder(boardOrder, selection.ids), [boardOrder, selection.ids])
+  selectedRef.current = { ids: selection.ids, order: boardOrder }
+  const clearSelection = selection.clear
+  // Another project's board is another set of cards: never carry a selection across the switch.
+  useEffect(() => clearSelection(), [projectId, clearSelection])
   const boardKeyRef = useRef<(action: BoardKeyAction) => boolean>(() => false)
   boardKeyRef.current = (action) => {
     const active = document.activeElement
@@ -901,6 +986,8 @@ export const KanbanView = memo(function KanbanView({
             meta={metaOf(s.id)}
             labels={labelsOf(s.id)}
             onOpen={setModalNodeId}
+            selected={selection.set.has(s.id)}
+            onSelectClick={selection.onSelectClick}
             onOpenIssue={handleOpenIssueRef}
             onContext={handleCardContext}
             onDragStart={handleCardDragStart}
@@ -911,6 +998,11 @@ export const KanbanView = memo(function KanbanView({
             team={teams?.get(s.id) ?? NO_STATIONS}
             onTravel={onOpenNode}
             columnCategory={category}
+            ports={cardPorts}
+            onOpenPort={openPort}
+            onRunQueued={onRunQueued}
+            statusStore={statusStore}
+            relayProject={relayProject}
           />
         ))
       })
@@ -982,34 +1074,39 @@ export const KanbanView = memo(function KanbanView({
     return lanes
   }
 
-  // Right-click menu for a card: open on canvas, move to another column, delete.
+  // Right-click menu for a card — the one list both boards share (cardMenu.tsx).
   const cardMenuItems = (nodeId: string): MenuItem[] => {
-    const curColId = columnForNode(board, nodeId)?.id ?? null
-    const moveTargets: MenuItem[] = [
-      ...(curColId !== null
-        ? [{ label: 'Ungrouped', onClick: () => commit(assignNode(board, nodeId, null, null)) }]
-        : []),
-      ...board.columns
-        .filter((c) => c.id !== curColId)
-        .map((c) => ({
-          label: c.title,
-          onClick: () => commit(assignNode(board, nodeId, c.id, null))
-        }))
-    ]
-    return [
-      { label: 'Open card', icon: <IconExternal />, onClick: () => setModalNodeId(nodeId) },
-      { label: 'Open on canvas', icon: <IconExternal />, onClick: () => onOpenNode(nodeId) },
-      ...(moveTargets.length
-        ? ([{ type: 'submenu', label: 'Move to', icon: <IconSwitch />, children: moveTargets }] as MenuItem[])
-        : []),
-      ...(accountMenuItems?.(nodeId) ?? []),
-      { type: 'separator' },
-      { label: 'Delete', icon: <IconTrash />, danger: true, onClick: () => onDeleteNode(nodeId) }
-    ]
+    const card = byId.get(nodeId)
+    if (!card) return []
+    // A card that is part of a multi-card selection speaks for all of them. A card OUTSIDE the
+    // selection keeps its own menu (and the selection): its rows name that one card.
+    if (selectedInOrder.length > 1 && selection.set.has(nodeId)) {
+      return buildBulkCardMenuItems({
+        ids: selectedInOrder,
+        board,
+        commit,
+        clear: selection.clear,
+        remove: onDeleteNodes
+      })
+    }
+    return buildCardMenuItems({
+      card,
+      board,
+      hidden: useSettings.getState().settings.hiddenNodeMenuItems,
+      commit,
+      openCard,
+      openOnCanvas: onOpenNode,
+      rename: onRenameNode,
+      aiName: onAiName,
+      nodeActions: nodeActionItems,
+      remove: onDeleteNode,
+      select: { selected: selection.set.has(nodeId), toggle: selection.toggle }
+    })
   }
 
   return (
     <div className="kanban-overlay" style={boardStyle}>
+      {boardStyle && <AerialWallpaper board />}
       {/* Title strip: names the board's project AND pushes the columns below the top-right
           controls cluster, so column headers never sit under its icons. */}
       <div className="kanban-header">
@@ -1199,6 +1296,14 @@ export const KanbanView = memo(function KanbanView({
           </button>
         </div>
       </div>
+      {selectedInOrder.length > 0 && (
+        <CardSelectionBar
+          count={selectedInOrder.length}
+          moveTargets={bulkMoveTargets(board, selectedInOrder, commit)}
+          onDelete={onDeleteNodes ? () => onDeleteNodes(selectedInOrder) : undefined}
+          onClear={selection.clear}
+        />
+      )}
       {cardMenu && byId.has(cardMenu.nodeId) && (
         <ContextMenu
           x={cardMenu.x}
@@ -1238,13 +1343,20 @@ export const KanbanView = memo(function KanbanView({
         />
       )}
       {modalNodeId && byId.has(modalNodeId) && (
+        // The board renders under App's LOCAL provider, outside Canvas's node subtree: the modal
+        // runs under ITS project's session, so a team tab's terminal attaches to the host's core.
+        <ProjectSessionScope projectId={projectId}>
         <CardModal
+          projectName={projectName}
+          projectColor={projectColor}
           session={byId.get(modalNodeId)!}
+          projectId={projectId}
           mentionables={mentionables}
           columnTitle={columnForNode(board, modalNodeId)?.title ?? null}
           board={board}
           onChangeBoard={commit}
           onClose={() => setModalNodeId(null)}
+          initialView={mdOpenFor === modalNodeId ? 'md' : undefined}
           portsProjectId={projectId}
           onOpenCanvas={() => {
             setModalNodeId(null)
@@ -1254,6 +1366,11 @@ export const KanbanView = memo(function KanbanView({
           onEditSticky={(t) => onEditSticky(modalNodeId, t)}
           onBrowserNav={(patch) => onBrowserNav(modalNodeId, patch)}
           onSetIcon={(icon) => onSetIcon(modalNodeId, icon)}
+          onSetColor={onSetColor ? (color) => onSetColor(modalNodeId, color) : undefined}
+          sessionActions={sessionActionItems ? () => sessionActionItems(modalNodeId) : undefined}
+          onRunQueued={onRunQueued ? () => onRunQueued(modalNodeId) : undefined}
+          onDelete={() => onDeleteNode(modalNodeId)}
+          onAiName={onAiName ? () => onAiName(modalNodeId) : undefined}
           onOpenIssue={(ref) => {
             // The issue summary is its own modal: close the card, then ask for the issue (the same
             // request the session card's `#N` makes — summary if the lane has it, else GitHub).
@@ -1266,6 +1383,7 @@ export const KanbanView = memo(function KanbanView({
             onOpenNode(nodeId)
           }}
         />
+        </ProjectSessionScope>
       )}
       {modalIssue && (
         <GitHubIssueSummaryModal

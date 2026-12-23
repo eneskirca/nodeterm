@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   buildSessionList,
   buildStatusList,
   groupCollapseKey,
   groupSessionCount,
   groupSessionRows,
+  groupSignalCounts,
   isGroupCollapsed,
   liveCollapseKeys,
   projectCollapseKey,
@@ -15,20 +16,81 @@ import {
   type GroupBucket,
   type SessionNodeInput,
   type SessionRowVM,
+  type SignalCounts,
   type StatusSection
 } from '../lib/sessionList'
 import { sidebarEmptyState, sidebarFilterKeyAction } from '../lib/sidebarFilter'
 import { SessionRow } from './SessionRow'
+import { SubagentRows } from './SubagentRows'
 import { ProjectGlyph } from './ProjectGlyph'
 import { ClosedHistorySection } from './ClosedHistorySection'
 import { IconBellFilled, IconCircleCheck, IconClose, IconPin } from './icons'
 import { useProjects } from '../state/projects'
 import { useSettings } from '../state/settings'
-import { useAgentStatus } from '../state/agentStatus'
+import { useAgentStatusLookup } from '../session/agent-status-lookup'
+import { isRemoteProjectId } from '../session/session'
 import { useSessionNaming } from '../state/sessionNaming'
 import { ProjectBranch } from './ProjectBranch'
+import { useDragAutoScroll } from '../lib/dragAutoScroll'
 
 const HISTORY_COLLAPSE_KEY = 'history'
+
+/**
+ * Titles per scope. Spelled out rather than composed from a fragment: the group's `working` badge
+ * answers a different question from the project's ("is this delegated task still moving?"), and a
+ * concatenated suffix would bury that difference.
+ */
+const SIGNAL_TITLES = {
+  project: {
+    attention: 'Sessions that need you',
+    unread: 'Finished — new for you',
+    working: 'Sessions running right now'
+  },
+  group: {
+    attention: 'Sessions in this group that need you',
+    unread: 'Finished in this group — new for you',
+    working: 'CLIs running in this group right now'
+  }
+} as const
+
+/**
+ * The three header badges, rendered identically for a project and for a canvas frame. ONE
+ * component on purpose: the project header and the frame headers below it are read as one column,
+ * so a badge that means "running" in one row and something subtly else in the next is worse than
+ * no badge at all. A zero count renders nothing (that is the badges' whole grammar) — which is
+ * also why the ABSENCE of the working badge is what says "this group is waiting for you".
+ */
+function SignalBadges({
+  counts,
+  scope
+}: {
+  counts: SignalCounts
+  scope: 'project' | 'group'
+}): JSX.Element {
+  const titles = SIGNAL_TITLES[scope]
+  return (
+    <>
+      {counts.attention > 0 && (
+        <span className="ss-group__sig ss-group__sig--attention" title={titles.attention}>
+          <IconBellFilled />
+          {counts.attention}
+        </span>
+      )}
+      {counts.unread > 0 && (
+        <span className="ss-group__sig ss-group__sig--unread" title={titles.unread}>
+          <IconCircleCheck />
+          {counts.unread}
+        </span>
+      )}
+      {counts.working > 0 && (
+        <span className="ss-group__sig ss-group__sig--working" title={titles.working}>
+          <span className="ss-group__sig-spin" />
+          {counts.working}
+        </span>
+      )}
+    </>
+  )
+}
 
 export interface SessionsSidebarProps {
   open: boolean
@@ -85,7 +147,10 @@ export function SessionsSidebar(props: SessionsSidebarProps): JSX.Element | null
   // Closed projects are hidden from the tab bar; hide them from the sidebar too.
   const projects = useMemo(() => allProjects.filter((p) => !p.closed), [allProjects])
   const activeProjectId = useProjects((s) => s.activeProjectId)
-  const statusById = useAgentStatus((s) => s.byId)
+  // Each row's status is read through ITS project's session store (a team tab's agents live in its
+  // relay session's store, and share node ids with the handed-off SSH project it serves).
+  const projectIds = useMemo(() => projects.map((p) => p.id), [projects])
+  const statusFor = useAgentStatusLookup(projectIds)
   const namingById = useSessionNaming((s) => s.byId)
 
   const [filter, setFilter] = useState('')
@@ -104,6 +169,11 @@ export function SessionsSidebar(props: SessionsSidebarProps): JSX.Element | null
   // before ('' = end of the list). Distinct from the session drag above — one at a time.
   const [dragProj, setDragProj] = useState<string | null>(null)
   const [dropProj, setDropProj] = useState<string | null>(null)
+  // The body scrolls itself while a project or session is dragged near (or past) its top/bottom.
+  const bodyRef = useRef<HTMLDivElement>(null)
+  // Gated on `open` too: closing the sidebar mid-drag removes the body without unmounting this
+  // component, and the detached drag source's dragend may never reach the window.
+  useDragAutoScroll(bodyRef, 'y', open && (dragProj !== null || drag !== null))
   // Inline group rename: the group node id being edited + its draft title.
   const [editGroup, setEditGroup] = useState<{ id: string; draft: string } | null>(null)
 
@@ -120,17 +190,17 @@ export function SessionsSidebar(props: SessionsSidebarProps): JSX.Element | null
   // case), and the O(projects × nodes) rebuild re-ran on every agent hook event otherwise.
   const groups = useMemo(
     () =>
-      open ? buildSessionList(projects, liveActiveNodes, activeProjectId, statusById, filter) : [],
-    [open, projects, liveActiveNodes, activeProjectId, statusById, filter]
+      open ? buildSessionList(projects, liveActiveNodes, activeProjectId, statusFor, filter) : [],
+    [open, projects, liveActiveNodes, activeProjectId, statusFor, filter]
   )
   // Status-grouped sections (only computed in status mode — flattens all projects' sessions by
   // live agent status so attention floats to the top). Same inputs as `groups`.
   const statusSections = useMemo(
     () =>
       open && grouping === 'status'
-        ? buildStatusList(projects, liveActiveNodes, activeProjectId, statusById, filter)
+        ? buildStatusList(projects, liveActiveNodes, activeProjectId, statusFor, filter)
         : [],
-    [open, grouping, projects, liveActiveNodes, activeProjectId, statusById, filter]
+    [open, grouping, projects, liveActiveNodes, activeProjectId, statusFor, filter]
   )
   /**
    * The list came back with nothing in it — in EITHER grouping mode. "Nothing here" and "nothing
@@ -256,6 +326,10 @@ export function SessionsSidebar(props: SessionsSidebarProps): JSX.Element | null
             setDropKey(null)
           }}
         />
+        {/* The node's subagents, the same cards the canvas draws for it (nothing for a node with
+            none). Never for a relay / team tab's node: its subagents are the host's, and the
+            local card store does not describe them. */}
+        {!isRemoteProjectId(projectId) && <SubagentRows parentNodeId={row.id} />}
       </div>
     )
   }
@@ -361,7 +435,12 @@ export function SessionsSidebar(props: SessionsSidebarProps): JSX.Element | null
               {bucket.title}
             </span>
           )}
-          <span className="ss-group__count">{groupSessionCount(bucket)}</span>
+          {/* Badges + count are one right-aligned tail: the name is `flex: 0 1 auto` and the
+              tail must not be split across the free space between them. */}
+          <span className="ss-subgroup__tail">
+            <SignalBadges counts={groupSignalCounts(bucket)} scope="group" />
+            <span className="ss-group__count">{groupSessionCount(bucket)}</span>
+          </span>
           {members.length > 0 && (
             <button
               className="ss-subgroup__ai"
@@ -444,6 +523,7 @@ export function SessionsSidebar(props: SessionsSidebarProps): JSX.Element | null
         onDragEnd={() => {}}
         stateAgeLabel={sessionStateAgeLabel(row.statusUpdatedAt, statusNow, row.statusClock)}
       />
+      {!isRemoteProjectId(row.projectId!) && <SubagentRows parentNodeId={row.id} />}
     </div>
   )
 
@@ -523,6 +603,7 @@ export function SessionsSidebar(props: SessionsSidebarProps): JSX.Element | null
 
       <div
         className="sessions-sidebar__body"
+        ref={bodyRef}
         // The body's empty space is the project drag's "drop at the end" zone (headers
         // stopPropagation their own drops).
         onDragOver={(e) => {
@@ -635,24 +716,7 @@ export function SessionsSidebar(props: SessionsSidebarProps): JSX.Element | null
                 />
                 <span className="ss-group__name" title={g.projectName}>{g.projectName}</span>
                 <ProjectBranch project={projects.find((p) => p.id === g.projectId)!} />
-                {signals.attention > 0 && (
-                  <span className="ss-group__sig ss-group__sig--attention" title="Sessions that need you">
-                    <IconBellFilled />
-                    {signals.attention}
-                  </span>
-                )}
-                {signals.unread > 0 && (
-                  <span className="ss-group__sig ss-group__sig--unread" title="Finished — new for you">
-                    <IconCircleCheck />
-                    {signals.unread}
-                  </span>
-                )}
-                {signals.working > 0 && (
-                  <span className="ss-group__sig ss-group__sig--working" title="Sessions running right now">
-                    <span className="ss-group__sig-spin" />
-                    {signals.working}
-                  </span>
-                )}
+                <SignalBadges counts={signals} scope="project" />
                 <span className="ss-group__count">{projectCount(g)}</span>
                 <button
                   className="ss-group__add"

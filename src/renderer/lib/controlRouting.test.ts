@@ -239,13 +239,13 @@ describe('sourceIsControlCapable', () => {
   })
 
   it('accepts every canvas-control-capable agent', () => {
-    for (const id of ['claude', 'codex', 'gemini', 'opencode', 'grok']) {
+    for (const id of ['claude', 'codex', 'gemini', 'opencode', 'grok', 'cursor', 'antigravity']) {
       expect(sourceIsControlCapable(id)).toBe(true)
     }
   })
 
   it('rejects an agent that never gets NODETERM_CANVAS_CONTROL', () => {
-    expect(sourceIsControlCapable('cursor')).toBe(false)
+    expect(sourceIsControlCapable('custom:unbased')).toBe(false)
   })
 })
 
@@ -322,7 +322,7 @@ describe('answerBrowserResolve — the renderer answers ONLY what it alone knows
   })
 
   it('a non-control-capable source is reported as such (main turns it into the refusal)', () => {
-    const p = proj({ nodes: [{ id: 'x-1', agentId: 'cursor' }], agentBrowserControl: true, capabilityAck: { agentBrowserControl: 'kept' } })
+    const p = proj({ nodes: [{ id: 'x-1', agentId: 'custom:unbased' }], agentBrowserControl: true, capabilityAck: { agentBrowserControl: 'kept' } })
     expect(answerBrowserResolve(p, 'x-1')).toMatchObject({ ok: true, sourceControlCapable: false })
   })
 })
@@ -350,6 +350,48 @@ describe('storedNodeListing', () => {
     expect(rows[0]).toMatchObject({ issue: 'o/r#7' })
     expect(rows[1]).not.toHaveProperty('issue')
     expect(controlListingText(rows)).toBe('term-1 [terminal] Claude — issue o/r#7\nterm-2 [terminal] Hostile')
+  })
+})
+
+// Issue #1288: `list` reads the geometry back, so a script can copy a size the user set by hand and
+// check what `resize` / `place` did. JSON rows ALWAYS carry it; the text form only behind the flag.
+describe('storedNodeListing — geometry', () => {
+  const stored = [
+    { id: 'g', kind: 'group', title: 'Team', position: { x: 1000, y: 500 }, size: { width: 800, height: 600 } },
+    { id: 'a', kind: 'terminal', title: 'A', parentId: 'g', position: { x: 28, y: 62.4 }, size: { width: 540, height: 480 } },
+    { id: 'b', kind: 'terminal', title: 'B', collapsed: true, position: { x: -10, y: 0 }, size: { width: 600, height: 400 } }
+  ]
+
+  it('every row carries x, y (canvas space), width, height and its parent — no flag needed', () => {
+    const rows = storedNodeListing(stored)
+    expect(rows[0]).toMatchObject({ x: 1000, y: 500, width: 800, height: 600, parent: null })
+    // Root space: the frame's origin is added in, and values are whole px.
+    expect(rows[1]).toMatchObject({ x: 1028, y: 562, width: 540, height: 480, parent: 'g' })
+    // A collapsed node occupies its header bar, and says what it opens to.
+    expect(rows[2]).toMatchObject({ x: -10, y: 0, width: 600, height: 40, collapsed: true, expandedHeight: 400 })
+  })
+
+  it('a precomputed (live, measured) geometry wins over the persisted fields', () => {
+    const [row] = storedNodeListing([
+      { ...stored[1], parentId: undefined, geometry: { x: 1, y: 2, width: 3, height: 4, parent: null } }
+    ])
+    expect(row).toMatchObject({ x: 1, y: 2, width: 3, height: 4, parent: null })
+  })
+
+  it('the text form stays one short line by default, and shows geometry only when asked', () => {
+    const rows = storedNodeListing(stored)
+    expect(controlListingText(rows)).toBe('g [group] Team\na [terminal] A\nb [terminal] B')
+    expect(controlListingText(rows, { geometry: true })).toBe(
+      'g [group] Team @ 1000,500 800×600\n' +
+        'a [terminal] A @ 1028,562 540×480 in g\n' +
+        'b [terminal] B @ -10,0 600×40 collapsed (expands to 400)'
+    )
+  })
+
+  it('a row with no geometry to report renders as before, flag or not', () => {
+    const rows = storedNodeListing([{ id: 't', kind: 'terminal', title: 'T' }])
+    expect(rows[0]).not.toHaveProperty('x')
+    expect(controlListingText(rows, { geometry: true })).toBe('t [terminal] T')
   })
 })
 
@@ -393,24 +435,26 @@ describe('the off-screen disposition table (the verbs that used to travel)', () 
     }
   })
 
-  it('the structural verbs refuse, and each says WHY in its own words', () => {
+  it('the structural layout verbs are answered from the stored nodes (persisted sizes)', () => {
+    for (const v of ['group', 'ungroup', 'move', 'arrange', 'align']) {
+      expect(offScreenDisposition(v), v).toEqual({ kind: 'stored-node' })
+    }
+  })
+
+  it('the verbs that still refuse each say WHY in their own words', () => {
     // A refusal an agent can act on beats hijacking the human's screen. The reasons are per verb
-    // because the caller's next move differs: an `arrange` can wait for the human, a `branch`
+    // because the caller's next move differs: a `verify` can wait for the human, a `branch`
     // cannot happen at all until that terminal is mounted.
     const why = (v: string) => {
       const d = offScreenDisposition(v)
       expect(d.kind, v).toBe('refuse')
       return d.kind === 'refuse' ? d.why : ''
     }
-    expect(why('arrange')).toMatch(/measured/)
-    expect(why('group')).toMatch(/measured/)
     expect(why('branch')).toMatch(/parks the original/)
     expect(why('verify')).toMatch(/live canvas/)
+    expect(why('spawn-team')).toMatch(/live canvas/)
     expect(why('open-worktree')).toMatch(/worktree store/)
     expect(why('browser')).toMatch(/webview/)
-    // …and no two structural verbs share a copy-pasted sentence that names the wrong mechanism.
-    expect(why('move')).toContain('reparenting')
-    expect(why('align')).toContain('aligning')
   })
 
   it('an unknown verb refuses — the fail-closed direction', () => {
@@ -435,9 +479,9 @@ describe('the off-screen disposition table (the verbs that used to travel)', () 
   })
 
   it('the refusal sentence names the project, the reason and the fact that nothing happened', () => {
-    const msg = offScreenRefusal('group', 'web-app')
-    expect(msg.startsWith('group: project "web-app" is not on screen')).toBe(true)
-    expect(msg).toContain('measured node sizes')
+    const msg = offScreenRefusal('branch', 'web-app')
+    expect(msg.startsWith('branch: project "web-app" is not on screen')).toBe(true)
+    expect(msg).toContain('parks the original session')
     expect(msg).toContain('Open that project and run this again')
     expect(msg).toContain('nothing was changed')
   })
@@ -477,14 +521,14 @@ it('lists held, failed and unconfirmed launches without claiming an agent is hea
     failed: { kind: 'failed', attempts: 5, at: 1 },
     stalled: { kind: 'stalled', since: 1 }
   })
-  expect(rows.map((r) => r.launchState)).toEqual(['queued', 'failed', 'stalled', 'dropped', 'unconfirmed', undefined, undefined])
+  expect(rows.map((r) => r.launchState)).toEqual(['queued', 'failed', 'stalled', 'dropped', 'unconfirmed', 'idle', undefined])
   const text = controlListingText(rows)
   expect(text).toContain('queued [terminal]  — QUEUED')
   expect(text).toContain('failed [terminal]  — LAUNCH FAILED')
   expect(text).toContain('stalled [terminal]  — QUEUED (terminal not ready)')
   expect(text).toContain('dead [terminal]  — DROPPED')
   expect(text).toContain('unknown [terminal]  — AGENT STATUS UNCONFIRMED')
-  expect(text).toContain('errored [terminal]  — LAST TURN ERRORED')
+  expect(text).toContain('errored [terminal]  — IDLE — LAST TURN ERRORED')
   expect(text).not.toContain('RUNNING')
 })
 
@@ -549,7 +593,7 @@ it('lists every station’s own report, and where a success wait stands (--after
   expect(byId.go.launchState).toBe('blocked-failure')
   expect(byId.lint.outcome).toBe('failed')
   const text = controlListingText(rows)
-  expect(text).toContain('lint [terminal] Linter — REPORTED FAILURE ("eslint red")')
+  expect(text).toContain('lint [terminal] Linter — IDLE — REPORTED FAILURE ("eslint red")')
   expect(text).toContain(
     'rev [terminal] Reviewer — WAITING FOR SUCCESS — needs success from: build "Builder" (no outcome reported yet)'
   )
@@ -565,7 +609,7 @@ it('lists every station’s own report, and where a success wait stands (--after
   const r2 = Object.fromEntries(after.map((r) => [r.id, r]))
   expect(r2.rev.launchState).toBe('queued')
   expect(r2.rev.successWait).toBeUndefined()
-  expect(controlListingText(after)).toContain('build [terminal] Builder — REPORTED SUCCESS')
+  expect(controlListingText(after)).toContain('build [terminal] Builder — IDLE — REPORTED SUCCESS')
 })
 
 it('a report made before queued new work is listed as not counting, and the wait keeps waiting', () => {
@@ -580,7 +624,7 @@ it('a report made before queued new work is listed as not counting, and the wait
     { build: { nodeId: 'build', outcome: 'succeeded', at: 1, workPending: true } }
   )
   const text = controlListingText(rows)
-  expect(text).toContain('build [terminal] Builder — REPORTED SUCCESS (before new work queued for it; not counted until it reports again)')
+  expect(text).toContain('build [terminal] Builder — IDLE — REPORTED SUCCESS (before new work queued for it; not counted until it reports again)')
   expect(text).toContain('rev [terminal] Reviewer — WAITING FOR SUCCESS — needs success from: build "Builder" (new work is queued for it; waiting for its next report)')
 })
 
@@ -595,4 +639,31 @@ it('a hostile success hold in a stored project neither throws nor reads as met',
     5
   )
   expect(rows.map((r) => r.launchState)).toEqual(['success-expired', 'success-expired'])
+})
+
+it('names every agent row\'s state, so a station waiting on a person does not read as finished', () => {
+  const rows = storedNodeListing(
+    [
+      { id: 'idle', agentId: 'claude' },
+      { id: 'asks', agentId: 'claude' },
+      { id: 'gated', agentId: 'codex' },
+      { id: 'busy', agentId: 'claude' },
+      { id: 'shell' }
+    ],
+    {
+      idle: { state: 'done' },
+      asks: { state: 'waiting' },
+      gated: { state: 'blocked' },
+      busy: { state: 'working' },
+      shell: { state: 'done' }
+    }
+  )
+  expect(rows.map((r) => r.launchState)).toEqual(['idle', 'needs-you', 'needs-you', 'working', undefined])
+  expect(controlListingText(rows).split('\n')).toEqual([
+    'idle [terminal]  — IDLE',
+    'asks [terminal]  — NEEDS YOU',
+    'gated [terminal]  — NEEDS YOU',
+    'busy [terminal]  — WORKING',
+    'shell [terminal] '
+  ])
 })

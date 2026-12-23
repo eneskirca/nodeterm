@@ -3,6 +3,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAgentStatus } from '../state/agentStatus'
+import { useChatDraft } from '../state/chatDraft'
 import { useContextWindow } from '../state/contextWindow'
 import { deliverToComposer } from '../lib/chatComposerDictation'
 import { COMPOSER_EFFORT_MIN_WIDTH, COMPOSER_MODEL_MIN_WIDTH } from '../lib/chatComposer'
@@ -16,15 +17,17 @@ import { COMPOSER_EFFORT_MIN_WIDTH, COMPOSER_MODEL_MIN_WIDTH } from '../lib/chat
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
-const { sendText, session } = vi.hoisted(() => {
+// `sendText` types the picker commands (`/model`, `/effort`); a message goes through `sendChatPrompt`.
+const { sendText, sendChatPrompt, session } = vi.hoisted(() => {
   const sendText = vi.fn((_id: string, _text: string): Promise<boolean | 'pasted-not-submitted'> => Promise.resolve(true))
+  const sendChatPrompt = vi.fn(async (_id: string, _text: string, _agent: string) => true as const)
   const session = {
     api: {
       chat: { readTranscript: async () => ({ messages: [], found: true }) },
-      pty: { sendText }
+      pty: { sendText, sendChatPrompt, paneOwner: async () => ({ panePid: 1, tty: '/dev/ttys001', command: 'claude', argv: ['claude'], pids: [2] }) }
     }
   }
-  return { sendText, session }
+  return { sendText, sendChatPrompt, session }
 })
 vi.mock('../session/session', () => ({ useSession: () => session }))
 
@@ -88,8 +91,11 @@ const flush = () => act(async () => {
 })
 
 beforeEach(() => {
+  // Drafts outlive a panel (state/chatDraft.ts); one test's text must not reach the next.
+  useChatDraft.setState({ drafts: {} })
   sendText.mockReset()
   sendText.mockResolvedValue(true)
+  sendChatPrompt.mockClear()
   // Production's own escaper (the one `droppedPaths` applies), not a re-implementation of it.
   pathsForFiles = vi.fn(async (files: File[]) => files.map((f) => escapeDroppedPath(`/tmp/${f.name}`)))
   onShowTerminal = vi.fn()
@@ -134,6 +140,7 @@ describe('composer attach ("+", paste, drop)', () => {
     expect(textarea().value).toBe('look at /tmp/shot\\ 1.png ')
     // Attaching never sends: the user decides when.
     expect(sendText).not.toHaveBeenCalled()
+    expect(sendChatPrompt).not.toHaveBeenCalled()
   })
 
   it('a pasted file (a screenshot) becomes a path in the draft, not raw text', async () => {
@@ -259,6 +266,7 @@ describe('composer mic', () => {
     expect(delivered).toBe(true)
     expect(textarea().value).toBe('please fix the tests')
     expect(sendText).not.toHaveBeenCalled()
+    expect(sendChatPrompt).not.toHaveBeenCalled()
   })
 })
 
@@ -405,7 +413,7 @@ describe('model / effort labels', () => {
       textarea().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
     })
     await flush()
-    expect(sendText).toHaveBeenCalledWith(NODE, 'go')
+    expect(sendChatPrompt).toHaveBeenCalledWith(NODE, 'go', 'claude')
     expect(modelBtn()!.disabled).toBe(true)
     expect(effortBtn()!.disabled).toBe(true)
     // The real state speaks (the turn ran and finished): the labels come back.

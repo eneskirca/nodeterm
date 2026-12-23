@@ -21,11 +21,12 @@
 //    only a successful mint or start() resets the count — a transient failure in between does not,
 //    or a backend refusing every proof behind a flaky challenge would retry forever. Both refusals
 //    are logged with their kind (warn, then error), so an operator can tell the two apart;
-//  - while a backoff timer is armed it owns the next mint: nothing else may mint early.
+//  - while a backoff timer is armed it owns the next mint: nothing else may mint early;
 // Everything the injected deps can throw is caught: a scheduler that swallowed an exception would sit
 // in 'running' with no listener and no timer, i.e. hosting silently dead until a restart.
 import type { MintResult } from './host-token'
 import { POP_REFUSED_MESSAGE, type PopRefusal } from './relay-pop'
+import { errorText } from '../../shared/error-text'
 export type { MintResult } from './host-token'
 
 const REFRESH_LEAD_MS = 30_000
@@ -77,7 +78,6 @@ interface Entry {
 }
 
 const clampDelay = (ms: number): number => Math.min(MAX_DELAY_MS, ms)
-const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err))
 
 export function createHostedScheduler(deps: SchedulerDeps, now: () => number) {
   let state: SchedulerStatus['state'] = 'stopped'

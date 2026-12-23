@@ -35,6 +35,34 @@ describe('subagent reload memory', () => {
     replay.record(start, 500)
     expect(replay.snapshot(499)).toEqual([])
   })
+  it('keeps a long-running start while its transcript streams, and expires it after the window of silence', () => {
+    // WORKING_STALE_MS is "this long without a sign of life": counted from the start alone, a
+    // subagent running longer than the window was dropped here, so a renderer reload lost its card.
+    const replay = new SubagentReplay()
+    replay.record(start, 100)
+    replay.touch('child', 100 + WORKING_STALE_MS * 2)
+    expect(replay.snapshot(100 + WORKING_STALE_MS * 2 + 60_000)).toEqual([
+      { ...start, subagentType: undefined, subagentStartedAt: 100, subagentLastActivityAt: 100 + WORKING_STALE_MS * 2 }
+    ])
+    expect(replay.snapshot(100 + WORKING_STALE_MS * 3 + 1)).toEqual([])
+  })
+  it('an activity time left in the future by a clock step back is clamped, so the start still expires', () => {
+    const replay = new SubagentReplay()
+    replay.record(start, 100)
+    replay.touch('child', 10_000_000) // stamped before the clock stepped back
+    expect(replay.snapshot(200)).toHaveLength(1) // clamped to now, the window restarts once
+    expect(replay.snapshot(200 + WORKING_STALE_MS)).toEqual([])
+  })
+  it('touch ignores unknown ids and never resurrects an ended start', () => {
+    const replay = new SubagentReplay()
+    replay.touch('child', 100)
+    replay.record(start, 200)
+    replay.record({ ...start, kind: 'subagent-end' }, 300)
+    replay.touch('child', 400)
+    expect(replay.snapshot(400)).toEqual([])
+    replay.record(start, 500)
+    expect(replay.snapshot(500 + WORKING_STALE_MS)).toEqual([])
+  })
   it('the shared mirror path records starts and synthetic ends; node deletion clears replay', () => {
     recordAgentEvent(start)
     expect(subagentReplay.snapshot()).toHaveLength(1)
@@ -51,6 +79,26 @@ describe('Claude native subagents (core/claude-subagent-lifecycle.ts)', () => {
     replay.record({ ...start, toolUseId: 'toolu_1' }, 100)
     replay.record({ ...start, toolUseId: 'a1', supersedes: 'toolu_1' }, 150)
     expect(replay.snapshot(200).map((e) => [e.toolUseId, e.subagentStartedAt])).toEqual([['a1', 100]])
+  })
+  it('a supersede moves the replaced card\'s last activity to the new key and drops the old entry', () => {
+    const replay = new SubagentReplay()
+    replay.record({ ...start, toolUseId: 'toolu_1' }, 100)
+    replay.touch('toolu_1', 140)
+    replay.record({ ...start, toolUseId: 'a1', supersedes: 'toolu_1' }, 150)
+    expect(replay.snapshot(200)).toEqual([expect.objectContaining({ toolUseId: 'a1', subagentLastActivityAt: 140 })])
+    // A later start that reuses the old key must not inherit the orphaned activity time.
+    replay.record({ ...start, toolUseId: 'toolu_1' }, 300)
+    const reused = replay.snapshot(300).find((e) => e.toolUseId === 'toolu_1')
+    expect(reused?.subagentLastActivityAt).toBeUndefined()
+  })
+  it('a replayed start keeps which signal drew it, so a reloaded native card stays native', () => {
+    const replay = new SubagentReplay()
+    replay.record({ ...start, toolUseId: 'toolu_1', subagentSignal: 'tool' }, 100)
+    replay.record({ ...start, toolUseId: 'a1', subagentSignal: 'native', supersedes: 'toolu_1' }, 150)
+    replay.record({ ...start, agentId: 'grok', toolUseId: 'g1' }, 160)
+    const snap = replay.snapshot(200)
+    expect(snap.find((e) => e.toolUseId === 'a1')).toMatchObject({ subagentSignal: 'native', agentId: 'claude' })
+    expect(snap.find((e) => e.toolUseId === 'g1')).not.toHaveProperty('subagentSignal')
   })
   it('a repeated start of a running card corrects its label and keeps its start time', () => {
     const replay = new SubagentReplay()

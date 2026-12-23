@@ -58,6 +58,7 @@ import {
 } from '../../shared/board-comment'
 import {
   DeliveryQueue,
+  QUEUE_PERSIST_TTL_MAX,
   type DeliveryQueueDeps,
   type PersistedQueueEntry,
   type QueuedDeliveryRequest
@@ -120,9 +121,29 @@ export interface MessagingStoredNode {
  * Every side effect and every store read, injected — same reasoning as `DeliveryDeps`: the suite
  * tests the SERVICE (scope→switch→flow→deps→reply) without a pty, a workspace file or a window.
  */
+/**
+ * The pane-identity half of `AgentMessagingDeps`, bound to the PtyManager that owns the panes: the
+ * owner read AND the budget that read gets, as one unit. Both shells spread this rather than each
+ * wiring the two methods by hand — `paneProbeTimeoutMs` is optional, so a shell that forwarded the
+ * read but not its budget would typecheck, pass every other test, and quietly put every Windows
+ * target back behind the 2 s bound that refuses it as `targetPaneUnreadable`.
+ */
+export function ptyPaneProbeDeps(pty: {
+  paneOwner(nodeId: string): Promise<PaneOwner | null>
+  paneProbeTimeoutMs(nodeId: string): number
+}): Pick<AgentMessagingDeps, 'paneOwner' | 'paneProbeTimeoutMs'> {
+  return {
+    paneOwner: (nodeId) => pty.paneOwner(nodeId),
+    paneProbeTimeoutMs: (nodeId) => pty.paneProbeTimeoutMs(nodeId)
+  }
+}
+
 export interface AgentMessagingDeps {
   paneOwner(nodeId: string): Promise<PaneOwner | null>
-  sendEnvelope(nodeId: string, envelope: string, expected?: PaneOwner): Promise<boolean>
+  /** Per-target pane-read budget; see `DeliveryDeps.paneProbeTimeoutMs`. Optional — absent keeps
+   *  the 2s default for every target, i.e. exactly the pre-existing behaviour. */
+  paneProbeTimeoutMs?(nodeId: string): number
+  sendEnvelope(nodeId: string, envelope: string, expected?: PaneOwner): Promise<boolean | 'dialog'>
   envelopePasteReady?(nodeId: string): Promise<boolean>
   /**
    * Does a session exist for this node at all — attached in this process OR held by a backend
@@ -153,6 +174,16 @@ export interface AgentMessagingDeps {
    * refuse `unproven-target-owner`.
    */
   paneOwnerProject(nodeId: string): string | undefined
+  /**
+   * Does THIS machine hold an undelivered launch for `nodeId` in `projectId` (`pendingLaunch`, the
+   * machine-local exec overlay — never the git-shared file)? A node opened into a project that is
+   * not on screen without `--run-now` is written with its launch held until that project is shown,
+   * so for a while it has no pane at all. Paired with `hasLiveSession` = false, that is a target
+   * that has not STARTED yet, which the queue waits out (`targetNotStarted`) instead of refusing
+   * it as unproven: an ownership proof is only ever recorded by the spawn that has not happened.
+   * Optional; absent ⇒ such a target is refused `unproven-target-owner` as before.
+   */
+  heldLaunch?(projectId: string, nodeId: string): boolean
   /**
    * Optional shell-specific creator gate. Server Edition supplies its process-local caller→target
    * proof so message delivery cannot type into a session the caller did not spawn. Desktop omits
@@ -608,10 +639,12 @@ export function renderMessageOutcome(o: AgentMessageOutcome): AgentMessageReply 
       return {
         ok: false,
         error:
-          `targetPaneUnreadable: the target's pane could not be read in time (the ssh/tmux probe ` +
-          `failed or timed out) — this says nothing about what is running in it. On an SSH project ` +
-          `this usually means the host link is saturated or reconnecting; the message was refused ` +
-          `rather than sent blind. ${advice}`,
+          `targetPaneUnreadable: the target's pane could not be read — this says nothing about ` +
+          `what is running in it, and the message was refused rather than sent blind. On an SSH ` +
+          `project this usually means the host link is saturated or reconnecting. On Windows it ` +
+          `can also mean the session host predates the pane-identity verb (messageOwnerV1), in ` +
+          `which case it resolves when that process next restarts and retrying now will not help. ` +
+          `${advice}`,
         result: o
       }
     case 'targetNotAgentPane':
@@ -634,6 +667,15 @@ export function renderMessageOutcome(o: AgentMessageOutcome): AgentMessageReply 
       return {
         ok: false,
         error: `targetGone: no live session exists for the target node. ${advice}`,
+        result: o
+      }
+    case 'targetNotStarted':
+      return {
+        ok: false,
+        error:
+          'targetNotStarted: the target was opened with its launch held (its project is not on ' +
+          'screen) and has not started yet, so there is no session to deliver into. Start it with ' +
+          `\`run --node <id>\` (or open it with --run-now next time), then send again. ${advice}`,
         result: o
       }
     case 'notPermitted':
@@ -690,13 +732,16 @@ export async function runDelivery(
   // A shell with a creator ledger (the Server Edition) authorizes control by which AGENT spawned
   // the target. A person's board comment is no agent's, and that shell serves no board-comment
   // delivery at all — refused by edition rather than squeezed through a ledger it was not built for.
-  // A station notice asks the ledger the other way round (see `stationNotice` above).
+  // A station notice asks the ledger the other way round (see `stationNotice` above). So may a
+  // `reply` (#1357): a station answering the agent that opened it reaches no node the opener does
+  // not already control.
   if (!notPermitted && deps.callerOwnsTarget) {
     if (board) notPermitted = 'unsupported-edition'
     else if (
       !(stationNotice
         ? deps.callerOwnsTarget(req.targetNodeId, ident.sourceNodeId)
-        : deps.callerOwnsTarget(ident.sourceNodeId, req.targetNodeId))
+        : deps.callerOwnsTarget(ident.sourceNodeId, req.targetNodeId) ||
+          (req.verb === 'reply' && deps.callerOwnsTarget(req.targetNodeId, ident.sourceNodeId)))
     )
       notPermitted = 'caller-not-owner'
   }
@@ -709,8 +754,23 @@ export async function runDelivery(
     // store's `projectId` is only a cross-check. Unprovable — no ledger entry (restart / never
     // spawned here), or the ledger owner disagrees with the sole store claimant — fails closed.
     const owner = projectId ? deps.paneOwnerProject(req.targetNodeId) : undefined
-    if (!projectId || !owner || owner !== projectId) notPermitted = 'unproven-target-owner'
-    else if (!deps.messagingEnabled(owner)) notPermitted = 'switch-off'
+    if (!projectId || !owner || owner !== projectId) {
+      // A target that has not been SPAWNED yet (its launch is held until its project is shown, or
+      // until `--run-now` / `run` starts it) has no ownership proof because the only thing that can
+      // record one is the spawn it is waiting for. That is a wait, not a refusal: answered
+      // `targetNotStarted`, which the queue holds, and the flush re-runs this whole chain against
+      // the pane the spawn will have proven. Only for NO owner and NO session — a live pane whose
+      // owner is unproven or disputed stays refused, which is the security property this gate is.
+      if (
+        projectId &&
+        !owner &&
+        deps.heldLaunch?.(projectId, req.targetNodeId) &&
+        !(await deps.hasLiveSession(req.targetNodeId))
+      ) {
+        if (!deps.messagingEnabled(projectId)) notPermitted = 'switch-off'
+        else return { kind: 'targetNotStarted' }
+      } else notPermitted = 'unproven-target-owner'
+    } else if (!deps.messagingEnabled(owner)) notPermitted = 'switch-off'
   }
 
   // Flow control (PR #208), taken as a RESERVATION rather than a pure read: `checkFlowLimits`
@@ -748,6 +808,9 @@ export async function runDelivery(
 
   const delivery: DeliveryDeps = {
     paneOwner: (id) => deps.paneOwner(id),
+    paneProbeTimeoutMs: deps.paneProbeTimeoutMs
+      ? (id) => deps.paneProbeTimeoutMs!(id)
+      : undefined,
     // #210 retired the `#{bracket_paste_flag}` probe with a "do not reintroduce" note
     // (pty-manager.ts): pre-3.7 tmux cannot distinguish "the app did not ask" from "I cannot
     // ask". So the dep answers true and the gate never refuses on it. Since #453 the delivery
@@ -835,8 +898,20 @@ const BOARD_RETRY_SLACK_MS = 500
  *  scope/ownership/grant, and its non-readiness is a turn it happens to be in, not a boundary. */
 const QUEUE_ON_BUSY: ReadonlySet<AgentMessageOutcome['kind']> = new Set([
   'targetBusy',
-  'targetNotIdleUnknown'
+  'targetNotIdleUnknown',
+  // Opened with its launch held (not on screen, no `--run-now`): flushed on its first idle after
+  // the launch lands, with the long TTL below — the start waits for a person to open the project.
+  'targetNotStarted',
+  // Its session has a node identity but has not posted a verified status yet — in practice a CLI
+  // started a moment ago (`--run-now`, `run`) that has not sent its first hook. A retry cannot
+  // help until it does, and its first verified `done` is exactly what flushes the queue.
+  'targetStatusStale'
 ])
+
+/** How long a message to a target that has not STARTED waits (`targetNotStarted`). The start
+ *  waits for a person to open the project, which can be hours away; 5 minutes lost the message in
+ *  the field. The queue caps it at the longest TTL a restored entry may claim. */
+const NOT_STARTED_TTL_MS = QUEUE_PERSIST_TTL_MAX
 
 /**
  * One control-verb delivery, end to end, WITH deliver-on-idle: attempt it (`runDelivery`), and when
@@ -878,7 +953,7 @@ async function deliverWithQueue(
   const queue = deps.queue
   if (queue) {
     const ident = requestIdentity(req)
-    const queued = (hibernated: boolean): Promise<AgentMessageOutcome> =>
+    const queued = (hibernated: boolean, ttlMs?: number): Promise<AgentMessageOutcome> =>
       queue.enqueue(
         {
           ...req,
@@ -888,9 +963,12 @@ async function deliverWithQueue(
           sourceTitle: ident.sourceTitle,
           body: ident.body
         },
-        { hibernated }
+        { hibernated, ...(ttlMs !== undefined ? { ttlMs } : {}) }
       )
-    if (QUEUE_ON_BUSY.has(outcome.kind)) return answer(await queued(false))
+    if (QUEUE_ON_BUSY.has(outcome.kind))
+      return answer(
+        await queued(false, outcome.kind === 'targetNotStarted' ? NOT_STARTED_TTL_MS : undefined)
+      )
     if (req.verb === 'board-comment' && BOARD_QUEUE_ON.has(outcome.kind)) {
       const held = await queued(false)
       // Held by the pair window, not by the target's turn: nothing will report "idle" when the

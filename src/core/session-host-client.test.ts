@@ -13,10 +13,19 @@ import {
   type SessionHostSpawnOptions
 } from '../session-host/protocol'
 import {
+  MESSAGE_ENVELOPE_REQUEST_TIMEOUT_MS,
+  PROBE_REQUEST_TIMEOUT_MS,
+  SESSION_HOST_REQUEST_TIMEOUT_MS,
   SessionHostClient,
   SessionHostProtocolCompatibilityError,
+  TERMINATE_OWNER_REQUEST_TIMEOUT_MS,
   type SessionSubscriber
 } from './session-host-client'
+import {
+  PROBE_FIRST_REQUEST_TIMEOUT_MS,
+  WINDOWS_ONESHOT_PROBE_TIMEOUT_MS
+} from '../session-host/windows-probe-budget'
+import { WINDOWS_PROCESS_TREE_TERMINATION_TIMEOUT_MS } from '../session-host/windows-process-tree'
 
 const openServers = new Set<net.Server>()
 const openSockets = new Set<net.Socket>()
@@ -239,6 +248,108 @@ describe('SessionHostClient handshake transition', () => {
     const client = new SessionHostClient({ userDataDir, repoRoot: userDataDir })
     expect(await within(client.sendKeys('nt-existing', 'text', true))).toBe(false)
     expect(commands).toEqual(['hello', 'sendKeysV2'])
+  })
+
+  const WIN_OWNER = {
+    panePid: 42, tty: 'win32-console:42', paneId: 'win32:g:b', command: 'node', argv: ['claude'],
+    pids: [43], processBirths: ['b43']
+  }
+
+  it("maps an older host's unknown terminateOwnerV1 to 'unsupported' and anything else to false", async () => {
+    const { userDataDir, paths } = createUserData('terminate-owner-refusals')
+    const commands: string[] = []
+    const answers = ['unknown command', 'no such session']
+    await serve(paths.endpoint, (request, socket) => {
+      commands.push(request.cmd)
+      if (request.cmd === 'hello') socket.write(acceptedHello(request.id))
+      else socket.write(encodeFrame({ id: request.id, ok: false, error: answers.shift() ?? 'x' }))
+    })
+    const client = new SessionHostClient({ userDataDir, repoRoot: userDataDir })
+    expect(await within(client.terminateOwner('nt-a', WIN_OWNER))).toBe('unsupported')
+    expect(await within(client.terminateOwner('nt-a', WIN_OWNER))).toBe(false)
+    // Exactly one request per call: no retry, no fallback to a write or a kill.
+    expect(commands).toEqual(['hello', 'terminateOwnerV1', 'terminateOwnerV1'])
+  })
+
+  it('gives terminateOwnerV1 and probe-backed requests deadlines covering the worker + one-shot fallback budget', async () => {
+    const fullProbeBudget = PROBE_FIRST_REQUEST_TIMEOUT_MS + WINDOWS_ONESHOT_PROBE_TIMEOUT_MS
+    // A deadline shorter than the host's own work reports `false` for a kill that may have landed
+    // (the caller then skips the recycle) and retires the socket for every other session.
+    expect(PROBE_REQUEST_TIMEOUT_MS).toBeGreaterThan(fullProbeBudget)
+    expect(PROBE_REQUEST_TIMEOUT_MS).toBeGreaterThan(SESSION_HOST_REQUEST_TIMEOUT_MS)
+    expect(MESSAGE_ENVELOPE_REQUEST_TIMEOUT_MS).toBeGreaterThan(2 * fullProbeBudget)
+    expect(TERMINATE_OWNER_REQUEST_TIMEOUT_MS).toBeGreaterThan(
+      fullProbeBudget + WINDOWS_PROCESS_TREE_TERMINATION_TIMEOUT_MS
+    )
+    expect(TERMINATE_OWNER_REQUEST_TIMEOUT_MS).toBeGreaterThan(SESSION_HOST_REQUEST_TIMEOUT_MS)
+    const client = new SessionHostClient({ userDataDir: os.tmpdir(), repoRoot: os.tmpdir() })
+    const request = vi
+      .spyOn(client as unknown as { request: (...args: unknown[]) => Promise<unknown> }, 'request')
+      .mockResolvedValue({ terminated: true, command: 'pwsh.exe' })
+    expect(await client.terminateOwner('nt-a', WIN_OWNER)).toBe(true)
+    expect(request).toHaveBeenCalledWith(
+      expect.objectContaining({ cmd: 'terminateOwnerV1' }),
+      undefined,
+      undefined,
+      TERMINATE_OWNER_REQUEST_TIMEOUT_MS
+    )
+    await client.paneCommand('nt-a')
+    expect(request).toHaveBeenCalledWith(
+      expect.objectContaining({ cmd: 'paneCommand' }),
+      undefined,
+      undefined,
+      PROBE_REQUEST_TIMEOUT_MS
+    )
+    await client.messageOwner('nt-a')
+    expect(request).toHaveBeenCalledWith(
+      expect.objectContaining({ cmd: 'messageOwnerV1' }),
+      undefined,
+      undefined,
+      PROBE_REQUEST_TIMEOUT_MS
+    )
+    await client.messageEnvelope('nt-a', '[env]', WIN_OWNER)
+    expect(request).toHaveBeenCalledWith(
+      expect.objectContaining({ cmd: 'messageEnvelopeV1' }),
+      undefined,
+      undefined,
+      MESSAGE_ENVELOPE_REQUEST_TIMEOUT_MS
+    )
+  })
+
+  it('returns terminated only when the host says so, carrying the expected owner verbatim', async () => {
+    const { userDataDir, paths } = createUserData('terminate-owner-ok')
+    const seen: unknown[] = []
+    const results = [{ terminated: true }, { terminated: false }, undefined]
+    await serve(paths.endpoint, (request, socket) => {
+      if (request.cmd === 'hello') return void socket.write(acceptedHello(request.id))
+      seen.push(request)
+      socket.write(encodeFrame({ id: request.id, ok: true, result: results.shift() }))
+    })
+    const client = new SessionHostClient({ userDataDir, repoRoot: userDataDir })
+    expect(await within(client.terminateOwner('nt-a', WIN_OWNER))).toBe(true)
+    expect(await within(client.terminateOwner('nt-a', WIN_OWNER))).toBe(false)
+    expect(await within(client.terminateOwner('nt-a', WIN_OWNER))).toBe(false)
+    expect(seen[0]).toMatchObject({ cmd: 'terminateOwnerV1', name: 'nt-a', expected: WIN_OWNER })
+  })
+
+  it('writeDetached sends the raw bytes once and never retries or falls back on a refusal', async () => {
+    const { userDataDir, paths } = createUserData('write-detached')
+    const seen: Array<{ cmd: string; data?: string }> = []
+    const answers = [true, false]
+    await serve(paths.endpoint, (request, socket) => {
+      if (request.cmd === 'hello') return void socket.write(acceptedHello(request.id))
+      seen.push(request as { cmd: string; data?: string })
+      socket.write(answers.shift()
+        ? encodeFrame({ id: request.id, ok: true })
+        : encodeFrame({ id: request.id, ok: false, error: 'unknown command' }))
+    })
+    const client = new SessionHostClient({ userDataDir, repoRoot: userDataDir })
+    expect(await within(client.writeDetached('nt-a', '\x1b[A'))).toBe(true)
+    expect(await within(client.writeDetached('nt-a', 'y'))).toBe(false)
+    expect(seen).toEqual([
+      { id: expect.any(Number), cmd: 'writeDetachedV1', name: 'nt-a', data: '\x1b[A' },
+      { id: expect.any(Number), cmd: 'writeDetachedV1', name: 'nt-a', data: 'y' }
+    ])
   })
 
   it('hands the socket to the production listener before the first attach response and data', async () => {
@@ -1365,6 +1476,46 @@ describe('SessionHostClient confirmed kill barrier', () => {
     })
     expect(replacementSpawns).toBe(1)
     expect(replacementTokens).toEqual([operationId, operationId])
+  })
+
+  it('retries an initial cold attach when the socket drops before the reply arrives', async () => {
+    const { userDataDir, paths } = createUserData()
+    let attachAttempts = 0
+    await serve(paths.endpoint, (request, socket) => {
+      if (request.cmd === 'hello') {
+        socket.write(acceptedHello(request.id))
+      } else if (request.cmd === 'attach') {
+        attachAttempts++
+        if (attachAttempts === 1) {
+          socket.destroy()
+          return
+        }
+        socket.write(
+          encodeFrame({
+            id: request.id,
+            ok: true,
+            result: {
+              fresh: true,
+              generation: 'generation-cold-retry',
+              launchDialect: 'pwsh'
+            }
+          })
+        )
+      }
+    })
+
+    const client = new SessionHostClient({ userDataDir })
+    await expect(
+      within(
+        client.attach('nt-cold-retry', spawnOptions(userDataDir), 1_000, subscriber()),
+        2_000
+      )
+    ).resolves.toMatchObject({
+      fresh: true,
+      generation: 'generation-cold-retry',
+      launchDialect: 'pwsh'
+    })
+    expect(attachAttempts).toBe(2)
   })
 
   it('keeps generic deletion token-free and probes the current generation before killing', async () => {

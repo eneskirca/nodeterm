@@ -2,7 +2,13 @@ import { describe, it, expect } from 'vitest'
 import { encodePairQr, PAIR_URL_PREFIX } from '@shared/pair-qr'
 import {
   buildPairingPayload,
+  DEVICE_KEY_COMMENT_PREFIX,
+  LEGACY_DEVICE_KEY_COMMENT_PREFIX,
   deviceCommentFor,
+  deviceCommentsFor,
+  DEVICE_NAME_MAX,
+  IOS_APP_KEY_COMMENT,
+  keyCommentOf,
   filterAuthorizedKeys,
   isValidEd25519PublicKey,
   normalizeAuthorizedKeysLine,
@@ -186,34 +192,52 @@ describe('normalizeAuthorizedKeysLine', () => {
 })
 
 describe('deviceCommentFor', () => {
-  it('builds the attributable comment token', () => {
-    expect(deviceCommentFor('abc-123')).toBe('nodeterm-ios-abc-123')
+  it('stamps new keys with the platform-neutral nodeterm-mobile-<id> token', () => {
+    expect(deviceCommentFor('abc-123')).toBe('nodeterm-mobile-abc-123')
+    expect(DEVICE_KEY_COMMENT_PREFIX).toBe('nodeterm-mobile-')
+  })
+})
+
+describe('deviceCommentsFor', () => {
+  it('names the current AND the legacy iOS-era comment, current first', () => {
+    // Every iPhone paired before the Android app existed carries `nodeterm-ios-<id>`; a revoke
+    // that only knew the new prefix would report "removed" and leave that phone's SSH key live.
+    expect(LEGACY_DEVICE_KEY_COMMENT_PREFIX).toBe('nodeterm-ios-')
+    expect(deviceCommentsFor('abc')).toEqual(['nodeterm-mobile-abc', 'nodeterm-ios-abc'])
   })
 })
 
 describe('rewriteKeyComment', () => {
-  it('replaces the phone-sent comment with nodeterm-ios-<deviceId>, keeping type+blob', () => {
+  it('replaces the phone-sent comment with nodeterm-mobile-<deviceId>, keeping type+blob', () => {
     expect(rewriteKeyComment('ssh-ed25519 AAAAB3 phone@my-iphone', 'dev1')).toBe(
-      'ssh-ed25519 AAAAB3 nodeterm-ios-dev1'
+      'ssh-ed25519 AAAAB3 nodeterm-mobile-dev1'
+    )
+  })
+
+  it('rewrites the iOS app’s own `nodeterm-ios` comment too (the phone does not choose it)', () => {
+    expect(rewriteKeyComment('ssh-ed25519 AAAAB3 nodeterm-ios', 'dev3')).toBe(
+      'ssh-ed25519 AAAAB3 nodeterm-mobile-dev3'
     )
   })
 
   it('adds a comment when the key had none', () => {
-    expect(rewriteKeyComment('ssh-ed25519 AAAAB3', 'dev2')).toBe('ssh-ed25519 AAAAB3 nodeterm-ios-dev2')
+    expect(rewriteKeyComment('ssh-ed25519 AAAAB3', 'dev2')).toBe(
+      'ssh-ed25519 AAAAB3 nodeterm-mobile-dev2'
+    )
   })
 
   it('collapses extra whitespace and multi-word comments', () => {
     expect(rewriteKeyComment('  ssh-ed25519   AAAAB3   some long comment\n', 'd')).toBe(
-      'ssh-ed25519 AAAAB3 nodeterm-ios-d'
+      'ssh-ed25519 AAAAB3 nodeterm-mobile-d'
     )
   })
 })
 
 describe('filterAuthorizedKeys', () => {
-  it('removes only lines whose comment is exactly nodeterm-ios-<id>', () => {
+  it('removes only lines whose comment is exactly nodeterm-mobile-<id>', () => {
     const content = [
       'ssh-ed25519 AAAAother laptop@work',
-      'ssh-ed25519 AAAAtarget nodeterm-ios-dev1',
+      'ssh-ed25519 AAAAtarget nodeterm-mobile-dev1',
       'ssh-rsa AAAArsa other-key'
     ].join('\n')
     expect(filterAuthorizedKeys(content, 'dev1')).toBe(
@@ -221,14 +245,35 @@ describe('filterAuthorizedKeys', () => {
     )
   })
 
+  it('still removes a LEGACY nodeterm-ios-<id> line (iPhones paired before the rename)', () => {
+    const content = [
+      'ssh-ed25519 AAAAother laptop@work',
+      'ssh-ed25519 AAAAlegacy nodeterm-ios-dev1',
+      'ssh-rsa AAAArsa other-key'
+    ].join('\n')
+    expect(filterAuthorizedKeys(content, 'dev1')).toBe(
+      'ssh-ed25519 AAAAother laptop@work\nssh-rsa AAAArsa other-key'
+    )
+  })
+
+  it('removes both forms in one pass when a file somehow holds both for the same id', () => {
+    const content = 'ssh-ed25519 AAAAa nodeterm-ios-x\nssh-ed25519 AAAAb nodeterm-mobile-x\nkeep k me\n'
+    expect(filterAuthorizedKeys(content, 'x')).toBe('keep k me\n')
+  })
+
   it('preserves blank lines and the trailing newline of untouched files', () => {
-    const content = 'ssh-ed25519 AAAAa keep-me\n\nssh-ed25519 AAAAb nodeterm-ios-x\n'
+    const content = 'ssh-ed25519 AAAAa keep-me\n\nssh-ed25519 AAAAb nodeterm-mobile-x\n'
     expect(filterAuthorizedKeys(content, 'x')).toBe('ssh-ed25519 AAAAa keep-me\n\n')
   })
 
-  it('does not match a different device id or a substring', () => {
-    const content = 'ssh-ed25519 AAAAb nodeterm-ios-dev10'
+  it('does not match a different device id or a substring, in either form', () => {
+    const content = 'ssh-ed25519 AAAAb nodeterm-mobile-dev10\nssh-ed25519 AAAAc nodeterm-ios-dev10'
     expect(filterAuthorizedKeys(content, 'dev1')).toBe(content)
+  })
+
+  it('does not treat the bare phone-sent `nodeterm-ios` comment as a device stamp', () => {
+    const content = 'ssh-ed25519 AAAAb nodeterm-ios'
+    expect(filterAuthorizedKeys(content, '')).toBe(content)
   })
 
   it('returns content unchanged when nothing matches', () => {
@@ -237,15 +282,67 @@ describe('filterAuthorizedKeys', () => {
   })
 })
 
+describe('keyCommentOf', () => {
+  it('returns everything after type + blob, whitespace-collapsed', () => {
+    expect(keyCommentOf('ssh-ed25519 AAAA nodeterm-ios')).toBe('nodeterm-ios')
+    expect(keyCommentOf('  ssh-ed25519   AAAA   a  b \n')).toBe('a b')
+    expect(keyCommentOf('ssh-ed25519 AAAA')).toBe('')
+    expect(keyCommentOf('')).toBe('')
+  })
+})
+
 describe('normalizeDeviceName', () => {
-  it('trims a provided name', () => {
+  it('honours the name the phone sends, trimmed', () => {
     expect(normalizeDeviceName("  Enes's iPhone  ")).toBe("Enes's iPhone")
+    expect(normalizeDeviceName('Android', 'ssh-ed25519 AAAA nodeterm-android')).toBe('Android')
+    expect(normalizeDeviceName('Pixel 9 Pro', 'ssh-ed25519 AAAA nodeterm-ios')).toBe('Pixel 9 Pro')
   })
 
-  it('defaults to iPhone for missing / blank / non-string names', () => {
-    expect(normalizeDeviceName(undefined)).toBe('iPhone')
-    expect(normalizeDeviceName('   ')).toBe('iPhone')
-    expect(normalizeDeviceName(42)).toBe('iPhone')
+  it('falls back to the neutral "Phone" for missing / blank / non-string names', () => {
+    expect(normalizeDeviceName(undefined)).toBe('Phone')
+    expect(normalizeDeviceName('   ')).toBe('Phone')
+    expect(normalizeDeviceName(42)).toBe('Phone')
+    expect(normalizeDeviceName(undefined, 'ssh-ed25519 AAAA nodeterm-android')).toBe('Phone')
+  })
+
+  it('keeps "iPhone" for the iOS app, which sends no name but always the nodeterm-ios comment', () => {
+    expect(IOS_APP_KEY_COMMENT).toBe('nodeterm-ios')
+    expect(normalizeDeviceName(undefined, 'ssh-ed25519 AAAA nodeterm-ios')).toBe('iPhone')
+    expect(normalizeDeviceName('  ', '  ssh-ed25519   AAAA   nodeterm-ios\n')).toBe('iPhone')
+    // Exact match only: a different or extended comment is not the iOS app.
+    expect(normalizeDeviceName(undefined, 'ssh-ed25519 AAAA nodeterm-ios-x')).toBe('Phone')
+    expect(normalizeDeviceName(undefined, 'ssh-ed25519 AAAA phone@ios')).toBe('Phone')
+  })
+
+  it('flattens control characters and newlines into single spaces', () => {
+    expect(normalizeDeviceName('My\nPhone\t\u0007 2')).toBe('My Phone 2')
+    expect(normalizeDeviceName('\u0000\u001b')).toBe('Phone')
+  })
+
+  it(`caps at ${64} code points without splitting a surrogate pair`, () => {
+    expect(DEVICE_NAME_MAX).toBe(64)
+    expect(normalizeDeviceName('x'.repeat(5000))).toBe('x'.repeat(64))
+    const emoji = '📱'.repeat(70)
+    const out = normalizeDeviceName(emoji)
+    expect(Array.from(out)).toHaveLength(64)
+    expect(out).toBe('📱'.repeat(64))
+  })
+
+  it('treats a name of only invisible / bidi characters as no name', () => {
+    expect(normalizeDeviceName('\u200B')).toBe('Phone')
+    // nodeterm-ios key
+    expect(normalizeDeviceName('\u202E\u200F', 'ssh-ed25519 AAAA nodeterm-ios')).toBe('iPhone')
+    expect(normalizeDeviceName('\u200D')).toBe('Phone')
+  })
+
+  it('strips zero-width and bidi characters from inside a name', () => {
+    expect(normalizeDeviceName('Pix\u200Bel\u202E 8')).toBe('Pixel 8')
+  })
+
+  it('caps by grapheme: a ZWJ emoji at the boundary is kept whole or cut whole, never dangling', () => {
+    const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}'
+    expect(normalizeDeviceName('a'.repeat(63) + family + 'b')).toBe('a'.repeat(63) + family)
+    expect(normalizeDeviceName('a'.repeat(64) + '\u{1F468}\u200D\u{1F469}')).toBe('a'.repeat(64))
   })
 })
 
@@ -413,6 +510,55 @@ describe('ssh:false in the pairing payload', () => {
   })
   it('leaves every other payload byte-identical', () => {
     expect(buildPairingPayload(input)).not.toContain('ssh')
+  })
+})
+
+describe('sshHostKeys in the pairing payload (the phone pins this host\'s SSH key at pairing)', () => {
+  const input = { host: 'h', user: 'u', token: 't', pairPort: 1, name: 'n' }
+  const FP1 = 'SHA256:4hkcemIeUAnjVwt5EwB/CU/rymSk1jz+o5uJWjj16e4'
+  const FP2 = 'SHA256:KvCpHJYyTp5MLlmTTswZrJdnfnG1ukad9uzDw1PHE8I'
+  const FP3 = 'SHA256:13Wz/nq9riSY3UhwCTNTh+tHZoA2v/gMWgsnDt10ySY'
+  const relay = { hostId: 'abcABC012_-def012ghij', hostPublicKeyB64: 'AAAAhostpub', relayEndpoint: 'wss://relay.nodeterm.dev' }
+
+  it('is placed after relay (the exact byte order the phones parse)', () => {
+    expect(buildPairingPayload({ ...input, hostKey: 'AAAAhostpub', relay, sshHostKeys: [FP1, FP2, FP3] })).toBe(
+      '{"v":1,"host":"h","port":22,"user":"u","token":"t","pairPort":1,"nodeterm":true,"name":"n","hostKey":"AAAAhostpub",' +
+        '"relay":{"hostId":"abcABC012_-def012ghij","hostPublicKeyB64":"AAAAhostpub","relayEndpoint":"wss://relay.nodeterm.dev"},' +
+        `"sshHostKeys":["${FP1}","${FP2}","${FP3}"]}`
+    )
+  })
+
+  it('is placed after hostKey, or after name, when the blocks before it are absent', () => {
+    expect(buildPairingPayload({ ...input, hostKey: 'K', sshHostKeys: [FP1] })).toBe(
+      `{"v":1,"host":"h","port":22,"user":"u","token":"t","pairPort":1,"nodeterm":true,"name":"n","hostKey":"K","sshHostKeys":["${FP1}"]}`
+    )
+    expect(buildPairingPayload({ ...input, sshHostKeys: [FP1] })).toBe(
+      `{"v":1,"host":"h","port":22,"user":"u","token":"t","pairPort":1,"nodeterm":true,"name":"n","sshHostKeys":["${FP1}"]}`
+    )
+  })
+
+  it('is omitted when there is none (byte-for-byte the old payload)', () => {
+    expect(buildPairingPayload({ ...input, sshHostKeys: [] })).toBe(buildPairingPayload(input))
+    expect(buildPairingPayload({ ...input, sshHostKeys: undefined })).toBe(buildPairingPayload(input))
+  })
+
+  it('is ALWAYS omitted on a relay-only host (ssh:false): that payload is unchanged', () => {
+    expect(buildPairingPayload({ ...input, relay, ssh: false, sshHostKeys: [FP1] })).toBe(
+      buildPairingPayload({ ...input, relay, ssh: false })
+    )
+    expect(buildPairingPayload({ ...input, ssh: false, sshHostKeys: [FP1] })).toBe(
+      '{"v":1,"host":"h","port":22,"user":"u","token":"t","pairPort":1,"nodeterm":true,"name":"n","ssh":false}'
+    )
+  })
+
+  it('carries only well-formed fingerprints, at most four', () => {
+    const json = buildPairingPayload({
+      ...input,
+      sshHostKeys: ['junk', FP1, 'SHA256:short', `${FP2}=`, FP2, FP3, FP1.replace('SHA256:', 'MD5:'), FP3, FP2]
+    })
+    expect(JSON.parse(json).sshHostKeys).toEqual([FP1, FP2, FP3])
+    const five = Array.from({ length: 5 }, (_, i) => `SHA256:${String(i).repeat(43)}`)
+    expect(JSON.parse(buildPairingPayload({ ...input, sshHostKeys: five })).sshHostKeys).toEqual(five.slice(0, 4))
   })
 })
 

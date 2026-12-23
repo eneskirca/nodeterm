@@ -1,10 +1,11 @@
 import type { AgentNodeStatus } from '../state/agentStatus'
+import type { AgentStatusLookup } from '../session/agent-status-lookup'
 import type { AgentId } from '@shared/agents/config'
 import type { AgentState } from '@shared/agents/normalize'
 import type { NodeKind, ObservedClaudeAccount } from '@shared/types'
 import type { NodeIcon } from '@shared/node-icon'
 import { hasUsage } from '@shared/agents/config'
-import type { SshConnection } from '@shared/ssh'
+import { sshHostKey, type SshConnection } from '@shared/ssh'
 import type { ProjectIcon } from '@shared/project-icon'
 import { relativeTime } from './relativeTime'
 
@@ -180,16 +181,42 @@ export function projectHeadClickAction(isActive: boolean): ProjectHeadAction {
  * Mirrors the row glyph's precedence — an attention session is never double-counted as unread,
  * and a working one isn't unread yet (a new turn is running; the old mark resurfaces when it ends).
  */
-export function projectSignalCounts(group: SessionGroup): { attention: number; unread: number; working: number } {
+export interface SignalCounts {
+  attention: number
+  unread: number
+  working: number
+}
+
+/**
+ * The counting rule itself, over an already-resolved set of rows. It is ONE definition because the
+ * project header and each frame header show the SAME three badges: two copies of this loop is how
+ * a frame starts disagreeing with the project that contains it about what "running" means.
+ */
+export function signalCounts(rows: SessionRowVM[]): SignalCounts {
   let attention = 0
   let unread = 0
   let working = 0
-  for (const s of [...group.ungrouped, ...group.groups.flatMap(groupSessionRows)]) {
+  for (const s of rows) {
     if (s.statusKind === 'attention') attention++
     else if (s.unread && s.statusKind !== 'working') unread++
     if (s.statusKind === 'working') working++
   }
   return { attention, unread, working }
+}
+
+export function projectSignalCounts(group: SessionGroup): SignalCounts {
+  return signalCounts([...group.ungrouped, ...group.groups.flatMap(groupSessionRows)])
+}
+
+/**
+ * The same badges for ONE canvas frame, over its whole subtree (`groupSessionRows`, which is what
+ * the project count already sums). A frame is how a delegated task is held together, so `working`
+ * answers the question the project badge cannot: is THIS task still moving, or is it waiting for
+ * me? Counted over the rows the sidebar is actually showing, so an active filter narrows the
+ * badges exactly as it narrows the project's — never a hidden session the user cannot reach.
+ */
+export function groupSignalCounts(group: GroupBucket): SignalCounts {
+  return signalCounts(groupSessionRows(group))
 }
 
 export function sessionStatusKind(state: AgentNodeStatus['state']): StatusKind {
@@ -279,6 +306,8 @@ export interface SessionRowVM {
   loop?: { kind: 'loop' | 'schedule' | 'cron'; count: number }
   cwd?: string
   sshHost?: string
+  /** `user@host` of the SSH host the pane runs on — keys the account chip's system identity. */
+  sshHostKey?: string
   sessionId?: string
   /** Creation-time account + what the session was OBSERVED running as — the two halves the
    *  account chip resolves (`lib/accountChip`). */
@@ -369,6 +398,7 @@ function toRow(
         : undefined,
     cwd: n.cwd,
     sshHost: n.ssh?.host,
+    sshHostKey: n.ssh ? sshHostKey(n.ssh) : undefined,
     sessionId: status?.sessionId,
     accountId: n.accountId,
     account: status?.account,
@@ -416,7 +446,7 @@ export function buildSessionList(
   projects: ProjectInput[],
   liveActiveNodes: SessionNodeInput[] | null,
   activeProjectId: string,
-  statusById: Record<string, AgentNodeStatus>,
+  statusFor: AgentStatusLookup,
   filter: string
 ): SessionGroup[] {
   const needle = filter.trim().toLowerCase()
@@ -460,7 +490,7 @@ export function buildSessionList(
     const buildBucket = (gn: SessionNodeInput): GroupBucket | null => {
       const sessions = terminals
         .filter((n) => n.parentId === gn.id)
-        .map((n) => toRow(n, statusById[n.id]))
+        .map((n) => toRow(n, statusFor(p.id, n.id)))
         .filter(keep)
       const children = (childGroups.get(gn.id) ?? [])
         .map(buildBucket)
@@ -481,7 +511,7 @@ export function buildSessionList(
 
     const ungrouped = terminals
       .filter((n) => !n.parentId || !groupById.has(n.parentId))
-      .map((n) => toRow(n, statusById[n.id]))
+      .map((n) => toRow(n, statusFor(p.id, n.id)))
       .filter(keep)
 
     return {
@@ -522,16 +552,16 @@ export interface StatusSection {
  * re-sort within project. Within a section, rows are ordered by most-recent state transition first,
  * so the freshest work in each bucket is easiest to reach.
  *
- * Status comes from the same global `statusById` map `buildSessionList` reads; for local-core
- * projects that map is live for every node regardless of which project is active. Remote/relay
- * nodes are absent from it, so they fall through to `unknown` — the same way they render in project
- * mode today, so this introduces no regression.
+ * Status comes from the same per-project lookup `buildSessionList` reads (`AgentStatusLookup`):
+ * each row is asked through ITS project, so a relay/team tab's node reads that tab's session store
+ * and a local node the default one, whichever project is active. A node id held by two projects (a
+ * handed-off SSH project and the team tab serving it) therefore reads each project's own answer.
  */
 export function buildStatusList(
   projects: ProjectInput[],
   liveActiveNodes: SessionNodeInput[] | null,
   activeProjectId: string,
-  statusById: Record<string, AgentNodeStatus>,
+  statusFor: AgentStatusLookup,
   filter: string
 ): StatusSection[] {
   const needle = filter.trim().toLowerCase()
@@ -579,7 +609,7 @@ export function buildStatusList(
       const node = isActive && liveById.has(n.id) ? liveById.get(n.id)! : n
       if (seen.has(node.id)) continue
       seen.add(node.id)
-      const row = toRow(node, statusById[node.id], p)
+      const row = toRow(node, statusFor(p.id, node.id), p)
       if (keep(row, p.id)) tagged.push({ row, pidx })
     }
   })
@@ -593,7 +623,7 @@ export function buildStatusList(
       for (const n of liveActiveNodes) {
         if (n.kind !== 'terminal' || seen.has(n.id) || ownerById.has(n.id)) continue
         seen.add(n.id)
-        const row = toRow(n, statusById[n.id], active)
+        const row = toRow(n, statusFor(active.id, n.id), active)
         if (keep(row, active.id)) tagged.push({ row, pidx: activePidx })
       }
     }

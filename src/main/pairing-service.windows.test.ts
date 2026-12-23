@@ -46,7 +46,7 @@ vi.mock('../core/device-id', () => ({ getDeviceId: () => 'test-host-device-id' }
 
 import os from 'os'
 import { createPairingService, type PairingDone, type PairingRelayDeps } from './pairing-service'
-import { rewriteKeyComment, type DeviceEntry } from './pairing-core'
+import { type DeviceEntry } from './pairing-core'
 import { genKeyPair } from './remote/e2ee'
 import type { Settings } from '../shared/types'
 
@@ -140,6 +140,19 @@ describe('Windows pairing: relay-only', () => {
     }
   })
 
+  it('never reads or carries SSH host-key fingerprints (no SSH to pin on this host)', async () => {
+    reset()
+    const readSshHostKeys = vi.fn(async () => ['SHA256:' + 'A'.repeat(43)])
+    const service = createPairingService(relayDeps(), { ...win, readSshHostKeys })
+    try {
+      const started = await service.start(() => {})
+      expect(readSshHostKeys).not.toHaveBeenCalled()
+      expect(JSON.parse(started.payload)).not.toHaveProperty('sshHostKeys')
+    } finally {
+      service.stop()
+    }
+  })
+
   it('takes the default-route address when it belongs to this machine', async () => {
     const service = createPairingService(relayDeps(), { ...win, defaultRouteAddress: async () => '172.20.48.1' })
     try {
@@ -228,7 +241,8 @@ describe('Windows pairing: relay-only', () => {
 })
 
 describe('Windows revoke sweeps the administrators key file', () => {
-  const KEY_A = rewriteKeyComment('ssh-ed25519 AAAAblobAAAA phone-a@ios', 'dev-a')
+  // A #758 manual copy made from an iPhone paired before the rename: the legacy stamp.
+  const KEY_A = 'ssh-ed25519 AAAAblobAAAA nodeterm-ios-dev-a'
   const OTHER = 'ssh-ed25519 AAAAadminlaptop admin@laptop'
   const seed = (): void => {
     reset()

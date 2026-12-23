@@ -6,6 +6,7 @@ import { Button } from '@renderer/ui/Button'
 import { Switch } from '@renderer/ui/Switch'
 import { useSettings } from '../../../state/settings'
 import { isBrowserRuntime } from '@renderer/bridge/runtime'
+import { checkForUpdatesNow } from '@renderer/state/pendingUpdate'
 
 const ROWS = {
   updates: { title: 'Updates', keywords: ['update', 'version', 'check', 'upgrade'] },
@@ -31,12 +32,7 @@ export function UpdatesSection({ isActive }: { isActive: boolean }): React.JSX.E
             label="Current version"
             control={<span className="text-[13px] text-muted">{version || '…'}</span>}
           />
-          <Button
-            onClick={() => {
-              window.dispatchEvent(new CustomEvent('nodeterm:update-checking'))
-              window.nodeTerminal.updates.check()
-            }}
-          >
+          <Button onClick={checkForUpdatesNow}>
             Check for updates
           </Button>
           <p className="text-sm text-muted">Results appear in the update card at the bottom-right.</p>

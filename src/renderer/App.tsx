@@ -17,19 +17,31 @@ import { resolveTerminalRenderer } from '../shared/webgl'
 import { resolveTerminalTheme } from './terminal/themes'
 import { resolveUiScale } from '../shared/ui-scale'
 import { resolveTabBarHeight } from '../shared/window-chrome-metrics'
+import {
+  resolveMarkdownCodeFontFamily,
+  resolveMarkdownFontFamily,
+  resolveMarkdownFontSize
+} from '../shared/markdown-font'
 import { useAppTheme } from './state/useAppTheme'
 import { installWindowActivityOnDocument } from './lib/windowActivity'
 import {
+  glassBackdropFilter,
   glassChromeAlpha,
   glassChromeAlphas,
+  glassChromeBackdropRange,
   glassChromeHighlights,
   glassControlClearAlpha,
+  glassFrostFloor,
+  glassMinRatio,
+  glassRefractionOn,
+  glassSurfaceAlpha,
   parseCssColor,
   resolveGlassSlider
 } from './lib/glassContrast'
 import { useGlassA11y } from './lib/useGlassA11y'
 import { GlassRefraction } from './components/GlassRefraction'
 import { isLiquidGlass } from './lib/appTheme'
+import { pulseBoardRunning } from './lib/boardRunningPulse'
 
 export default function App() {
   // Apply the terminal-rendering setting to the two GPU coordinators, live. 'auto' is
@@ -67,6 +79,19 @@ export default function App() {
     document.documentElement.style.setProperty('--tabbar-h', `${resolveTabBarHeight(tabBarHeight)}px`)
   }, [tabBarHeight])
 
+  // The rendered-Markdown views' font (Settings → Appearance; @shared/markdown-font). Published as
+  // tokens like `--tabbar-h`: styles.css keeps the defaults on :root, so an un-hydrated store
+  // draws the default font. Code inside Markdown takes the terminal's font family.
+  const markdownFontFamily = useSettings((s) => s.settings.markdownFontFamily)
+  const markdownFontSize = useSettings((s) => s.settings.markdownFontSize)
+  const terminalFontFamily = useSettings((s) => s.settings.fontFamily)
+  useEffect(() => {
+    const style = document.documentElement.style
+    style.setProperty('--md-font-family', resolveMarkdownFontFamily(markdownFontFamily))
+    style.setProperty('--md-font-size', `${resolveMarkdownFontSize(markdownFontSize)}px`)
+    style.setProperty('--md-code-font-family', resolveMarkdownCodeFontFamily(terminalFontFamily))
+  }, [markdownFontFamily, markdownFontSize, terminalFontFamily])
+
   // Hold every infinite CSS animation still while nobody is looking at this window (the gate is
   // `--nt-anim-state` / `[data-nt-window]` in styles.css, where the measurements live). Installed
   // here rather than in Canvas because the surfaces that animate outside the canvas — the
@@ -87,6 +112,15 @@ export default function App() {
     document.documentElement.dataset.theme = appTheme
   }, [appTheme])
 
+  // Settings → Appearance → Pulse RUNNING on board cards. Off ⇒ `data-nt-board-pulse='off'`, which
+  // the `.kanban-badge--running` rule in styles.css keys off; absent leaves the pulse as before.
+  const boardPulse = pulseBoardRunning(useSettings((s) => s.settings.boardRunningPulse))
+  useLayoutEffect(() => {
+    const root = document.documentElement
+    if (boardPulse) delete root.dataset.ntBoardPulse
+    else root.dataset.ntBoardPulse = 'off'
+  }, [boardPulse])
+
   // Liquid Glass (Settings → Appearance). `data-nt-glass` switches the chrome rules in styles.css
   // on, and `--glass-chrome-bg` is the ONE fill every glass chrome surface uses: the resolved
   // `--panel` at the alpha that keeps the resolved `--text` at 4.5:1 over any backdrop
@@ -103,9 +137,14 @@ export default function App() {
   const glassA11y = useGlassA11y()
   // Increase Contrast pins the WHOLE slider to Tinted — alpha, blur and refraction alike.
   const glassT = glassA11y.moreContrast ? 1 : glassSlider
+  // The rim refraction runs only left of the Readable tick (glassRefractionOn): from the tick to
+  // Tinted it was invisible and the costliest filter in the chain. Off ⇒ no `--glass-refract`
+  // and no filter element at all.
+  const glassRefract = liquidGlass && !glassA11y.reduceTransparency && glassRefractionOn(glassT)
   // The readable alpha depends only on the resolved theme, and computing it is ~16k contrast
   // evaluations plus a style recalc; it is measured once per theme, never per slider input.
   const [glassChrome, setGlassChrome] = useState<{
+    text: string
     panel: string
     rgb?: readonly number[]
     readable: number | null
@@ -135,6 +174,7 @@ export default function App() {
     // The controls' backdrop dimming (dark) / brightening (light) at Clear lives in styles.css.
     const dim = Number.parseFloat(getComputedStyle(root).getPropertyValue('--glass-control-dim'))
     setGlassChrome({
+      text,
       panel,
       rgb: parseCssColor(panel)?.rgb,
       readable: glassChromeAlpha(text, panel, 4.5, highlights),
@@ -149,17 +189,34 @@ export default function App() {
     if (!glassChrome) {
       root.style.removeProperty('--glass-chrome-bg')
       root.style.removeProperty('--glass-control-bg')
+      root.style.removeProperty('--glass-node-bg')
+      root.style.removeProperty('--glass-node-squeeze')
       root.style.removeProperty('--glass-t')
+      root.style.removeProperty('--glass-refract')
       return
     }
-    const { panel, rgb, readable, controlClear } = glassChrome
+    const { text, panel, rgb, readable, controlClear } = glassChrome
     // An unparseable token leaves the chrome opaque (`panel` as is).
     const alphas = readable !== null && rgb ? glassChromeAlphas(glassSlider, readable, glassA11y, controlClear) : null
     const fill = (a: number | undefined): string => (a !== undefined && rgb ? `rgba(${rgb.join(', ')}, ${a.toFixed(3)})` : panel)
     root.style.setProperty('--glass-chrome-bg', fill(alphas?.text))
     root.style.setProperty('--glass-control-bg', fill(alphas?.control))
+    // Canvas cards (subagent, files, loop, trigger, dino) follow the slider like terminal nodes, and
+    // a backdrop squeeze keeps their text readable left of the tick (glassChromeBackdropRange: 3:1
+    // at Clear rising to 4.5:1 at the tick, glassMinRatio).
+    const nodeAlpha = readable !== null && rgb ? glassSurfaceAlpha(glassSlider, readable, glassA11y) : undefined
+    root.style.setProperty('--glass-node-bg', fill(nodeAlpha))
+    const range =
+      nodeAlpha !== undefined
+        ? glassChromeBackdropRange(text, panel, nodeAlpha, glassMinRatio(glassT), glassFrostFloor(glassT))
+        : null
+    const squeeze = range && glassBackdropFilter(range)
+    if (squeeze) root.style.setProperty('--glass-node-squeeze', squeeze)
+    else root.style.removeProperty('--glass-node-squeeze')
     root.style.setProperty('--glass-t', glassT.toFixed(3))
-  }, [glassChrome, glassSlider, glassA11y, glassT])
+    if (glassRefract) root.style.setProperty('--glass-refract', 'url(#nt-refract)')
+    else root.style.removeProperty('--glass-refract')
+  }, [glassChrome, glassSlider, glassA11y, glassT, glassRefract])
 
   // Apply the UI scale as page zoom (issue #299 — 4K readability; the why-page-zoom write-up
   // lives in shared/ui-scale.ts). Gated on `hydrated` so boot doesn't flash-reset a scaled window
@@ -188,7 +245,7 @@ export default function App() {
         {/* The node-icon picker, opened from the node menu, a node header and the kanban card
             modal — one dialog for all three, driven by nodeIconDialog(). */}
         <NodeIconDialogHost />
-        {liquidGlass && !glassA11y.reduceTransparency && <GlassRefraction slider={glassT} />}
+        {glassRefract && <GlassRefraction slider={glassT} />}
       </ReactFlowProvider>
     </SessionProvider>
   )

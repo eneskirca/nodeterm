@@ -37,13 +37,15 @@ describe('isAgentPane', () => {
   })
 
   // The two holes the old negative predicate had, closed:
-  it('refuses a shell OUTSIDE the seven-name allowlist', () => {
-    for (const sh of ['nu', 'pwsh', 'xonsh', 'elvish', 'ssh host', 'python3 -i']) {
+  it('refuses a shell OUTSIDE the isShellCommand allowlist', () => {
+    for (const sh of ['xonsh', 'elvish', 'ssh host', 'python3 -i']) {
       const cmd = sh.split(' ')[0]
-      // The old gate's exact reading: not one of seven shell names, therefore "an agent".
+      // The old gate's exact reading: not one of the allowlisted shell names, therefore "an agent".
       expect(isShellCommand(cmd)).toBe(false)
       expect(isAgentPane(owner([sh], cmd), 'claude')).toBe('not-agent')
     }
+    // (`nu` / `pwsh` have since joined the allowlist; the kernel-truth answer is unchanged.)
+    for (const sh of ['nu', 'pwsh']) expect(isAgentPane(owner([sh], sh), 'claude')).toBe('not-agent')
   })
 
   it('refuses a pane whose CLI exited even though agentId is still persisted', () => {
@@ -110,6 +112,16 @@ describe('isAgentPane', () => {
   it('accepts a caller-supplied binary list for a custom agent', () => {
     expect(isAgentPane(owner(['node /opt/bin/whatever']), 'custom:abc', ['whatever'])).toBe('agent')
     expect(isAgentPane(owner(['node /opt/bin/other']), 'custom:abc', ['whatever'])).toBe('not-agent')
+  })
+
+  it('recognises antigravity after its Linux wrapper has exec-ed into agy-bin (issue #1373)', () => {
+    // `~/.local/bin/agy` is a shell script ending in `exec …/agy-bin "$@"`: the wrapper is gone
+    // from the process table, so `agy-bin` is the only name the foreground group ever shows.
+    expect(isAgentPane(owner(['/home/u/.antigravity/bin/agy-bin'], 'agy-bin'), 'antigravity')).toBe('agent')
+    expect(isAgentPane(owner(['agy-bin --conversation=abc'], 'agy-bin'), 'antigravity')).toBe('agent')
+    // Still exact-name: a look-alike is not the agent, and no other agent accepts it.
+    expect(isAgentPane(owner(['/usr/local/bin/agy-bin-helper']), 'antigravity')).toBe('not-agent')
+    expect(isAgentPane(owner(['/usr/local/bin/agy-bin']), 'gemini')).toBe('not-agent')
   })
 
   it('covers every built-in agent, so a new one cannot be silently unverifiable', () => {

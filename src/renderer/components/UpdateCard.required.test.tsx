@@ -32,6 +32,10 @@ beforeEach(() => {
       onNotAvailable: sub('notAvailable'),
       onNoChannel: sub('noChannel'),
       getPolicy: () => Promise.resolve({ minSupported: '0.3.9', mandatory: true }),
+      onInstalling: sub('installing'),
+      getVersion: () => Promise.resolve('0.3.7'),
+      getStaged: () => Promise.resolve(null),
+      prepareInspect: () => Promise.resolve({ kind: 'unsupported' }),
       check: () => {},
       restart: () => {}
     }
@@ -81,6 +85,6 @@ describe('the mandatory-update card when the update is manual', () => {
 
   it('still follows a self-install download as before', () => {
     act(() => fire.available({ version: '0.3.9', notes: '', manual: false }))
-    expect(text()).toContain('Downloading Update')
+    expect(text()).toContain('Downloading… 0%')
   })
 })

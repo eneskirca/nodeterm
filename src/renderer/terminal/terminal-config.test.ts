@@ -681,6 +681,19 @@ describe('seedPaint', () => {
     expect(seedPaint({ replay: 'cold-snapshot', superseded: false, snapshot: '' })).toBe('none')
   })
 
+  it('paints NOTHING when core already seeded the snapshot into the tmux pane', () => {
+    // The fresh tmux client puts the emulator on the alternate screen at attach, so a copy written
+    // here is hidden an instant later — that was the "session restored never shows" bug. tmux
+    // paints the pane's copy; a second one here would be the same text twice on a non-tmux day.
+    expect(
+      seedPaint({ replay: 'cold-snapshot', superseded: false, snapshot: 'old', coreSeeded: true })
+    ).toBe('none')
+    // Not seeded by core (plain shell / session-host / SSH): the emulator replay still applies.
+    expect(
+      seedPaint({ replay: 'cold-snapshot', superseded: false, snapshot: 'old', coreSeeded: false })
+    ).toBe('snapshot')
+  })
+
   it('paints NOTHING on a plain warm reattach — tmux redraws the pane itself', () => {
     // Hydrating here is exactly what produced the black bands and duplicated screens: tmux is a
     // screen painter, and its repaints leaked into whatever we had seeded.
@@ -1129,5 +1142,15 @@ describe('mergeProjectVisuals (a project\'s own theme / font over the global set
       metricsChanged: true,
       themeChanged: true // back off `nord` — the project no longer sets a theme in this call
     })
+  })
+})
+
+describe('scrollback bounds are the shared rule (session host and renderer cannot drift)', () => {
+  it('re-exports the one definition from @shared/scrollback', async () => {
+    const shared = await import('@shared/scrollback')
+    const config = await import('./terminal-config')
+    expect(config.xtermScrollback).toBe(shared.xtermScrollback)
+    expect(config.XTERM_SCROLLBACK_MAX).toBe(shared.XTERM_SCROLLBACK_MAX)
+    expect(config.XTERM_SCROLLBACK_MIN).toBe(shared.XTERM_SCROLLBACK_MIN)
   })
 })

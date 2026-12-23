@@ -5,6 +5,7 @@ import type {
   CanvasMutation,
   CanvasNodeState,
   ClosedSessionEntry,
+  HandedOffTo,
   NavStop,
   Project,
   ProjectKanban,
@@ -23,12 +24,16 @@ import {
   pruneLayoutViewports,
   type CanvasLayout
 } from '@shared/canvas-layout'
+import { clampProjectName } from '@shared/project-name'
 import { applyCanvasOp as applyCanvasOpTo, contentOf } from '@shared/canvas-content'
 import { diffToMutations, type CanvasScene } from '@shared/canvas-mutations'
+import { groupsFirst } from '@shared/node-order'
 import { applyOwnCanvasMutation, createProject, reorderGroupWithinParent } from './workspace'
 import { registerCodexRelayProjectCheck } from './codexCli'
 import { markWorkspaceDirty } from './workspaceDirty'
+import { rootPositionWith } from '@shared/root-position'
 import { folderName } from '../lib/projectOpen'
+import { useSettings } from './settings'
 // One order-independent key for an edge's endpoints — the SAME rule `hiddenLinkIds` uses, so a
 // rope and the bridge it covers are recognized as one relationship here too.
 import { pairKey as bridgePairKey } from '../lib/noteLink'
@@ -92,6 +97,9 @@ interface ProjectsState {
    *  on `Project.icon` and git-shared via project.json like name/color. No-op for an unknown id. */
   setProjectIcon(id: string, icon: ProjectIcon | undefined): void
   setProjectCwd(id: string, cwd: string): void
+  /** Issue #1145: where this folder project's canvas is stored. Only the flag — the move itself
+   *  (save, then the core step) is `lib/projectStorageMove`. */
+  setProjectStoreInAppData(id: string, on: boolean): void
   /** Grey (or un-grey) a project tab as "unavailable" WITHOUT dropping it — runtime-only, never
    *  persisted (see the toWorkspace tripwire). Set true when a relay tab's socket drops (Stage 4
    *  Task 7) so it stays reconnectable; cleared when it reconnects. */
@@ -101,6 +109,10 @@ interface ProjectsState {
   /** Sets (or clears, with undefined = fall back to the global setting) the project's default
    *  permission mode for new Claude terminal (CLI) sessions. Chat nodes are not covered. */
   setProjectDefaultPermissionMode(id: string, mode: AgentPermissionMode | undefined): void
+  /** Sets (or clears, with undefined) the machine-local mark that this SSH project was handed to a
+   *  hosted team (see `HandedOffTo`). Cleared means the field is gone, so the next save drops it
+   *  from the index entry. The caller saves. No-op for an unknown id. */
+  setHandedOffTo(id: string, value: HandedOffTo | undefined): void
   /**
    * THE strict per-project capability setter (@shared/project-capabilities). `on` writes the
    * literal `true` the validators accept AND records this machine's 'kept' answer — setting a
@@ -191,6 +203,9 @@ interface ProjectsState {
    * Never route a peer's mutation through this.
    */
   applyOwnNodeMutation(projectId: string, mutation: CanvasMutation): boolean
+  /** Several of our own node writes as ONE store write, re-sorted parents-first (`groupsFirst`) —
+   *  a structural control verb run off screen adds a frame after the children it now holds. */
+  applyOwnNodeMutations(projectId: string, mutations: readonly CanvasMutation[]): boolean
   /** Renames a node within a project (source of truth for inactive projects). */
   renameNode(projectId: string, nodeId: string, title: string): void
   /** Recolors a node within a project. */
@@ -312,25 +327,23 @@ interface ProjectsState {
   toWorkspace(): Workspace
 }
 
+/**
+ * A local folder project CREATED from now on (never one adopted from an existing project.json)
+ * keeps its canvas where Settings → Behavior says (issue #1145).
+ */
+function withNewProjectStorage(project: Project): Project {
+  return project.cwd && !project.ssh && useSettings.getState().settings.newProjectStorage === 'appData'
+    ? { ...project, storeInAppData: true }
+    : project
+}
+
 /** A persisted node's position in ROOT space: its own plus every ancestor frame's origin. */
 function rootStatePosition(
   node: CanvasNodeState,
   nodes: CanvasNodeState[]
 ): { x: number; y: number } {
   const byId = new Map(nodes.map((candidate) => [candidate.id, candidate]))
-  const seen = new Set<string>([node.id])
-  let x = node.position.x
-  let y = node.position.y
-  let parentId = node.parentId
-  while (parentId && !seen.has(parentId)) {
-    seen.add(parentId)
-    const parent = byId.get(parentId)
-    if (!parent) break
-    x += parent.position.x
-    y += parent.position.y
-    parentId = parent.parentId
-  }
-  return { x, y }
+  return rootPositionWith(node, (id) => byId.get(id))
 }
 
 function stateIsDescendant(
@@ -466,6 +479,26 @@ function ownWrite(get: () => ProjectsState, projectId: string, write: () => void
   hook(projectId, () => diffToMutations(sceneOf(before), sceneOf(after)))
 }
 
+/** One server folder is one project: the same endpoint (host, user, and port — 22 when unset) and
+ *  the same remoteCwd. The server entry's own id and label do not count, so a re-added server entry
+ *  still finds its folder's project. `openSshProject` dedupes by this, and so does anything that
+ *  must know in advance which project that call will reopen. */
+export function sameSshEndpoint(a: NonNullable<Project['ssh']>, b: NonNullable<Project['ssh']>): boolean {
+  return (
+    a.remoteCwd === b.remoteCwd &&
+    a.server.host === b.server.host &&
+    a.server.user === b.server.user &&
+    (a.server.port ?? 22) === (b.server.port ?? 22)
+  )
+}
+
+/** The cwd `registerProject` dedupes by: trailing slashes stripped, so `/a/b/` and `/a/b` cannot
+ *  mint two tabs for one directory. Root stays '/': stripping it to '' would match every cwd-less
+ *  project. Exported so anything predicting registerProject's match uses this rule, not a copy. */
+export function registeredCwd(resolvedCwd: string): string {
+  return resolvedCwd.length > 1 ? resolvedCwd.replace(/\/+$/, '') : resolvedCwd
+}
+
 export const useProjects = create<ProjectsState>((set, get) => ({
   projects: [],
   activeProjectId: '',
@@ -488,7 +521,10 @@ export const useProjects = create<ProjectsState>((set, get) => ({
   },
 
   addProject(name, cwd, ssh) {
-    const project = createProject(get().projects.length, name, cwd, ssh)
+    // Every new project's name — a folder's own name, an SSH label, a relay host's project
+    // name — gets the same cap as a rename (issue #940). A blank one keeps createProject's default.
+    const clean = name === undefined ? undefined : clampProjectName(name) || undefined
+    const project = withNewProjectStorage(createProject(get().projects.length, clean, cwd, ssh))
     set((s) => ({ projects: [...s.projects, project] }))
     return project
   },
@@ -509,14 +545,7 @@ export const useProjects = create<ProjectsState>((set, get) => ({
   },
 
   openSshProject(label, ssh) {
-    const existing = get().projects.find(
-      (p) =>
-        p.ssh &&
-        p.ssh.remoteCwd === ssh.remoteCwd &&
-        p.ssh.server.host === ssh.server.host &&
-        p.ssh.server.user === ssh.server.user &&
-        (p.ssh.server.port ?? 22) === (ssh.server.port ?? 22)
-    )
+    const existing = get().projects.find((p) => !!p.ssh && sameSshEndpoint(p.ssh, ssh))
     if (existing) {
       get().reopenProject(existing.id)
       return existing
@@ -551,8 +580,12 @@ export const useProjects = create<ProjectsState>((set, get) => ({
   },
 
   renameProject(id, name) {
+    // Every rename surface funnels through here, so the cap holds even for input that bypassed a
+    // field's maxLength (issue #940). A blank name is not a rename.
+    const clean = clampProjectName(name)
+    if (!clean) return
     set((s) => ({
-      projects: s.projects.map((p) => (p.id === id ? { ...p, name } : p))
+      projects: s.projects.map((p) => (p.id === id ? { ...p, name: clean } : p))
     }))
   },
 
@@ -574,6 +607,17 @@ export const useProjects = create<ProjectsState>((set, get) => ({
     }))
   },
 
+  setProjectStoreInAppData(id, on) {
+    set((s) => ({
+      projects: s.projects.map((p) => {
+        if (p.id !== id) return p
+        if (on) return { ...p, storeInAppData: true }
+        const { storeInAppData: _drop, ...rest } = p
+        return rest
+      })
+    }))
+  },
+
   setProjectUnavailable(id, unavailable) {
     set((s) => ({
       projects: s.projects.map((p) => (p.id === id ? { ...p, unavailable } : p))
@@ -589,6 +633,17 @@ export const useProjects = create<ProjectsState>((set, get) => ({
   setProjectDefaultPermissionMode(id, mode) {
     set((s) => ({
       projects: s.projects.map((p) => (p.id === id ? { ...p, defaultPermissionMode: mode } : p))
+    }))
+  },
+
+  setHandedOffTo(id, value) {
+    set((s) => ({
+      projects: s.projects.map((p) => {
+        if (p.id !== id) return p
+        if (value) return { ...p, handedOffTo: value }
+        const { handedOffTo: _drop, ...rest } = p
+        return rest
+      })
     }))
   },
 
@@ -734,6 +789,19 @@ export const useProjects = create<ProjectsState>((set, get) => ({
       set((s) => ({
         projects: mapProjectNodes(s.projects, projectId, (nodes) =>
           applyOwnCanvasMutation(nodes, mutation)
+        )
+      }))
+    )
+    return true
+  },
+
+  applyOwnNodeMutations(projectId, mutations) {
+    if (!get().projects.some((p) => p.id === projectId)) return false
+    if (mutations.length === 0) return true
+    ownWrite(get, projectId, () =>
+      set((s) => ({
+        projects: mapProjectNodes(s.projects, projectId, (nodes) =>
+          groupsFirst(mutations.reduce(applyOwnCanvasMutation, nodes))
         )
       }))
     )
@@ -1046,9 +1114,8 @@ export const useProjects = create<ProjectsState>((set, get) => ({
 
   registerProject({ resolvedCwd, name, color, probed }) {
     // The same exact-match rule as `openFolderProject` (a folder maps to one project), with the
-    // trailing slash stripped so `/a/b/` and `/a/b` cannot mint two tabs for one directory.
-    // Root stays '/': stripping it to '' would match every cwd-less project.
-    const cwd = resolvedCwd.length > 1 ? resolvedCwd.replace(/\/+$/, '') : resolvedCwd
+    // trailing slash stripped (`registeredCwd`).
+    const cwd = registeredCwd(resolvedCwd)
     const existing = get().projects.find((p) => p.cwd === cwd)
     if (existing) {
       if (existing.closed) {
@@ -1076,9 +1143,10 @@ export const useProjects = create<ProjectsState>((set, get) => ({
       set((s) => ({ projects: [...s.projects, adopted] }))
       return { project: adopted, created: false, adopted: true }
     }
-    const fallbackName = folderName(cwd) || 'Project'
+    const fallbackName = clampProjectName(folderName(cwd)) || 'Project'
+    // `name` is the agent's `--name`, free text like a rename: same cap (issue #940).
     const project = {
-      ...createProject(get().projects.length, name ?? fallbackName, cwd),
+      ...withNewProjectStorage(createProject(get().projects.length, clampProjectName(name ?? '') || fallbackName, cwd)),
       ...(color ? { color } : {})
     }
     set((s) => ({ projects: [...s.projects, project] }))
@@ -1093,6 +1161,21 @@ export const useProjects = create<ProjectsState>((set, get) => ({
     return { version: 2, activeProjectId, projects: projects.filter((p) => !p.remote) }
   }
 }))
+
+/**
+ * Add an EMPTY relay tab: a project for a connection whose host shared nothing that could be adopted
+ * (a Team Access tab's fallback, a hosted team's placeholder). Marked `remote` like every relay tab,
+ * because it IS one: the host's nodes reach it over canvas sync, so it must never be saved into this
+ * machine's workspace (`toWorkspace` filters `remote`) nor, once its relay session is gone, resolve
+ * to the local session (session.ts `sessionForProject`). Added like any project first, so it takes
+ * the store's name cap and does not take the screen.
+ */
+export function addRelayTab(label: string): Project {
+  const store = useProjects.getState()
+  const relay = { ...store.addProject(label), remote: true }
+  store.replaceProject(relay)
+  return relay
+}
 
 // Codex launch caps must know a relay tab when they see one: its sessions run on ANOTHER machine's
 // codex, which this machine's probe never saw (see `codexApprovalCaps`). Registered here rather

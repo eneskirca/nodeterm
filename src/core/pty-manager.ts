@@ -1,4 +1,22 @@
-import type { TextDeliveryResult } from '../shared/text-delivery'
+import type {
+  ChatDraftPutResult,
+  ChatDraftTakeResult,
+  ChatInterruptResult,
+  ChatPromptBlocked,
+  ChatPromptResult,
+  EmptyPromptResult,
+  TextDeliveryResult
+} from '../shared/text-delivery'
+import {
+  claudeScreenBlocksInput,
+  readClaudeComposer,
+  readClaudeDraft,
+  readClaudeDraftBox,
+  readClaudeDraftLine,
+  readClaudeScreen,
+  readClaudeSuggestion,
+  type ChatScreenRead
+} from '../shared/agents/claude-screen'
 import os from 'os'
 import fs from 'fs'
 import path from 'path'
@@ -9,18 +27,23 @@ import * as pty from 'node-pty'
 import { IPC } from '../shared/ipc'
 import { safeSessionProgram } from '../shared/node-exec'
 import { REF_MAX_LEN } from '../shared/presence'
+import { xtermScrollback } from '../shared/scrollback'
 import {
   DEFAULT_SETTINGS,
   type PaneCursor,
+  type PaneKeysResult,
   type PtyCreateOptions,
   type PtyCreateResult,
   type PtyRecycleTarget,
   type Settings,
-  type TmuxStatus
+  type TmuxStatus,
+  type LaunchIntentExecutionResult
 } from '../shared/types'
 import { bundledTmuxPath, findCommand, findFixedTmux, tmuxInstall } from './tmux-hint'
 import { hookServer, PERM_WAIT_SECS_DEFAULT } from './agents/hook-server'
+import { cursorApprovalIn, cursorPlanPromptIn, cursorQuestionIn } from './agents/cursor-approval'
 import { findAgy, pathWithAgyDir } from './agents/hooks/antigravity'
+import { currentIntegrationLifecycle } from './agent-integrations'
 import {
   probeSaysAbsent,
   remoteHookEnvArgs,
@@ -32,8 +55,12 @@ import {
   remoteTmuxPtyArgs,
   type RemoteSessionEnv,
   remotePasteDelivery,
+  remoteTypedArgs,
+  remoteTmuxEnterArgs,
   remoteCapturePaneArgs,
+  remoteCaptureVisibleArgs,
   remotePaneCommandArgs,
+  remoteSendKeyArgs,
   remotePaneCwdArgs,
   remoteSessionAgeArgs,
   parseSessionAge,
@@ -47,9 +74,17 @@ import {
   type RemoteEndPlan,
   type RemoteNodeOwnerResolver
 } from './remote-end'
+import {
+  planRelayAttach,
+  placementIsRemote,
+  type RelayAttachRefusal,
+  type RelayNodePlacement,
+  type RelayRemoteRef
+} from './relay-attach-plan'
 import { RemoteSessionIndex, type SessionVerdict } from './remote-ssh/remote-session-index'
-import { isSshProgram, nativeExecFileAsync, nativeMux, useNativeSsh } from './remote-ssh/native/native-runtime'
+import { isSshProgram, nativeExecFileAsync, nativeMux, resolveSshProgram, useNativeSsh } from './remote-ssh/native/native-runtime'
 import { NativeSshPty } from './remote-ssh/native/native-pty'
+import { windowsConptySpawnOptions } from './windows-conpty-dll'
 import { remotePtySpawnGate, type SpawnSlot } from './remote-ssh/pty-spawn-gate'
 import type { SshConnection } from '../shared/ssh'
 import { recordPendingRemoteKill, type PendingRemoteKill } from './pending-remote-kills'
@@ -57,12 +92,21 @@ import { probeAgentSockToPin } from './remote-ssh/agent-probe'
 import { parsePaneCursor } from './pane-cursor'
 import { classifyPaneCwd } from './pane-cwd'
 import {
+  localCaptureVisibleArgs,
+  parseVisibleCapture,
+  unavailableCapture,
+  visibleCaptureRoute,
+  type VisibleCapture
+} from './capture-route'
+import { controlInputPlan, remoteControlInputPlan } from './pane-input'
+import {
   recordFreshSpawnOwner,
   forgetPaneOwner,
   shouldRecordOwnership
 } from './agents/pane-ownership'
 import { PANE_OWNER_FMT, foregroundArgvArgs, paneOwnerFrom, parseCombinedPaneOwner, parsePaneOwner } from './agents/pane-owner'
 import { binariesFor, isAgentPane, type PaneOwner } from '../shared/agents/pane-owner-predicate'
+import { PANE_PROBE_TIMEOUT_MS, WINDOWS_PANE_PROBE_TIMEOUT_MS } from './agents/pane-probe'
 import { readSpawnResources, spawnResourceNote } from './spawn-resources'
 import {
   primePtyCeiling,
@@ -77,9 +121,14 @@ import {
   TMUX_SOCKET,
   sessionName,
   isSessionName,
+  exactPaneTarget,
+  exactSessionTarget,
   localPasteDelivery,
+  localTmuxEnterArgs,
+  pasteBufferName,
   runPasteDelivery
 } from './tmux-naming'
+import { endsWithBackslash, localTypedArgs, localTypedEnv, typedLines, typeThenSubmitWhenSettled } from './typed-input'
 import { encodeSendKeysHex } from './tmux-control'
 import {
   ZELLIJ_NESTING_ENV,
@@ -102,11 +151,19 @@ import {
 import { normalizeSessionBackend } from '../shared/session-backend'
 import { releasePty, type ReleasablePty } from './pty-release'
 import { terminateWindowsProcessTree } from '../session-host/windows-process-tree'
+import { NESTED_AGENT_ENV_STRIP } from './nested-agent-env'
 import { effectiveSize, type PtySize } from './pty-size'
+import { DaReplyGate, DA_REPLY_TTL_OTHER_MS, DA_REPLY_TTL_TMUX_MS } from './da-reply-gate'
 import { machOArch, archMismatch } from './macho-arch'
-import { writeScrollback, readScrollback, deleteScrollback } from './scrollback-store'
+import {
+  writeScrollback,
+  readScrollback,
+  deleteScrollback,
+  prepareScrollbackSeed,
+  scrollbackSeedTmuxArgs
+} from './scrollback-store'
 import { snapshotDue } from './scrollback-cadence'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { claudeConfigDirFor } from './claude-config-dir'
 import { envPathKey, findExecutableSync, findInPathString, resolveShellPath, shellPathNow } from './exec-path'
 import {
@@ -126,7 +183,7 @@ import { NODE_ID_MAX, isSafeNodeId, isSafeRemoteHome } from './remote-safety'
 import { remoteAccountScopeEnvArgs } from './remote-account-env'
 import { presenceHub } from './presence/hub'
 import {
-  codexLauncherDir,
+  codexLauncherPathDir,
   forgetCodexThreadIdentitiesForNode,
   installCodexLauncher
 } from './codex-identity-proxy'
@@ -134,8 +191,12 @@ import { ensureNodeToken, ensureRemoteNodeToken, sweepNodeToken } from './agents
 import { clearNode as clearNodeAgentStatus } from './agent-status-mirror'
 import {
   capabilityAgentId,
+  submitsSeparately,
   hasSharedIdentity,
+  readsScreenDialogs,
+  interruptsFromChat,
   setCustomAgentBaseResolver,
+  typesChatInput,
   vanillaEnvStripPattern,
   type AgentId
 } from '../shared/agents/config'
@@ -154,7 +215,7 @@ import {
   stageRemoteSessionEnv
 } from './remote-ssh/session-env'
 import { foregroundProcessGroup, parsePaneProcess } from './pane-process'
-import { isShellCommand } from '../shared/agents/pane'
+import { isLaunchShell, isShellCommand } from '../shared/agents/pane'
 // Third persistence backend, selected when no local tmux was found (primarily Windows, where
 // tmux does not exist at all) — see docs/windows-session-host.md. Deliberately a thin, separate
 // module rather than inline here: this is the one narrow seam this file needed to grow for a
@@ -166,17 +227,38 @@ import {
   sessionHostHasSession,
   sessionHostKillSession,
   sessionHostListSessions,
+  sessionHostListSessionsDetailed,
+  type SessionHostListing,
   sessionHostPaneCommand,
   sessionHostMessageOwner,
   sessionHostMessagePasteReady,
   sessionHostMessageEnvelope,
   sessionHostSendKeys,
   sessionHostSupported,
-  SessionHostProtocolCompatibilityError
+  sessionHostTerminateOwner,
+  sessionHostWriteDetached,
+  SessionHostProtocolCompatibilityError,
+  watchExistingSessionHostPty,
+  sessionHostSupportsWatch,
+  sessionHostCaptureVisible,
+  sessionHostPaneCwd,
+  sessionHostMouseTracking,
+  sessionHostExecuteLaunch
 } from './session-host-backend'
 import type { SessionHostPty } from './session-host-pty'
+import type { SessionHostReaperBackend, SessionInfo } from './session-budget'
+import type { SessionHostShellDialect } from '../session-host/protocol'
+import {
+  executeLaunchIntent,
+  readPromptFileBounded,
+  windowsLaunchDialectForShell,
+  type LaunchIntentDeps
+} from './launch-intent-execute'
 import { NativeWindowsPane } from './native-windows-pane'
+import { terminatePaneOwner } from '../session-host/terminate-owner'
 import type { ProjectSpawnOverrides, ProjectSpawnOverridesReader } from './project-spawn-overrides'
+import { buildRelayLaunch, relayLaunchAgentKnown, relayLaunchDialect, relayLaunchPreflight, type RelayLaunchContext, type RelayLaunchRequest } from './relay-launch'
+import { RELAY_KEY_GAP_MS, rawKeyBytes, tmuxKeyArgs, type RelayKey } from './relay-keys'
 
 // How often we snapshot a live tmux session's scrollback to disk, so a machine reboot (which
 // kills the tmux server) can still replay recent output on cold restart. A final snapshot also
@@ -227,6 +309,31 @@ const PROJECT_OVERRIDES_TIMEOUT_MS = 2_000
  * that appears frozen for that whole time.
  */
 const PROBE_TIMEOUT_MS = 6_000
+
+/**
+ * Ceiling for the SYNCHRONOUS tmux calls on the boot/spawn path (`ensureTmux`'s `source-file`,
+ * `ensureUpdateEnvKeys`' `show-options` / `set-option`). They block the main thread, and one runs
+ * before `createWindow`: against a tmux server that accepts the connection but never answers
+ * (stuck on a blocked client write, or SIGSTOPped) an unbounded call froze main with no window
+ * and no error — a 2026-10 repro held a client 4.05 s, exactly the wedged
+ * listener's lifetime, i.e. forever against a server that never recovers. A healthy server
+ * answers these in milliseconds, so 2 s only ever fires on a wedge. `vm_stat` already has 5 s.
+ */
+export const TMUX_BOOT_CMD_TIMEOUT_MS = 2_000
+
+/**
+ * After a `show-options` / `set-option` in `ensureUpdateEnvKeys` times out, how long it runs no
+ * synchronous tmux call at all. Every spawn passes the account-scope names, so without it each
+ * later spawn on a slow-but-alive server would block main for up to TMUX_BOOT_CMD_TIMEOUT_MS
+ * again (a 20-terminal restore: about 40 s of stalls). Once it ends the next spawn probes again,
+ * so a server that recovered is still learned.
+ */
+export const TMUX_UPDATE_ENV_COOLDOWN_MS = 60_000
+
+/** Outcome of one bounded synchronous tmux call. `timeout` is a wedged server and is LOGGED;
+ *  `failed` is the ordinary "no server running yet" exit and stays silent, as it always was.
+ *  Callers fail open on both — neither is `ok: true` with empty output. */
+type TmuxSyncResult = { ok: true; stdout: string } | { ok: false; reason: 'timeout' | 'failed' }
 
 /**
  * `execFile`, bounded. Wrapped HERE rather than at the call sites so a new one cannot forget: the
@@ -284,6 +391,25 @@ function runWithStdin(file: string, args: readonly string[], input: string): Pro
   return p as unknown as Promise<unknown>
 }
 
+/**
+ * The typed chat delivery's LOCAL leg (core/typed-input.ts): `/bin/sh` running the fixed script,
+ * with the tmux path in `env`. Kept apart from `runWithStdin` so the one helper that starts a shell
+ * only ever receives that fixed script — a shared runner handed `/bin/sh` by one caller is a shell
+ * for every caller's arguments (CodeQL reads it that way, and so should a reviewer). Same bounds
+ * as `runWithStdin`: `PROC_TIMEOUT_MS`, rejection on a non-zero exit, a swallowed EPIPE.
+ */
+function runTypedScript(args: readonly string[], input: string, env: NodeJS.ProcessEnv): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = execFile('/bin/sh', [...args], { timeout: PROC_TIMEOUT_MS, env }, (err) =>
+      err === null ? resolve() : reject(err)
+    )
+    child.stdin?.on('error', () => {
+      /* child gone; the exit code is what decides success */
+    })
+    child.stdin?.end(input)
+  })
+}
+
 // Minimal tmux config so the user's ~/.tmux.conf never interferes. The tmux server
 // (under our socket) keeps sessions alive while no client is attached, which is what
 // gives us continuity across node remounts and full app restarts.
@@ -325,7 +451,12 @@ export const ACCOUNT_SCOPE_UPDATE_ENV: readonly string[] = [
   ...AUTH_ENV_STRIP,
   'CODEX_HOME',
   'NODETERM_CODEX_ACCOUNT_ID',
-  ...CODEX_AUTH_ENV_STRIP
+  ...CODEX_AUTH_ENV_STRIP,
+  // The nested-session markers ride along for exactly the auth-strip reason stated above: the
+  // shared tmux server inherits the env of the client that STARTS it, so deleting these from each
+  // client env alone would leave a server seeded by an app launched inside a Claude Code session
+  // handing them back to every session created afterwards.
+  ...NESTED_AGENT_ENV_STRIP
 ]
 
 // LEAD-PANE WIDTH (issue #119): `leadPaneWidth` (settings.tmuxLeadPaneWidth) is OPT-IN and 0 by
@@ -436,8 +567,6 @@ function findTmux(resourcesPath?: string): string | null {
   })
 }
 
-/** Resolve an absolute ssh path (GUI apps don't inherit the shell PATH). */
-let cachedSsh: string | null | undefined
 /**
  * macOS-only diagnostic for the recurring release-clobber incident: `electron-builder --x64`
  * rebuilds node-pty IN PLACE in node_modules, leaving an x86_64 spawn-helper that an arm64 app
@@ -471,14 +600,14 @@ function spawnHelperArchMismatch(): string | null {
   return null
 }
 
+/**
+ * The ssh program for remote side-calls and remote terminals (native-runtime.ts
+ * `resolveSshProgram`): the binary, else — under the native transport only — the `ssh` sentinel
+ * every runner here routes to NativeMux (runAsync / runWithStdin / NativeSshPty), so a Windows
+ * machine without the OpenSSH Client feature is not refused as "no ssh". POSIX: unchanged.
+ */
 function findSsh(): string | null {
-  if (cachedSsh !== undefined) return cachedSsh
-  // Subprocess-free (was a sync login-shell `command -v ssh` + an `ssh -V` spawn per fallback,
-  // all blocking the main thread). A MISS is only memoized once the async login-shell PATH
-  // probe has settled — before that a custom-location ssh would be cached away forever.
-  const found = findExecutableSync('ssh', ['/usr/bin/ssh', '/usr/local/bin/ssh', '/opt/homebrew/bin/ssh'])
-  if (found || shellPathNow() !== undefined) cachedSsh = found
-  return found
+  return resolveSshProgram()
 }
 
 // resolveShellPath (the one async login-shell PATH probe) lives in exec-path.ts now, shared by
@@ -631,6 +760,16 @@ function normalizeSize(cols: number, rows: number): PtySize {
 }
 
 /**
+ * The same machine, as far as a `requireRemote` join is concerned: host, user (`''` when unset) and
+ * port (22 when unset). The ControlMaster path is deliberately not compared — two views of one host
+ * may hold different masters for it — and neither are identity file or extra args, which change how
+ * we log in, not where the session runs.
+ */
+function sameSshEndpoint(a: SshConnection, b: SshConnection): boolean {
+  return a.host === b.host && (a.user ?? '') === (b.user ?? '') && (a.port ?? 22) === (b.port ?? 22)
+}
+
+/**
  * Hand a remote spawn's gate slot back the moment its pty produces its first byte — the cheapest
  * signal that the ssh channel is up and the host has answered.
  *
@@ -652,6 +791,19 @@ function releaseSpawnSlotOnOutput(session: Session | undefined, release: SpawnSl
     // A pty that cannot be listened to is one we cannot pace against; do not hold the queue for it.
     release()
   }
+}
+
+/**
+ * Marks a join-only create that `spawnNew` PROVED has a live session-host generation to watch (the
+ * host advertised `watch-attach` and answered `hasSession` strictly). A symbol, not a
+ * `PtyCreateOptions` field: that type is the `pty:create` wire payload, and a symbol cannot arrive
+ * over IPC, the WS bridge or the relay, so it is set only inside this process. `spawnSession` turns it
+ * into a read-only `watchExistingSessionHostPty` — no spawn plan, no size claim, no pause ticket.
+ */
+const SESSION_HOST_WATCH: unique symbol = Symbol('nodeterm.sessionHostWatch')
+type SessionHostWatchOptions = PtyCreateOptions & { readonly [SESSION_HOST_WATCH]?: true }
+function isSessionHostWatch(options: PtyCreateOptions): boolean {
+  return (options as SessionHostWatchOptions)[SESSION_HOST_WATCH] === true
 }
 
 interface Session {
@@ -731,6 +883,8 @@ interface Session {
    *  create re-attaches with `new-session -A`. It is the precondition for the idle reap — see
    *  pty-reap.ts — and it is exactly the condition `persisted` is computed from at spawn. */
   tmuxBacked: boolean
+  /** One DA1/DA2 answer per query from however many viewers answer it (issue #1172, da-reply-gate.ts). */
+  daReplies: DaReplyGate
   /** When the reap sweep first saw this session with nobody attached (no live subscriber, no relay
    *  sink); `null` while somebody is. See `reapTick`. */
   unwatchedSince: number | null
@@ -759,6 +913,15 @@ interface Session {
   /** True when this node had an `accountId` but its config dir was gone at spawn, so we fell back
    *  to the system account. `create()` surfaces it to the renderer (warning chip). */
   accountFallback?: boolean
+  /** The spawn that created this session chained the cold-restore scrollback seed onto its
+   *  `new-session` (see scrollback-store.ts). `create()` surfaces it so the renderer does not
+   *  replay the same snapshot into its emulator. */
+  scrollbackSeeded?: boolean
+  /** Set once `join` has warned that this session holds a remote-only node's id somewhere other
+   *  than that node's host (`held-elsewhere`). A watcher retries its join every 2/4/8/15 s for as
+   *  long as the link lives, and every retry is refused the same way, so the warning is logged once
+   *  for the life of this held session; a later session under the same id warns again. */
+  heldElsewhereWarned?: boolean
   /**
    * This session is backed by the session-host process (docs/windows-session-host.md), not a
    * local tmux — selected only when no local tmux was found (primarily Windows). `session.proc`
@@ -773,10 +936,65 @@ interface Session {
    *  so every path that would talk to the tmux socket asks this first. */
   zellij?: boolean
   sessionHost?: boolean
+  /**
+   * Session-host only (`pty:execute-launch`, launch-intent-execute.ts). The dialect the HOST
+   * reported for this exact generation — never re-derived here, because a warm attach after an app
+   * restart must answer with what the live shell actually is, not with today's settings. Absent on
+   * every other backend, on POSIX, and for a generation spawned before the host recorded one.
+   */
+  launchDialect?: SessionHostShellDialect
+  /** The agent this session was spawned for and the PATH it was spawned with: the trusted
+   *  expected owner and the executable search path for an `executeLaunch`. Session-host only. */
+  launchAgentId?: string
+  launchPath?: string
+  /**
+   * A read-only session-host `watch-attach` client (a joinOnly create `spawnNew` proved has a live
+   * generation to watch, `SESSION_HOST_WATCH`). Never indexed, and invisible to the persistKey
+   * lookups (`sessionByPersistKey`, `liveSessionForNode`): it cannot type, so an owner joining it, or
+   * a background write going through it, would lose every keystroke.
+   */
+  watcherClient?: boolean
 }
 
 /** Sinks for a detached session whose output is served somewhere other than the renderer
  * (the relay host). The PTY is otherwise identical to a normal session. */
+/** The machine-local records a relay attach is decided from (see `relay-attach-plan.ts`). */
+export interface RelayNodeResolver {
+  /** Every project holding this node id, as THIS machine recorded it. */
+  placements(nodeId: string): readonly RelayNodePlacement[]
+  /** The live ControlMaster (+ its connect-time setup facts) for a connection scope. */
+  refFor(scopeId: string): RelayRemoteRef | undefined
+  /** Is this project an SSH project, per the index (identity, not liveness)? */
+  projectIsRemote(projectId: string): boolean
+}
+
+export type RelayAttachPrep =
+  | {
+      kind: 'refused'
+      reason: RelayAttachRefusal | 'codex-account'
+      /** One sentence the phone can show as-is. */
+      message: string
+    }
+  | {
+      kind: 'ready'
+      remote: boolean
+      /** Does the session exist RIGHT NOW (fail-safe toward "exists")? Ask before `attach`. */
+      sessionExists(): Promise<boolean>
+      /** The current visible screen, '' when there is none. For a `scroll: 'local'` stream this is
+       *  the emulator's FULL buffer instead, so the phone holds the history it will scroll itself. */
+      snapshot(): Promise<string>
+      /** Spawn the relay-served client; rejects when nothing could be started. */
+      attach(sinks: DetachedSinks): Promise<string>
+      /** Who scrolls this stream's history: `host` = a tmux behind the pty (the wheel drives its
+       *  copy-mode), `local` = no tmux in front (session host / plain shell) — the viewer's own
+       *  emulator holds the history. See `scrollRoute`. */
+      scroll: 'host' | 'local'
+      /** Present only when the attach was asked to launch an agent AND this machine may: run it
+       *  once, after `attach`, and only when `sessionExists` said the session was NOT there.
+       *  Resolves true when the launch line was delivered. See `relay-launch.ts`. */
+      launch?: () => Promise<boolean>
+    }
+
 export interface DetachedSinks {
   onData(data: string): void
   onExit(exitCode: number): void
@@ -788,6 +1006,36 @@ export interface DetachedSinks {
    *  phone build today, which ignores the relay's `Resized` frame — makes the sink's own size a
    *  CEILING for the shared session: a viewer that cannot adapt would wrap a wider pty's output. */
   adaptsToSize?: boolean
+}
+
+/**
+ * The working directory a LOCAL tmux CLIENT is spawned in (issue #1131) — never the node's own
+ * directory, which reaches tmux only through `new-session -c`.
+ *
+ * Any client can be the one that STARTS the shared `-L node-terminal` server, and the server keeps
+ * that client's cwd for the rest of its life. From tmux 3.7, `spawn.c` applies a new pane's `-c`
+ * only when the SERVER's own `getcwd()` succeeds; once the directory the server started in is
+ * deleted (a removed worktree, a cleaned-up station), `getcwd()` fails, the `chdir` is skipped and
+ * every new pane on the server inherits the deleted directory, whatever `-c` said. MEASURED on a
+ * locally built tmux 3.7c (private socket): server started from a dir that was then removed → a
+ * `new-session -c <proj>` pane at `<gone> (deleted)`; the same sequence with the client in $HOME →
+ * the pane at `<proj>`. tmux 3.4–3.6 honour `-c` either way. The home directory is what the issue's
+ * reporter and every terminal emulator use; `/` is the fallback when even that is missing.
+ *
+ * Not for the plain-shell fallback: there the spawned process IS the pane and needs the project
+ * cwd. A server started by an earlier build keeps its old cwd until it is restarted.
+ */
+export function localTmuxClientCwd(
+  home: string = os.homedir(),
+  isDir: (p: string) => boolean = (p) => {
+    try {
+      return fs.statSync(p).isDirectory()
+    } catch {
+      return false
+    }
+  }
+): string {
+  return home && isDir(home) ? home : '/'
 }
 
 /**
@@ -892,6 +1140,13 @@ export const SHADOW_CMD_TIMEOUT_MS = 5_000
  */
 export const BACKGROUND_WRITE_LINGER_MS = 10_000
 
+/** The chat view's screen check for Claude (shared/agents/claude-screen.ts): a refusal, or null. */
+function screenGate(screen: string): ChatPromptBlocked | null {
+  const read = readClaudeScreen(screen)
+  if (!claudeScreenBlocksInput(read)) return null
+  return { blocked: 'screen', dialog: read.kind === 'dialog' ? read.text : null }
+}
+
 /**
  * Manages all live PTY processes and bridges them to the renderer over IPC.
  *
@@ -901,8 +1156,30 @@ export const BACKGROUND_WRITE_LINGER_MS = 10_000
  * survives, so reopening the node or restarting the app reattaches and continues
  * where it left off. Without tmux, it falls back to a plain shell (no persistence).
  */
+/** How long a chat-view interrupt waits for Claude to put the interrupted prompt back in its input
+ *  box (MEASURED on 2.1.318: 0.05-0.11 s after the Esc), and how often it looks. Also the wait for
+ *  the box to read empty after the Ctrl-Us that clear it. */
+export const INTERRUPT_RESTORE_WAIT_MS = 1500
+export const INTERRUPT_RESTORE_POLL_MS = 150
+/** Bursts of Ctrl-U `takeBackInterruptedPrompt` sends at most; each must end the draft earlier. */
+export const INTERRUPT_CLEAR_MAX_ROUNDS = 20
+
+/** Where `text` ends in `whole` when it ends before `limit`, the latest such place; null if nowhere. */
+export function endsEarlierIn(whole: string, text: string, limit: number): number | null {
+  if (text.length >= limit) return null
+  const start = whole.lastIndexOf(text, limit - text.length - 1)
+  return start < 0 ? null : start + text.length
+}
+
+/** Gap between a paste and its separate Enter for SEPARATE_SUBMIT_AGENTS (the rename path's
+ *  measured shape: paste, then Enter as its own tmux invocation). */
+const SEPARATE_SUBMIT_DELAY_MS = 150
+
 export class PtyManager {
   private sessions = new Map<string, Session>()
+  /** persistKey -> the agent id its pane was created for (this app run). `sendText` asks it so an
+   *  agent in SEPARATE_SUBMIT_AGENTS gets its Enter as a second write (see `sendText`). */
+  private agentByKey = new Map<string, string>()
   /** persistKey (node id) → live sessionId. The index that makes `pty:create` idempotent:
    *  a second client asking for the same node subscribes to the running session. */
   private byPersistKey = new Map<string, string>()
@@ -1039,6 +1316,17 @@ export class PtyManager {
   private overridesInFlight = new Map<string, Promise<ProjectSpawnOverrides | null>>()
   /** "Which SSH host owns this node?", from the persisted index — see `setRemoteNodeOwner`. */
   private remoteNodeOwner: RemoteNodeOwnerResolver | null = null
+  /** "Is this project an SSH project?", from the index — see `setSshProjectCheck`. */
+  private isSshProject: ((projectId: string) => boolean) | null = null
+  /** Machine-local records the relay host's attach is decided from — see `setRelayNodeResolver`. */
+  private relayNodes: RelayNodeResolver | null = null
+  /** Host-authoritative launch facts for a phone's `pty.attach { launch }` (see relay-launch.ts).
+   *  Null — the Server Edition, which has no relay host, and every test that does not wire one —
+   *  means no relay launch is ever performed. */
+  private relayLaunchContext: (() => RelayLaunchContext) | null = null
+  /** Node ids a relay launch was delivered to recently: two phones attaching in the same instant
+   *  can both see "fresh", and only one of them may type. */
+  private relayLaunched = new Set<string>()
   /** ONE shared snapshot interval for all persisted sessions — a per-session interval spawned
    *  one tmux/ssh capture subprocess per session per tick, forever, even for idle terminals. */
   private snapshotTimer: ReturnType<typeof setInterval> | null = null
@@ -1072,7 +1360,7 @@ export class PtyManager {
    *  - `size`: the effective grid the painter last enforced. With only a control client attached
    *    the pane follows `refresh-client -C <cols>x<rows>`, so this is what a shadow re-asserts.
    *  - `remote`: this node's tmux ran on a REMOTE host (an SSH project) — over that project's
-   *    ControlMaster, on the `nodeterm-rmt` socket THERE. Our local socket holds no session for it;
+   *    ControlMaster, on the `node-terminal` socket THERE. Our local socket holds no session for it;
    *    at best nothing, at worst the local orphan a create issued with the master down once left
    *    under the same name. Never shadow it locally.
    *
@@ -1109,6 +1397,9 @@ export class PtyManager {
   private readonly confirmedProcessRun: ConfirmedProcessRun
   /** Injectable only so Windows-only routing stays behavior-testable on every CI host. */
   private readonly runtimePlatform: NodeJS.Platform
+  /** The direct-ConPTY kill (`terminateForeground`). A field, not a deps entry, so a test can swap
+   *  it on an instance the same way the pane-owner tests reach `tmuxPath`; production never does. */
+  private terminateProcessTree: (pid: number) => Promise<void> = (pid) => terminateWindowsProcessTree(pid)
 
   constructor(
     deps: {
@@ -1227,7 +1518,9 @@ export class PtyManager {
     // enforced (so the pane is not left to reflow), and whether this node's tmux was REMOTE (so it
     // is never shadowed against our local socket). The `Session` holding both goes with `forget`
     // below; this is the record that survives it.
-    if (session.persistKey)
+    // Not for a read-only watch client: it never enforced a size, and a later shadow would push
+    // whatever it reported into the pane (`shadowAttach`).
+    if (session.persistKey && !session.watcherClient)
       this.released.set(session.persistKey, {
         sessionId,
         size: session.appliedSize,
@@ -1292,7 +1585,7 @@ export class PtyManager {
     if (this.zellijKeys.has(persistKey)) return null
     const known = this.released.get(persistKey)
     // A remote (SSH-project) node's tmux server is on the FAR host, reached over that project's
-    // ControlMaster on the `nodeterm-rmt` socket. A local `-C attach -t nt-<id>` here would find
+    // ControlMaster, on the HOST's `node-terminal` socket. A local `-C attach -t nt-<id>` here would find
     // nothing — or, if a create once ran with the master down, the LOCAL orphan wearing this node's
     // name, which is a different machine's idea of the node and must never be typed into. Routing
     // control mode over ssh is a separate job; refusing is the honest answer until it exists.
@@ -1364,8 +1657,9 @@ export class PtyManager {
    * the session under it, and the shadow dies with it.
    *
    * Socket-scoped because `nt-<node>` is only unique within a socket: shadows are attached on the
-   * LOCAL socket only, and a genuinely attached session of the same name on `nodeterm-rmt` (an SSH
-   * host's own sessions) keeps its exemption.
+   * LOCAL socket only, and a genuinely attached session of the same name on the legacy
+   * `nodeterm-rmt` socket (what a pre-unification build's SSH projects left on this host) keeps its
+   * exemption.
    */
   shadowedTmuxSessions(socket: string): string[] {
     if (socket !== TMUX_SOCKET) return []
@@ -1464,6 +1758,8 @@ export class PtyManager {
    *     re-used by whoever attached it, and a write does not need a session-scoped client.
    *  3. **the shared control client** (`sharedClientFor`) — one `tmux -C` child for the whole
    *     server, because `send-keys -t <session>` is a server-wide command.
+   *  A released **session-host** node (Windows) takes none of tiers 2–3: the host writes by session
+   *  name (`writeDetachedV1`), so there is no client to pick.
    *
    * Returns whether the keys were delivered. **A false is never retried on another client**: a
    * timed-out `send-keys` may well have run — control mode loses the REPLY, not necessarily the
@@ -1500,6 +1796,18 @@ export class PtyManager {
     if (this.zellijKeys.has(persistKey)) {
       const run = settings.tmuxEnabled ? this.zellijRun() : null
       return run ? zellijWriteChars(run, sessionName(persistKey), data) : false
+    }
+    // A released SESSION-HOST node: the host writes by name, no attachment needed
+    // (`writeDetachedV1`). Same refusals as below — no released record, or a remote one, is no
+    // claim — but NOT gated on `ptyShadowClients`: that switch governs `tmux -C` children, and
+    // this leg spawns none. An older host refuses the verb; that is a plain `false`, never a
+    // fallback to `sendKeys` (a different delivery shape) and never a retry.
+    const releasedHost = this.released.get(persistKey)
+    if (releasedHost?.sessionHost) {
+      if (releasedHost.remote || !settings.tmuxEnabled || !sessionHostSupported()) return false
+      const hostTarget = sessionName(persistKey)
+      if (!isSessionName(hostTarget)) return false
+      return sessionHostWriteDetached(hostTarget, data)
     }
     if (!this.tmuxPath || !settings.tmuxEnabled) return false
     // The kill switch, and the reason it sits BELOW tier 1: the painter is the session's own pty,
@@ -1675,6 +1983,16 @@ export class PtyManager {
   }
 
   /**
+   * Wire "is this machine-local project id an SSH project?", answered from the workspace INDEX —
+   * the machine-local record, never a node's own fields (issue #1186). With it, `spawnRefusal`
+   * refuses a local spawn for a node whose owning project runs on another machine even when the
+   * caller forgot to route it remotely. Unwired (tests, early boot) = no such refusal.
+   */
+  setSshProjectCheck(check: ((projectId: string) => boolean) | null): void {
+    this.isSshProject = check
+  }
+
+  /**
    * The project's contribution to THIS spawn — bounded and fail-open on every path.
    *
    *  - no reader wired, or no `ownerProjectId` (the pane is UNPROVEN — see PtyCreateOptions) ⇒ no
@@ -1751,12 +2069,39 @@ export class PtyManager {
     // The tmux server outlives the app, so it won't re-read `-f` on relaunch. Push the
     // (possibly updated) config into a running server now so new bindings apply immediately;
     // a no-op error when no server exists yet (the next session loads it fresh via `-f`).
+    // Bounded: this runs before the first window exists. A timeout keeps tmux
+    // resolved — only the config push is skipped, and runTmuxSync has already logged it.
+    this.runTmuxSync(['source-file', this.confPath], false)
+  }
+
+  /** Per-instance so a test can prove the bound in milliseconds; production never changes it. */
+  tmuxBootCmdTimeoutMs = TMUX_BOOT_CMD_TIMEOUT_MS
+
+  /**
+   * One synchronous tmux call on our socket, bounded by `tmuxBootCmdTimeoutMs`. SIGKILL, not the
+   * default SIGTERM: a wedged client that ignores or never services SIGTERM would keep
+   * `execFileSync` waiting on its exit, which is the very hang this bound exists to end. The
+   * signal goes to the short-lived tmux CLIENT we just spawned — never to the server, which holds
+   * every session and is not touched.
+   */
+  private runTmuxSync(args: string[], capture: boolean): TmuxSyncResult {
+    if (!this.tmuxPath) return { ok: false, reason: 'failed' }
     try {
-      execFileSync(this.tmuxPath, ['-L', TMUX_SOCKET, 'source-file', this.confPath], {
-        stdio: 'ignore'
+      const out = execFileSync(this.tmuxPath, ['-L', TMUX_SOCKET, ...args], {
+        stdio: capture ? ['ignore', 'pipe', 'ignore'] : 'ignore',
+        timeout: this.tmuxBootCmdTimeoutMs,
+        killSignal: 'SIGKILL'
       })
-    } catch {
-      // no server running yet — ignore
+      return { ok: true, stdout: out ? out.toString() : '' }
+    } catch (error) {
+      if ((error as { code?: unknown } | null)?.code === 'ETIMEDOUT') {
+        console.warn(
+          `[pty] tmux ${args[0]} on -L ${TMUX_SOCKET} timed out after ${this.tmuxBootCmdTimeoutMs}ms` +
+            ' — the tmux server is not answering; continuing without it'
+        )
+        return { ok: false, reason: 'timeout' }
+      }
+      return { ok: false, reason: 'failed' }
     }
   }
 
@@ -1768,6 +2113,8 @@ export class PtyManager {
   /** `update-environment` names already pushed to the running server this app-run (plus the
    *  conf-baked set), so a custom agent's spawn costs at most one `set-option` per NEW key. */
   private updateEnvKeys: Set<string> | null = null
+  /** Epoch ms until which `ensureUpdateEnvKeys` makes no tmux call (a recent timeout). */
+  private updateEnvCooldownUntil = 0
 
   /** Make the shared tmux server copy these client-env names into new sessions. The conf bakes
    *  the fixed gateway list; a CUSTOM agent's env keys are user-defined and can only be appended
@@ -1782,33 +2129,34 @@ export class PtyManager {
       (n) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(n) && n !== 'PATH' && n !== 'LANG'
     )
     if (!wanted.length) return
+    if (Date.now() < this.updateEnvCooldownUntil) return
     if (!this.updateEnvKeys) {
+      const shown = this.runTmuxSync(['show-options', '-g', 'update-environment'], true)
+      // A wedged server: stop here. Every `set-option` below would wait out the same bound — one
+      // stall per new name on the spawn path — and leaving the cache unset lets a spawn after the
+      // cooldown probe a recovered server properly. The spawn itself goes ahead.
+      if (!shown.ok && shown.reason === 'timeout') {
+        this.updateEnvCooldownUntil = Date.now() + TMUX_UPDATE_ENV_COOLDOWN_MS
+        return
+      }
       this.updateEnvKeys = new Set(MODEL_GATEWAY_ENV_KEYS)
-      try {
-        const out = execFileSync(
-          this.tmuxPath,
-          ['-L', TMUX_SOCKET, 'show-options', '-g', 'update-environment'],
-          { stdio: ['ignore', 'pipe', 'ignore'] }
-        ).toString()
-        for (const m of out.matchAll(/update-environment\[\d+\]\s+(\S+)/g)) {
+      // `failed` is "no server yet" — the conf list is what a fresh server will have.
+      if (shown.ok) {
+        for (const m of shown.stdout.matchAll(/update-environment\[\d+\]\s+(\S+)/g)) {
           this.updateEnvKeys.add(m[1])
         }
-      } catch {
-        /* no server yet — the conf list is what a fresh server will have */
       }
     }
     for (const name of wanted) {
       if (this.updateEnvKeys.has(name)) continue
-      try {
-        execFileSync(
-          this.tmuxPath,
-          ['-L', TMUX_SOCKET, 'set-option', '-ga', 'update-environment', name],
-          { stdio: 'ignore' }
-        )
-        this.updateEnvKeys.add(name)
-      } catch {
-        /* no server yet — fresh-server sessions inherit the client env directly */
+      const set = this.runTmuxSync(['set-option', '-ga', 'update-environment', name], false)
+      if (set.ok) this.updateEnvKeys.add(name)
+      // One timeout per call, not per name: the rest would only wait out the same wedge.
+      else if (set.reason === 'timeout') {
+        this.updateEnvCooldownUntil = Date.now() + TMUX_UPDATE_ENV_COOLDOWN_MS
+        break
       }
+      /* `failed`: no server yet — fresh-server sessions inherit the client env directly */
     }
   }
 
@@ -1923,14 +2271,97 @@ export class PtyManager {
     platform().handle(IPC.ptySendText, (persistKey: string, text: string, enter?: boolean) =>
       this.sendText(persistKey, text, enter === undefined ? undefined : { enter })
     )
+    platform().handle(IPC.ptySendChatPrompt, (persistKey: string, text: string, agentId: unknown) =>
+      // `agentId` crosses a process boundary: it only picks the screen reader, and a non-string
+      // picks none (plain `sendText`), never a wrong one.
+      this.sendChatPrompt(persistKey, text, typeof agentId === 'string' ? agentId : '')
+    )
+    platform().handle(IPC.ptySendToEmptyPrompt, (persistKey: string, text: string, agentId: unknown) =>
+      // Like `agentId` above: it only picks the composer reader, and a non-string picks none.
+      this.sendToEmptyPrompt(persistKey, text, typeof agentId === 'string' ? agentId : '')
+    )
+    platform().handle(IPC.ptyReadChatScreen, (persistKey: string, agentId: unknown) =>
+      // Like the chat-prompt handler: `agentId` only picks the screen reader, and a non-string picks none.
+      this.readChatScreen(persistKey, typeof agentId === 'string' ? agentId : '')
+    )
+    platform().handle(IPC.ptyInterruptChat, (persistKey: string, agentId: unknown, sentText: unknown) =>
+      // `agentId` only picks the capability (a non-string picks none: `unsupported`), and `sentText`
+      // is only compared with what the agent put back in its own input box.
+      this.interruptChat(
+        persistKey,
+        typeof agentId === 'string' ? agentId : '',
+        typeof sentText === 'string' ? sentText : undefined
+      )
+    )
+    platform().handle(IPC.ptyPutChatDraft, (persistKey: string, agentId: unknown, text: unknown) =>
+      // `agentId` only picks the capability (a non-string picks none: `unsupported`).
+      typeof text === 'string'
+        ? this.putChatDraft(persistKey, typeof agentId === 'string' ? agentId : '', text)
+        : Promise.resolve({ put: false, reason: 'failed' } as const)
+    )
+    platform().handle(IPC.ptyTakeChatDraft, (persistKey: string, agentId: unknown) =>
+      this.takeChatDraft(persistKey, typeof agentId === 'string' ? agentId : '')
+    )
     platform().handle(IPC.ptyTmuxStatus, () => this.tmuxStatus())
-    platform().handle(IPC.ptyPaneCommand, (persistKey: string) => this.paneCommand(persistKey))
+    platform().handle(IPC.ptyPaneCommand, (persistKey: string, opts?: { resolveUnmounted?: boolean }) =>
+      this.paneCommand(persistKey, opts?.resolveUnmounted === true ? { resolveUnmounted: true } : undefined)
+    )
+    platform().handle(IPC.ptySendPaneKeys, (persistKey: string, data: string) => this.sendPaneKeys(persistKey, data))
     platform().handle(IPC.ptyPaneCwd, (persistKey: string) => this.paneCwd(persistKey))
     // Registered HERE, beside its name-only sibling, rather than in either shell: core owns both
     // reads, so the desktop and the Server Edition are served by one line and cannot drift.
-    platform().handle(IPC.ptyPaneOwner, (persistKey: string) => this.paneOwner(persistKey))
+    platform().handle(IPC.ptyPaneOwner, (persistKey: string, opts?: { resolveUnmounted?: boolean }) =>
+      this.paneOwner(persistKey, opts?.resolveUnmounted === true ? { resolveUnmounted: true } : undefined)
+    )
     platform().handle(IPC.ptyTerminateForeground, (persistKey: string, expectedAgentId?: string) =>
       this.terminateForeground(persistKey, expectedAgentId)
+    )
+    platform().handle(IPC.ptyExecuteLaunch, (persistKey: unknown, request: unknown) =>
+      this.executeLaunch(persistKey, request)
+    )
+  }
+
+  /** Test seam: replace any of `executeLaunch`'s machine-reading dependencies. */
+  private launchIntentDepsOverride: Partial<LaunchIntentDeps> = {}
+
+  private launchIntentDeps(): LaunchIntentDeps {
+    return {
+      platform: this.runtimePlatform,
+      customAgents: () => this.getSettings().customAgents ?? [],
+      // Dynamic: both probe modules import from this file, so a static import would be a cycle.
+      sharedIdentityAvailable: async () =>
+        (await (await import('./codex-identity-caps')).codexIdentityCaps()).shared === true,
+      codexCaps: async () => (await import('./codex-cli')).codexCliCaps(),
+      exists: (candidate) => fs.existsSync(candidate),
+      systemRoot: process.env.SystemRoot,
+      readPromptFile: readPromptFileBounded,
+      execute: sessionHostExecuteLaunch,
+      isProtocolIncompatible: (error) => error instanceof SessionHostProtocolCompatibilityError,
+      ...this.launchIntentDepsOverride
+    }
+  }
+
+  /**
+   * `pty:execute-launch`: encode a semantic agent launch for a node's live local Windows
+   * session-host pane and deliver it through the host's exactly-once ledger. Every other session
+   * answers `unsupported-shell` (nothing read, nothing typed) — see launch-intent-execute.ts.
+   */
+  async executeLaunch(persistKey: unknown, request: unknown): Promise<LaunchIntentExecutionResult> {
+    const live = typeof persistKey === 'string' ? this.liveSessionForNode(persistKey) : undefined
+    const s = live?.[1]
+    return executeLaunchIntent(
+      s && typeof persistKey === 'string'
+        ? {
+            name: sessionName(persistKey),
+            sessionHost: !!s.sessionHost,
+            remote: !!s.sshRemote,
+            launchDialect: s.launchDialect,
+            agentId: s.launchAgentId,
+            pathValue: s.launchPath
+          }
+        : undefined,
+      request,
+      this.launchIntentDeps()
     )
   }
 
@@ -1950,16 +2381,7 @@ export class PtyManager {
       installCommand: hint?.command ?? null,
       installLabel: hint?.label ?? null,
       platform: this.runtimePlatform,
-      persistence: {
-        enabled: this.getSettings().tmuxEnabled,
-        backend:
-          // Zellij when it is selected AND found: that is where a new local terminal goes.
-          this.zellijSelected() && this.zellijBin() && this.zellijSocketFitsFor(TYPICAL_SESSION_NAME)
-            ? 'zellij'
-            : this.runtimePlatform !== 'win32' && available
-              ? 'tmux'
-              : sessionHostSupported() ? 'session-host' : null
-      },
+      persistence: this.persistenceStatus(available),
       ...(this.runtimePlatform !== 'win32'
         ? {
             zellij: {
@@ -1969,6 +2391,21 @@ export class PtyManager {
             }
           }
         : {})
+    }
+  }
+
+  /** `tmuxStatus().persistence`: where a new local terminal goes. */
+  private persistenceStatus(available: boolean): NonNullable<TmuxStatus['persistence']> {
+    const backend =
+      // Zellij when it is selected AND found: that is where a new local terminal goes.
+      this.zellijSelected() && this.zellijBin() && this.zellijSocketFitsFor(TYPICAL_SESSION_NAME)
+        ? 'zellij'
+        : this.runtimePlatform !== 'win32' && available
+          ? 'tmux'
+          : sessionHostSupported() ? 'session-host' : null
+    return {
+      enabled: this.getSettings().tmuxEnabled,
+      backend
     }
   }
 
@@ -2137,6 +2574,7 @@ export class PtyManager {
     const hit = indexed ? this.sessions.get(indexed) : undefined
     if (indexed && hit) return [indexed, hit]
     for (const [id, s] of this.sessions) {
+      if (s.watcherClient) continue
       if (s.persistKey === persistKey || s.nodeId === persistKey) return [id, s]
     }
     return undefined
@@ -2164,6 +2602,7 @@ export class PtyManager {
   private async create(clientId: ClientId, options: PtyCreateOptions): Promise<PtyCreateResult> {
     const key = options.persistKey
     if (!key) return this.spawnNew(clientId, options)
+    if (options.agentId) this.agentByKey.set(key, options.agentId)
     // SECURITY — the choke point for the node id. Every session spawn (local tmux, plain shell,
     // SSH remote) goes through here, `pty:create` validates its payload nowhere, and node ids come
     // from `.nodeterm/project.json` — a file that travels in a cloned/shared repo and is written on
@@ -2222,6 +2661,12 @@ export class PtyManager {
         pendingRecycle.waiters.push({ clientId, options, resolve, reject })
       })
     }
+    // A NEW-ONLY create (a relay guest's node it introduced, `PtyCreateOptions.newOnly`) may only
+    // spawn: a spawn already in flight for this name, or a session this process already holds for it
+    // (the co-attach `join` below, a plain shell that carries the id as `nodeId`), is somebody's
+    // terminal, and joining it is exactly what this option exists to refuse.
+    if (options.newOnly && (this.inflight.get(key) || this.liveSessionForNode(key)))
+      return { sessionId: '', fresh: false, unavailable: 'new-only' }
     // Same-tick race: spawnNew() awaits a `tmux has-session` SUBPROCESS (tens of ms, not a
     // microtask) before spawnSession registers the session in `byPersistKey`, so two clients
     // opening the same node in that window would BOTH miss the index and both spawn — and the
@@ -2306,6 +2751,27 @@ export class PtyManager {
     const existingId = this.byPersistKey.get(persistKey)
     const existing = existingId ? this.sessions.get(existingId) : undefined
     if (!existingId || !existing) return undefined
+    // A node that lives on a remote host never joins a session that is not on THAT host. The match
+    // above is by node id alone, and a LOCAL session can carry a remote node's id (a hosted team
+    // tab's node mounted under it, a pre-`requireRemote` orphan), so joining it would put the remote
+    // node on this machine's shell — the outcome `spawnRefusal` refuses for a spawn. Refused when
+    // the held session is local, or when the create names its master and that master reaches a
+    // different endpoint. A create with no `sshRemote` (its master momentarily down) still joins a
+    // held REMOTE session: it runs on a host, and nothing says it is the wrong one. The held session
+    // is never touched — it may hold work someone typed into it (same rule as prepareRelayAttach).
+    if (
+      options.requireRemote &&
+      (!existing.sshRemote ||
+        (options.sshRemote && !sameSshEndpoint(options.sshRemote.conn, existing.sshRemote.conn)))
+    ) {
+      if (!existing.heldElsewhereWarned) {
+        existing.heldElsewhereWarned = true
+        console.warn(
+          `[pty] ${sessionName(persistKey)} is held ${existing.sshRemote ? 'on another host' : 'on this machine'} but node ${persistKey} must run on its remote host; not joined, and the held session was left untouched`
+        )
+      }
+      return Promise.resolve({ sessionId: '', fresh: false, unavailable: 'held-elsewhere' })
+    }
     // The joining VIEW's composite key: a second client, OR the SAME client's second view (the
     // kanban card modal). Either way it is a distinct subscriber of the one shared session/pty.
     const sub = subKey(clientId, options.viewerId ?? PRIMARY_VIEWER)
@@ -2335,23 +2801,27 @@ export class PtyManager {
     // server returns that one itself when the socket drains. Scoped to THIS view: the other view's
     // (e.g. the still-open modal's) renderer pause is untouched.
     this.releaseFlow(existing, sub, 'renderer')
+    // ONE gate for the three "a real tmux client is behind this join" answers, so they cannot drift:
+    // `tmuxBacked` alone is not it — a session-host session (Windows) is ALSO recorded tmuxBacked
+    // and carries a persistKey, but there is no tmux behind it, and the pty IS the shell.
+    const realTmuxClient = existing.tmuxBacked && !existing.sessionHost
     // A tmux-backed join needs the mouse-tracking mode-enable sequences tmux only emits at its own
     // attach — a mid-stream subscriber missed them, and neither the `screen` capture nor a SIGWINCH
     // redraw re-sends them, so without this the joiner can't wheel-scroll tmux history until a
-    // keystroke. `persistKey` is set iff tmux-backed (local or remote), which is exactly the gate:
-    // our tmux always runs `mouse on`, so enabling these unconditionally matches its client state.
+    // keystroke. Our tmux always runs `mouse on`, so enabling these unconditionally matches its
+    // client state. A session-host joiner must NOT get it: nothing there runs `mouse on`, and the
+    // enabled tracking would send the wheel and drags to the shell as SGR reports instead of
+    // scrolling and selecting (it was gated on `persistKey`, which session-host sessions carry).
     // Rides `base` so it reaches the renderer on BOTH the resized and screen-painted branches.
-    const coAttachMouse = existing.persistKey ? true : undefined
-    // Alt-screen: tmux-backed ONLY, and `tmuxBacked` alone is not that gate — a session-host session
-    // is also recorded tmuxBacked (and carries a persistKey), and switching it (or a plain shell) to
-    // the alternate buffer would hide its only scrollback. See PtyCreateResult.coAttachAltScreen.
-    const coAttachAltScreen = existing.tmuxBacked && !existing.sessionHost ? true : undefined
-    // Same source, different question (and different consumer): a joiner needs to know whether the
-    // session it landed on survives losing a client, because its own unmount may park it.
+    const coAttachMouse = realTmuxClient ? true : undefined
+    // Alt-screen: same gate — switching a session-host session (or a plain shell) to the alternate
+    // buffer would hide its only scrollback. See PtyCreateResult.coAttachAltScreen.
+    const coAttachAltScreen = realTmuxClient ? true : undefined
+    // Different question (and different consumer): a joiner needs to know whether the session it
+    // landed on survives losing a client, because its own unmount may park it.
     const persistent = !!existing.persistKey
-    // The resync repaint's question, asked of every session (PtyCreateResult.tmuxClient) — for a
-    // join it is the alt-screen gate verbatim.
-    const tmuxClient = coAttachAltScreen
+    // The resync repaint's question, asked of every session (PtyCreateResult.tmuxClient).
+    const tmuxClient = realTmuxClient ? true : undefined
     const base: PtyCreateResult = existing.accountFallback
       ? {
           sessionId: existingId,
@@ -2381,21 +2851,43 @@ export class PtyManager {
     )
   }
 
-  /** Spawn a brand-new session for this client (the non-co-attach path). */
-  private async spawnNew(clientId: ClientId, options: PtyCreateOptions): Promise<PtyCreateResult> {
+  /**
+   * The refusals a NEW spawn owes before anything is spawned, shared by `spawnNew` and the relay
+   * host's attach (`prepareRelayAttach`) so the two can never disagree about when a remote node or
+   * an unscoped managed Codex account may start. `undefined` = may spawn.
+   */
+  private spawnRefusal(options: PtyCreateOptions): 'ssh' | 'codex-account' | undefined {
     // This node runs on a remote host and we cannot reach it: spawn NOTHING. Everything below
     // (and `spawnSession`'s program resolution) falls through to the LOCAL tmux/plain branches
     // when `sshRemote` is absent or `ssh` is missing — a silent local shell wearing a remote
     // node's identity, which is the one outcome a remote node must never have (see
     // `PtyCreateOptions.requireRemote`). Refuse instead; the renderer waits for the master.
     //
-    // Deliberately here in `spawnNew` and not in `create`: a co-attach JOIN to a live session for
-    // this node id is still correct (that session already runs wherever it runs), so only the
-    // branch that would have created a new local session is refused. `findSsh()` is checked for
+    // Deliberately on the SPAWN path (`spawnNew`, and the relay host's `prepareRelayAttach`). A
+    // co-attach JOIN never reaches it: `join` answers first and has its own rule
+    // (`'held-elsewhere'`) — it refuses when the held session for this node id is local or on
+    // another host, and still attaches to a live session on the requested remote (or on any remote
+    // while the create's master is down). `findSsh()` is checked for
     // the same reason `spawnSession` checks it — without the executable the remote branch there
     // is skipped and the local one runs.
     if (options.requireRemote && !(options.sshRemote && options.persistKey && findSsh())) {
-      return { sessionId: '', fresh: false, unavailable: 'ssh' }
+      return 'ssh'
+    }
+    // The same refusal when the caller did NOT say `requireRemote` but the node belongs to an SSH
+    // project (issue #1186). `requireRemote` comes from the node's own fields, and those reach a
+    // node through a SHARED file the host's desktop, a teammate or git also write — a node without
+    // them used to become a local shell (an agent shown inside the SSH project, running on this
+    // machine in an unrelated folder, under the id the host was running). The owning project is
+    // the machine-local fact. Exempt: a plain `ssh <host>` terminal (its program IS ssh) and the
+    // renderer's explicit local-login mark (`localOnSshCanvas`).
+    if (
+      !options.sshRemote &&
+      options.ownerProjectId &&
+      options.shell !== 'ssh' &&
+      options.localOnSshCanvas !== true &&
+      this.isSshProject?.(options.ownerProjectId)
+    ) {
+      return 'ssh'
     }
     // A managed remote Codex account needs a known id and a safe resolved home so the
     // remote env builder can supply its private CODEX_HOME. Otherwise a fresh spawn would
@@ -2408,18 +2900,25 @@ export class PtyManager {
             !this.isCodexAccount(options.accountId) ||
             !isSafeRemoteHome(options.sshRemote.remoteHome))
         ) {
-          return { sessionId: '', fresh: false, unavailable: 'codex-account' }
+          return 'codex-account'
         }
         if (!options.persistKey || !findSsh()) {
-          return { sessionId: '', fresh: false, unavailable: 'ssh' }
+          return 'ssh'
         }
       } else {
         const scope = resolveCodexSessionScope(platform().userDataDir, options.accountId)
         if (isCodexScopeRefusal(scope)) {
-          return { sessionId: '', fresh: false, unavailable: 'codex-account' }
+          return 'codex-account'
         }
       }
     }
+    return undefined
+  }
+
+  /** Spawn a brand-new session for this client (the non-co-attach path). */
+  private async spawnNew(clientId: ClientId, options: PtyCreateOptions): Promise<PtyCreateResult> {
+    const refused = this.spawnRefusal(options)
+    if (refused) return { sessionId: '', fresh: false, unavailable: refused }
     // A tmux-backed session is "fresh" (cold start) when no live session exists to reattach to
     // — i.e. first open, or after a machine reboot killed the tmux server. Plain (non-tmux)
     // sessions are always fresh: they have no cross-restart continuity. The renderer uses this
@@ -2455,12 +2954,34 @@ export class PtyManager {
     // the create on to `new-session -A`, which CREATES the session if it was really gone, and the
     // owner's next open then reads `fresh:false` and skips its cold restore.
     const joinOnlyLocalVerdict =
-      options.joinOnly && !options.sshRemote && !warmWindowsBackend && tmuxBacked
+      (options.joinOnly || options.newOnly) && !options.sshRemote && !warmWindowsBackend && tmuxBacked
         ? await this.strictTmuxVerdict(options.persistKey as string)
         : undefined
+    // The same strict question for a node whose terminals live in the SESSION HOST (Windows, or no
+    // tmux): a viewer may join only a generation the host CONFIRMED (`hasSession`, never the folded
+    // `.catch(() => true)` the reaper's probe uses — an unanswered probe refuses), and only through
+    // a read-only `watch-attach` attachment, which a host from an older build does not have (refused
+    // too: its only attach would cast the viewer's size vote). Never a spawn either way.
+    if (
+      options.joinOnly &&
+      !options.sshRemote &&
+      !warmWindowsBackend &&
+      !tmuxBacked &&
+      options.persistKey &&
+      this.hostBackendEligible()
+    ) {
+      const live = await sessionHostHasSession(sessionName(options.persistKey)).catch(() => false)
+      // Not proven ⇒ NO early return: fall through to the existing join-only decision, where the
+      // session-host placeholder `fresh = true` still refuses. On Windows that is the same refusal;
+      // on a POSIX machine without tmux it keeps the Zellij branch below reachable, so a viewer of a
+      // node that lives in a LIVE Zellij session is not refused just because the host lacks it.
+      if (live && (await sessionHostSupportsWatch().catch(() => false)))
+        options = { ...options, [SESSION_HOST_WATCH]: true } as SessionHostWatchOptions
+    }
+    const sessionHostWatch = isSessionHostWatch(options)
     let fresh = options.sshRemote
       ? remoteVerdict === 'absent'
-      : warmWindowsBackend
+      : warmWindowsBackend || sessionHostWatch
         ? false
         : tmuxBacked
         ? joinOnlyLocalVerdict
@@ -2481,6 +3002,7 @@ export class PtyManager {
       !options.sshRemote &&
       options.persistKey &&
       !warmWindowsBackend &&
+      !sessionHostWatch &&
       this.runtimePlatform !== 'win32' &&
       this.getSettings().tmuxEnabled &&
       !(tmuxBacked && !fresh)
@@ -2498,29 +3020,47 @@ export class PtyManager {
         zellijChoice?.state === 'unknown'
     if (options.joinOnly && joinRefused)
       return { sessionId: '', fresh: false, unavailable: 'join-only' }
+    // A NEW-ONLY create spawns only where nothing runs under this name: a session we positively saw
+    // ABSENT (the strict local probe, the remote listing, Zellij's own answer). A live session, and a
+    // probe that could not answer, are both refused — never `new-session -A`, which would attach to
+    // (and `-D` detach the other clients of) whatever holds the name. The session host's own
+    // attach-or-create IS its probe, so it is asked first, strictly, and re-checked after `ready`.
+    if (options.newOnly) {
+      const newRefused = options.sshRemote
+        ? remoteVerdict !== 'absent'
+        : zellijChoice?.use
+          ? !zellijChoice.fresh
+          : zellijChoice?.state === 'unknown' ||
+            (tmuxBacked && joinOnlyLocalVerdict !== 'absent') ||
+            (!tmuxBacked &&
+              !!options.persistKey &&
+              this.hostBackendEligible() &&
+              (await sessionHostHasSession(sessionName(options.persistKey)).catch(() => true)))
+      if (newRefused) return { sessionId: '', fresh: false, unavailable: 'new-only' }
+    }
     // Ensure the login-shell PATH is resolved (prewarmed in init(); usually already settled)
     // so the session env below picks it up — awaiting keeps the event loop free either way.
     await resolveShellPath()
     // Rewrite the launcher on every create: it is generated, so an app upgrade must not leave an
     // old copy behind. Failure is not fatal — `installCodexLauncher` answers null, the caps probe
     // says "no shared identity", and the launch line the renderer already chose is the bare CLI.
-    if (options.agentId && hasSharedIdentity(options.agentId as AgentId) && !options.sshRemote) {
+    // Not on Windows (`codexLauncherPathDir()` null): shared identity is gated off there, and an sh
+    // launcher nothing can resolve is a file we would only be rewriting on every codex spawn.
+    if (
+      options.agentId &&
+      hasSharedIdentity(options.agentId as AgentId) &&
+      !options.sshRemote &&
+      codexLauncherPathDir() !== null
+    ) {
       installCodexLauncher()
     }
-    // Resolved HERE rather than inside `spawnSession` because that function is synchronous and two
-    // of its three callers (`createDetached`/`attachDetached`, the relay host's attach path) are
-    // synchronous public API.
-    //
-    // Those two are NOT merely attaches — `attachDetached` goes through `tmux new-session -A`, which
-    // CREATES when the host's session died (that is exactly what `sessionExists` is asked ahead of,
-    // and what `fresh` reports). What makes them override-less is narrower and true either way: the
-    // relay host passes only `{cols, rows}` (host-service.ts), so those spawns carry no
-    // `ownerProjectId` — and no cwd, agent, account or hook env either. A mirrored client that
-    // lands on a re-created session gets the same bare login shell it got before this feature.
+    // Resolved HERE rather than inside `spawnSession` because that function is synchronous. Its
+    // other callers resolve their own: the relay host's attach (`prepareRelayAttach`) awaits the
+    // same `projectSpawnOverrides` with the node's recorded owner, while `createDetached` /
+    // `attachDetached` pass none (no project owner ⇒ no overrides).
     const projectOverrides = await this.projectSpawnOverrides(options)
-    // Resolved HERE for the same synchronous-spawnSession reason as projectOverrides — and the
-    // relay host's detached callers pass no `sshRemote` at all, so this is the one path that needs
-    // it. Re-derive the login-agent pin for the endpoint (issue #427): same memoized `ssh -G`
+    // Resolved HERE for the same synchronous-spawnSession reason as projectOverrides (the relay
+    // host's remote attach runs the same probe in `spawnRelayRemote`). Re-derive the login-agent pin for the endpoint (issue #427): same memoized `ssh -G`
     // probe the ControlMaster's connect uses, and it OVERWRITES any inbound value — `sshRemote` is
     // renderer-built and its conn can descend from a shareable project file, so only the local
     // probe may decide which agent socket the argv builders pin. The annotated conn is what the
@@ -2552,6 +3092,19 @@ export class PtyManager {
             background: options.onScreen === false
           })
         : null
+    // Cold start of a LOCAL tmux session whose caller wants its scrollback back: stage the
+    // snapshot so `spawnSession` can chain it into the new pane. It has to go into the PANE — the
+    // emulator is put on the alternate screen by the attach and would hide it (scrollback-store.ts).
+    // Staged here because `spawnSession` is synchronous. Null = no snapshot = nothing to seed.
+    const scrollbackSeed =
+      fresh &&
+      tmuxBacked &&
+      !options.sshRemote &&
+      !warmWindowsBackend &&
+      zellijChoice?.use !== true &&
+      options.restoreScrollback
+        ? await prepareScrollbackSeed(options.persistKey as string)
+        : null
     let sessionId: string
     try {
       sessionId = this.spawnSession(
@@ -2560,7 +3113,8 @@ export class PtyManager {
         undefined,
         warmWindowsBackend,
         projectOverrides,
-        zellijChoice?.use === true
+        zellijChoice?.use === true,
+        scrollbackSeed
       )
     } catch (err) {
       // A spawn that never happened must not hold a slot until the settle deadline — the next node
@@ -2607,6 +3161,9 @@ export class PtyManager {
         }
         fresh = info.fresh
         screen = info.screen
+        // The host's own word on this generation's parser (a warm attach reports the dialect the
+        // shell was spawned with, whatever today's settings say). See `Session.launchDialect`.
+        if (info.launchDialect) spawned.launchDialect = info.launchDialect
         // Session-host registration is provisional until the exact ready barrier above succeeds.
         // Only now is an owner's resurrection real enough to remove a prior deletion tombstone.
         if (spawned.indexKey) this.tombstones.delete(spawned.indexKey)
@@ -2630,6 +3187,13 @@ export class PtyManager {
     // (`persisted` in spawnSession) — i.e. exactly "this session survives losing its client",
     // which is what the renderer's cache-dispose levers must not assume. See PtyCreateResult.
     const persistent = !!spawned?.persistKey
+    // A NEW-ONLY create that turned out to land on an existing session (the session host answers
+    // `fresh` only from its own attach, and a name can appear between our probe and the spawn): drop
+    // this client's view of it — the session itself keeps running untouched — and refuse.
+    if (options.newOnly && !fresh) {
+      this.kill(clientId, sessionId, options.viewerId)
+      return { sessionId: '', fresh: false, unavailable: 'new-only' }
+    }
     // Stale-cwd probe (issue #464), WARM local-tmux reattach only: `new-session -A` reattached a
     // session whose shell may sit on a DELETED directory inode (a re-created same-named folder is
     // a different inode, so the getcwd errors never self-heal). A fresh spawn already validated
@@ -2658,7 +3222,8 @@ export class PtyManager {
       // tmux emitted at attach — see PtyCreateResult.tmuxClient. Same gate as the join's alt screen.
       ...(spawned?.tmuxBacked && !spawned.sessionHost ? { tmuxClient: true as const } : {}),
       ...(staleCwd ? { staleCwd: true as const } : {}),
-      ...(screen ? { screen } : {})
+      ...(screen ? { screen } : {}),
+      ...(spawned?.scrollbackSeeded && fresh ? { scrollbackSeeded: true as const } : {})
     }
   }
 
@@ -2784,7 +3349,8 @@ export class PtyManager {
   /** Find the live session registered under a node id (persistKey), if any. */
   private sessionByPersistKey(persistKey: string): Session | undefined {
     for (const session of this.sessions.values()) {
-      if (session.persistKey === persistKey) return session
+      // A watcher's read-only client is not the node's session for anyone (see `watcherClient`).
+      if (session.persistKey === persistKey && !session.watcherClient) return session
     }
     return undefined
   }
@@ -2855,6 +3421,79 @@ export class PtyManager {
       this.getSettings().tmuxEnabled &&
       sessionHostSupported()
     )
+  }
+
+  /**
+   * The session host's per-session listing for the observability surfaces (session-memory panel,
+   * dev-server ports), or `undefined` when the session host is not this machine's backend — the
+   * caller then behaves exactly as before it existed. Same eligibility guard as every other host
+   * read; the listing itself never launches a host either (`listSessionsDetailed`).
+   */
+  sessionHostListing(): Promise<SessionHostListing | null> | undefined {
+    if (!this.hostBackendEligible()) return undefined
+    return sessionHostListSessionsDetailed()
+  }
+
+  /** Does this process hold a live (non-watcher) session whose node maps to session `name`?
+   *  Compared through `sessionName()` — never by slicing the prefix back off — because the name
+   *  is a SANITIZED node id, so the inverse is not unique. */
+  private watchesSessionName(name: string): boolean {
+    for (const session of this.sessions.values()) {
+      if (session.watcherClient || !session.persistKey) continue
+      if (sessionName(session.persistKey) === name) return true
+    }
+    return false
+  }
+
+  /** Generation each name had in the reaper backend's most recent listing (see below). */
+  private readonly reaperGenerations = new Map<string, string>()
+
+  /**
+   * The session reaper's session-host leg (`SessionReaperOpts.sessionHost`), or `undefined` when
+   * the session host is not this machine's backend.
+   *
+   * Two rules beyond the plain mapping:
+   *  - A name THIS process has a live session for counts as watched (`clients >= 1`) whatever the
+   *    host says. A subscription is re-applied after a host reconnect, and in that window the host
+   *    reports zero subscribers for a terminal the user is looking at — a tmux painter is a process
+   *    and has no such window. Only ever ADDS a viewer, so it can only spare, never doom.
+   *  - The kill ends exactly the generation the latest listing observed (`expectedGeneration`), and
+   *    nothing else: no scrollback deletion, no tombstone — those belong to the user-deletes-the-
+   *    node path (`destroySession`). A reaped node cold-restores on next open (`fresh: true`), the
+   *    same contract as a tmux reap (session-budget.ts header).
+   */
+  sessionHostReaperBackend(): SessionHostReaperBackend | undefined {
+    if (!this.hostBackendEligible()) return undefined
+    return {
+      list: async (): Promise<SessionInfo[] | null> => {
+        const listing = await sessionHostListSessionsDetailed()
+        // A failed read, or a host that cannot describe its sessions: no candidates at all.
+        if (!listing || listing.sessions === null) return null
+        this.reaperGenerations.clear()
+        return listing.sessions.map((row) => {
+          this.reaperGenerations.set(row.name, row.generation)
+          const watched = this.watchesSessionName(row.name) ? 1 : 0
+          const outputSec = Math.floor(row.lastOutputMs / 1000)
+          return {
+            name: row.name,
+            clients: Math.max(row.subscribers, watched),
+            // The host has no attach clock; the output clock is the only honest one it keeps.
+            activitySec: outputSec,
+            outputSec
+          }
+        })
+      },
+      kill: async (name: string): Promise<boolean> => {
+        const expectedGeneration = this.reaperGenerations.get(name)
+        // Never kill by name alone: without the observed generation a same-name successor could die.
+        if (!expectedGeneration) return false
+        // Re-asked at kill time, not taken from the listing: a node opened since the plan is now
+        // watched, and the kill must spare it exactly as the listing's `watched` mapping would.
+        if (this.watchesSessionName(name)) return false
+        await sessionHostKillSession(name, { expectedGeneration })
+        return true
+      }
+    }
   }
 
   /**
@@ -3070,7 +3709,10 @@ export class PtyManager {
   private async tmuxSessionExists(persistKey: string): Promise<boolean> {
     if (!this.tmuxPath) return false
     try {
-      await runAsync(this.tmuxPath, ['-L', TMUX_SOCKET, 'has-session', '-t', sessionName(persistKey)], {
+      // Exact (`=name`): a bare target prefix-matches a LONGER live session when this one is gone,
+      // which read as "warm" and skipped this node's cold restore (and, for a relay peer's prefix
+      // id, admitted a session it does not own). See `exactSessionTarget`.
+      await runAsync(this.tmuxPath, ['-L', TMUX_SOCKET, 'has-session', '-t', exactSessionTarget(sessionName(persistKey))], {
         timeout: PROBE_TIMEOUT_MS
       })
       return true
@@ -3080,6 +3722,15 @@ export class PtyManager {
       // not, and cold-restoring on it would type into a live session.
       return !probeSaysAbsent(e)
     }
+  }
+
+  /**
+   * Is the tmux session for `persistKey` running, by the EXACT target (`=nt-<id>`)? Public for
+   * `team resume`, which must never start a second agent on a conversation whose session exists.
+   * `sessionExists` cannot answer this: it folds "could not tell" into "exists". No tmux at all answers 'absent' (nothing can be running there).
+   */
+  sessionVerdict(persistKey: string): Promise<'present' | 'absent' | 'unknown'> {
+    return this.strictTmuxVerdict(persistKey)
   }
 
   /**
@@ -3098,7 +3749,7 @@ export class PtyManager {
     try {
       await this.confirmedProcessRun(
         this.tmuxPath,
-        ['-L', TMUX_SOCKET, 'has-session', '-t', `=${sessionName(persistKey)}`],
+        ['-L', TMUX_SOCKET, 'has-session', '-t', exactSessionTarget(sessionName(persistKey))],
         { timeout: PROBE_TIMEOUT_MS }
       )
       return 'present'
@@ -3116,7 +3767,7 @@ export class PtyManager {
     try {
       await this.confirmedProcessRun(
         this.tmuxPath,
-        ['-L', TMUX_SOCKET, 'has-session', '-t', sessionName(persistKey)],
+        ['-L', TMUX_SOCKET, 'has-session', '-t', exactSessionTarget(sessionName(persistKey))],
         { timeout: PROBE_TIMEOUT_MS }
       )
       return true
@@ -3159,6 +3810,380 @@ export class PtyManager {
   }
 
   /**
+   * Wire the machine-local records the relay host's attach is decided from — see
+   * `relay-attach-plan.ts`. The desktop wires the workspace index + the SSH-project manager; the
+   * Server Edition has no relay host and wires none, which leaves `prepareRelayAttach` on its
+   * pre-fix behaviour (a bare local attach).
+   */
+  setRelayNodeResolver(resolve: RelayNodeResolver | null): void {
+    this.relayNodes = resolve
+  }
+
+  /** Wire the host-authoritative facts a phone's relay launch is built from (main: settings, CLI
+   *  probes, account lists). Absent ⇒ `prepareRelayAttach` never offers a `launch`. */
+  setRelayLaunchContext(provider: (() => RelayLaunchContext) | null): void {
+    this.relayLaunchContext = provider
+  }
+
+  /**
+   * Prepare a relay-served attach to the session for `nodeId` (the phone's `pty.attach`).
+   *
+   * Replaces the bare `attachDetached`, which ran `tmux new-session -A` on the LOCAL socket for
+   * whatever id the phone named — so a node of an SSH project, tapped on the phone before the
+   * desktop had mounted it, came up as a local shell in this machine's `$HOME` (the invariant
+   * `PtyCreateOptions.requireRemote` states, broken from the one path that never set it), and a
+   * local node the phone happened to create first was created with no agent / account / cwd env,
+   * which tmux then ignores on every later attach.
+   *
+   * WHERE and WITH WHAT come only from this machine's records (`planRelayAttach`); the phone's
+   * optional `projectId` may only choose among them, or refuse. A remote node runs over its
+   * project's live ControlMaster (`requireRemote`, so a master or `ssh` that disappears in between
+   * spawns nothing), or is REFUSED with a sentence the phone can show.
+   *
+   * Split in three because the host must answer `fresh` before it sends the snapshot, and the
+   * snapshot before any live output: `sessionExists` → reply → `snapshot` → `attach`.
+   */
+  async prepareRelayAttach(
+    nodeId: string,
+    size: { cols: number; rows: number },
+    hint: { projectId?: string; launch?: RelayLaunchRequest } = {}
+  ): Promise<RelayAttachPrep> {
+    const resolver = this.relayNodes
+    const placements = resolver?.placements(nodeId) ?? []
+    const live = this.liveSessionForPersistKey(nodeId)
+    const liveRemote: RelayRemoteRef | undefined = live?.sshRemote
+      ? {
+          conn: live.sshRemote.conn,
+          controlPath: live.sshRemote.controlPath,
+          hookEndpointPath: live.sshRemote.hookEndpointPath,
+          tmuxConfPath: live.sshRemote.tmuxConfPath,
+          remoteHome: live.sshRemote.remoteHome
+        }
+      : undefined
+    // Asked only when the records disagree (one id in a local AND an SSH project): then whichever
+    // session already exists wins, and a LOCAL one must be really local — a live remote client
+    // held by this process says nothing about the local socket.
+    const mixed =
+      placements.some(placementIsRemote) && placements.some((p) => !placementIsRemote(p))
+    const localSessionExists =
+      mixed && !liveRemote ? await this.sessionExists(nodeId).catch(() => false) : undefined
+    const plan = planRelayAttach({
+      placements,
+      projectHint: hint.projectId,
+      hintIsRemoteProject: hint.projectId ? !!resolver?.projectIsRemote(hint.projectId) : false,
+      refFor: (scope) => resolver?.refFor(scope),
+      liveRemote,
+      sshAvailable: !!findSsh(),
+      localSessionExists
+    })
+    if (plan.kind === 'refuse') return { kind: 'refused', reason: plan.reason, message: plan.message }
+    const options: PtyCreateOptions = {
+      ...plan.options,
+      persistKey: nodeId,
+      cols: size.cols,
+      rows: size.rows
+    }
+    let launch = plan.kind === 'local' ? this.relayLaunchFor(hint.launch, plan.projectId, options) : undefined
+    if (launch && !(await this.relayLaunchViable(launch, nodeId))) launch = undefined
+    const refused = this.spawnRefusal(options)
+    if (refused) {
+      return {
+        kind: 'refused',
+        reason: refused === 'ssh' ? 'no-ssh' : 'codex-account',
+        message:
+          refused === 'ssh'
+            ? 'This session lives on a remote host this computer cannot reach right now. Nothing was started here.'
+            : "This session's Codex account is not available on this computer. Nothing was started here."
+      }
+    }
+    // A stray LOCAL `nt-<id>` for a node that only ever lived remotely is what the pre-fix relay
+    // attach left behind. It is never attached from here again, and never killed either (it may
+    // hold work someone typed into it): say so where an operator will find it.
+    if (plan.kind === 'remote' && !mixed && this.tmuxPath && !live) {
+      void this.strictTmuxVerdict(nodeId).then((v) => {
+        if (v === 'present')
+          console.warn(
+            `[relay] ${sessionName(nodeId)} exists on the LOCAL tmux socket but node ${nodeId} lives on ${plan.hostKey}; the phone was attached to the remote session and the local one was left untouched`
+          )
+      })
+    }
+    if (plan.kind === 'remote') {
+      const sshRemote = options.sshRemote as NonNullable<PtyCreateOptions['sshRemote']>
+      const name = sessionName(nodeId)
+      // A master whose connect is still setting up may JOIN a session the host positively lists
+      // (`new-session -A` on a live session only attaches), never CREATE one: a session created now
+      // would carry no hook/account env and no tmux.conf for life — the renderer's
+      // `waitForSshRemote` rule, applied here.
+      if (!plan.setupDone) {
+        const verdict = await this.remoteSessionVerdict(sshRemote, name).catch(() => 'unknown' as const)
+        if (verdict !== 'present') {
+          return {
+            kind: 'refused',
+            reason: 'still-connecting',
+            message: `This computer is still connecting to ${plan.hostKey}. Try again in a moment. Nothing was started here.`
+          }
+        }
+      }
+      return {
+        kind: 'ready',
+        remote: true,
+        // A remote node always runs inside the host's tmux, which owns its history.
+        scroll: 'host',
+        sessionExists: async () =>
+          (await this.remoteSessionVerdict(sshRemote, name).catch(() => 'unknown' as const)) !== 'absent',
+        snapshot: async () => {
+          const ssh = findSsh()
+          if (!ssh) return ''
+          try {
+            const { stdout } = await runAsync(
+              ssh,
+              remoteCaptureVisibleArgs(sshRemote.conn, sshRemote.controlPath, name),
+              { encoding: 'utf-8', maxBuffer: 8 * 1024 * 1024 }
+            )
+            return parseVisibleCapture(stdout).screen
+          } catch {
+            return ''
+          }
+        },
+        attach: (sinks) => this.spawnRelayRemote(options, sinks)
+      }
+    }
+    const scroll = this.relayScrollOwner(nodeId)
+    return {
+      kind: 'ready',
+      remote: false,
+      scroll,
+      sessionExists: () => this.sessionExists(nodeId),
+      snapshot: () => (scroll === 'local' ? this.relayLocalSnapshot(nodeId) : this.captureSnapshot(nodeId)),
+      ...(launch ? { launch: () => this.deliverRelayLaunch(nodeId, launch) } : {}),
+      attach: async (sinks) => {
+        await resolveShellPath()
+        const overrides = await this.projectSpawnOverrides(options)
+        return this.spawnSession(options, null, sinks, undefined, overrides)
+      }
+    }
+  }
+
+  /** The remote half of `prepareRelayAttach`'s attach: the same pin / overrides / spawn-gate
+   *  sequence `spawnNew` runs for a remote node, then a co-attach (`sinks` ⇒ no `-D`). */
+  private async spawnRelayRemote(options: PtyCreateOptions, sinks: DetachedSinks): Promise<string> {
+    // Re-asked at spawn time: `spawnSession` falls through to the LOCAL branch without `ssh`.
+    if (this.spawnRefusal(options)) throw new Error('remote host unreachable — nothing was started')
+    const remote = options.sshRemote as NonNullable<PtyCreateOptions['sshRemote']>
+    const pinned: PtyCreateOptions = {
+      ...options,
+      sshRemote: {
+        ...remote,
+        conn: {
+          ...remote.conn,
+          identityAgentSock: await probeAgentSockToPin(remote.conn).catch(() => undefined)
+        }
+      }
+    }
+    const overrides = await this.projectSpawnOverrides(pinned)
+    const slot = await remotePtySpawnGate.acquire(remote.controlPath, { background: false })
+    let sessionId: string
+    try {
+      sessionId = this.spawnSession(pinned, null, sinks, undefined, overrides)
+    } catch (err) {
+      slot()
+      throw err
+    }
+    releaseSpawnSlotOnOutput(this.sessions.get(sessionId), slot)
+    return sessionId
+  }
+
+  /**
+   * Decide whether a phone's launch request may run for this LOCAL attach, and fold its cwd /
+   * account / agent into the spawn options when the node is UNRECORDED (a session the phone is
+   * starting before registering it) — so the one env builder applies them and nothing is typed.
+   * A recorded node keeps its own records: the launch must name the agent the record names, and
+   * the phone cannot move it or rebind its account. `undefined` = no launch.
+   */
+  private relayLaunchFor(
+    req: RelayLaunchRequest | undefined,
+    recordedProjectId: string | undefined,
+    options: PtyCreateOptions
+  ): RelayLaunchRequest | undefined {
+    const ctxFn = this.relayLaunchContext
+    if (!req || !ctxFn) return undefined
+    let ctx: RelayLaunchContext
+    try {
+      ctx = ctxFn()
+    } catch {
+      return undefined
+    }
+    if (!relayLaunchAgentKnown(req.agentId, ctx)) return undefined
+    if (recordedProjectId) {
+      if (options.agentId !== req.agentId) return undefined
+      return { agentId: req.agentId, sessionId: req.sessionId, permissionMode: req.permissionMode }
+    }
+    // Unrecorded: the phone's profile (already jailed for cwd by the relay host) becomes the
+    // spawn profile. An account this machine does not know is dropped (system default), never
+    // trusted as a path component.
+    options.agentId = req.agentId
+    if (req.cwd) options.cwd = req.cwd
+    if (req.accountId && ctx.isKnownAccount(req.accountId, req.agentId)) options.accountId = req.accountId
+    return req
+  }
+
+  /** `relayLaunchPreflight` for this node's pane: a Windows pane unless a tmux (or a live non-Windows
+   *  backend) will hold it. A throwing context means no launch. */
+  private async relayLaunchViable(req: RelayLaunchRequest, persistKey: string): Promise<boolean> {
+    const ctxFn = this.relayLaunchContext
+    if (!ctxFn) return false
+    try {
+      const live = this.liveSessionForPersistKey(persistKey)
+      const windowsPane =
+        this.runtimePlatform === 'win32' &&
+        (live ? !!live.sessionHost || !!live.nativeWindowsPane || !live.tmuxBacked : !(this.tmuxPath && this.getSettings().tmuxEnabled))
+      return await relayLaunchPreflight(req, ctxFn(), windowsPane)
+    } catch {
+      return false
+    }
+  }
+
+  /** How long a relay launch waits for a shell to own the fresh pane before giving up. */
+  static readonly RELAY_LAUNCH_SHELL_WAIT_MS = 10_000
+
+  /**
+   * Deliver a relay launch into the session the attach just created: wait until a SHELL owns the
+   * pane (a fresh tmux session is created by the attach's own client, asynchronously), read which
+   * parser it is from that same answer, build the line for it, and deliver it exactly once.
+   */
+  private async deliverRelayLaunch(nodeId: string, req: RelayLaunchRequest): Promise<boolean> {
+    const ctxFn = this.relayLaunchContext
+    if (!ctxFn || this.relayLaunched.has(nodeId)) return false
+    this.relayLaunched.add(nodeId)
+    const forget = setTimeout(() => this.relayLaunched.delete(nodeId), 60_000)
+    forget.unref?.()
+    try {
+      const deadline = Date.now() + PtyManager.RELAY_LAUNCH_SHELL_WAIT_MS
+      let pane: string | null = null
+      for (;;) {
+        pane = await this.paneCommand(nodeId).catch(() => null)
+        if (isLaunchShell(pane)) break
+        if (Date.now() >= deadline) return false
+        await new Promise((r) => setTimeout(r, 250))
+      }
+      const built = await buildRelayLaunch(req, relayLaunchDialect(pane), ctxFn())
+      if (!built) return false
+      if (built.kind === 'type') return (await this.sendText(nodeId, built.command)) === true
+      // A trusted Windows plan goes through the session host's exactly-once launch ledger.
+      const live = this.liveSessionForPersistKey(nodeId)
+      if (!live?.sessionHost) return false
+      const res = await this.serializePaneWrite(nodeId, () =>
+        sessionHostExecuteLaunch(sessionName(nodeId), randomUUID(), built.plan)
+      )
+      return res.status === 'executed' || res.status === 'already-executed'
+    } catch {
+      return false
+    }
+  }
+
+  /** Who owns a LOCAL node's history, before the attach exists: the live session's backend when
+   *  one is held, else the backend a spawn would pick (tmux, else session host / plain shell). */
+  private relayScrollOwner(persistKey: string): 'host' | 'local' {
+    const live = this.liveSessionForPersistKey(persistKey)
+    if (live) return live.sessionHost || !live.tmuxBacked ? 'local' : 'host'
+    if (this.isZellij(persistKey, undefined)) return 'host'
+    return this.tmuxPath && this.getSettings().tmuxEnabled ? 'host' : 'local'
+  }
+
+  /** The relay snapshot for a `scroll: 'local'` stream: everything the session host's emulator
+   *  holds (bounded by `xtermScrollback(tmuxScrollback)`, at most 10k lines, like a desktop warm
+   *  attach's seed), not just the visible screen — the relay attach never gets the host's attach repaint, so without this the phone has
+   *  no history at all. A plain shell has nothing to capture. */
+  private async relayLocalSnapshot(persistKey: string): Promise<string> {
+    const live = this.liveSessionForPersistKey(persistKey)
+    const viaHost = live ? live.sessionHost : !this.tmuxPath && this.getSettings().tmuxEnabled && sessionHostSupported()
+    if (!viaHost) return this.captureSnapshot(persistKey)
+    try {
+      return await sessionHostCapture(sessionName(persistKey), true)
+    } catch {
+      return ''
+    }
+  }
+
+  /**
+   * Where a relay `pty.scroll` wheel for this session goes:
+   *  - `tmux` — a tmux client (local, remote, or Zellij's own) is in front of the pane; it owns
+   *    the history and consumes the SGR wheel (the behaviour every POSIX host has always had);
+   *  - `app-mouse` — a session-host pane whose app has asked for mouse tracking (a full-screen
+   *    TUI): the wheel is the app's to handle;
+   *  - `local` — anything else (a session-host pane with no mouse app, a plain shell): there is
+   *    nothing to consume a wheel, and writing one types raw escape text into the prompt. The
+   *    viewer's own emulator holds the history (`RelayAttachPrep.scroll`).
+   * Unknown (an older session host that cannot answer, a session already gone) is `local`.
+   */
+  async scrollRoute(sessionId: string): Promise<'tmux' | 'app-mouse' | 'local'> {
+    const s = this.sessions.get(sessionId)
+    if (!s) return 'local'
+    if (s.sessionHost) {
+      if (!s.persistKey) return 'local'
+      const mode = await sessionHostMouseTracking(sessionName(s.persistKey)).catch(() => null)
+      return mode && mode !== 'none' ? 'app-mouse' : 'local'
+    }
+    if (s.nativeWindowsPane) return 'local'
+    return s.tmuxBacked || s.sshRemote ? 'tmux' : 'local'
+  }
+
+  /**
+   * Type a closed set of KEYS into a node's pane — the phone's keyed Inbox answers over the relay
+   * (`agent.key`). One key per write, `RELAY_KEY_GAP_MS` apart (an Ink picker reads one stdin
+   * chunk as one string), all inside the pane's write chain so nothing interleaves. tmux names
+   * the keys (`send-keys`, local or over the project's ControlMaster); a session-host pane, which
+   * has no tmux, takes the raw bytes through a client this process already holds (or, released, by name). `false` =
+   * nothing (or not everything) was delivered.
+   */
+  async sendKeys(persistKey: string, keys: readonly RelayKey[]): Promise<boolean> {
+    if (keys.length === 0) return false
+    return this.serializePaneWrite(persistKey, async () => {
+      const target = sessionName(persistKey)
+      const live = this.liveSessionForPersistKey(persistKey)
+      if (live?.nativeWindowsPane || this.isZellij(persistKey, live)) return false
+      // An SSH-project node with no client of ours held right now lives on the HOST's tmux: its
+      // owner's ControlMaster is the only way there. Never fall through to the LOCAL socket — a
+      // same-named local `nt-<id>` (the pre-`requireRemote` orphan) would take the keystroke, and a
+      // stray `1` / Enter into an unrelated pane is exactly what the closed key set exists to stop.
+      const owner = live ? null : (this.remoteNodeOwner?.(persistKey) ?? null)
+      if (owner && !owner.remote) return false
+      const sshRemote = live?.sshRemote ?? owner?.remote
+      for (let i = 0; i < keys.length; i++) {
+        if (i > 0) await new Promise((r) => setTimeout(r, RELAY_KEY_GAP_MS))
+        const key = keys[i]
+        try {
+          if (sshRemote) {
+            const ssh = findSsh()
+            if (!ssh) return false
+            await runAsync(ssh, remoteSendKeyArgs(sshRemote.conn, sshRemote.controlPath, target, tmuxKeyArgs(key)))
+          } else if (live?.sessionHost || !this.tmuxPath) {
+            // The session host's `sendKeys` is a paste, so a key needs a client this process holds
+            // (the desktop node, or a relay stream) — or, for a RELEASED session-host node, the
+            // name-addressed raw write (`writeDetachedV1`, same gate as `write()`'s released leg;
+            // an older host refuses it, which is a plain `false`, never a sendKeys fallback).
+            const current = this.liveSessionForPersistKey(persistKey)
+            if (current?.sessionHost) {
+              current.proc.write(rawKeyBytes(key))
+            } else {
+              const released = this.released.get(persistKey)
+              if (!released?.sessionHost || released.remote) return false
+              if (!this.getSettings().tmuxEnabled || !sessionHostSupported()) return false
+              if (!isSessionName(target)) return false
+              if (!(await sessionHostWriteDetached(target, rawKeyBytes(key)))) return false
+            }
+          } else {
+            await runAsync(this.tmuxPath, ['-L', TMUX_SOCKET, 'send-keys', '-t', exactPaneTarget(target), ...tmuxKeyArgs(key)])
+          }
+        } catch {
+          return false
+        }
+      }
+      return true
+    })
+  }
+
+  /**
    * Capture the CURRENT visible pane of a node's tmux session (with colors, via `-e`). Returns
    * the screen text so the relay host can send it as a snapshot the mirrored client paints before
    * live output. Empty string if tmux is unavailable or the session doesn't exist yet.
@@ -3190,7 +4215,7 @@ export class PtyManager {
     try {
       const { stdout } = await runAsync(
         this.tmuxPath,
-        ['-L', TMUX_SOCKET, 'capture-pane', '-p', '-e', '-t', sessionName(persistKey)],
+        ['-L', TMUX_SOCKET, 'capture-pane', '-p', '-e', '-t', exactPaneTarget(sessionName(persistKey))],
         { encoding: 'utf-8', maxBuffer: 50 * 1024 * 1024 }
       )
       return stdout
@@ -3251,7 +4276,10 @@ export class PtyManager {
     /** `create()`'s Zellij decision. Absent on the detached (relay host) paths, which fall back to
      *  what this process knows about the node (`zellijKeys`) — a phone attaching to a Zellij node
      *  must join that session, never create a tmux one beside it. */
-    zellijBackend?: boolean
+    zellijBackend?: boolean,
+    /** A staged cold-restore seed file (`prepareScrollbackSeed`) to write into the pane this spawn
+     *  creates. Only honored by the local-tmux attach-or-create branch. */
+    scrollbackSeed?: string | null
   ): string {
     // PRE-FLIGHT — refuse before node-pty is touched, not after it fails.
     //
@@ -3369,6 +4397,12 @@ export class PtyManager {
     delete env.NODETERM_SERVER_PASSWORD
     delete env.TMUX
     delete env.TMUX_PANE
+    // Same shape as the TMUX strip above, one layer up: markers saying the LAUNCHER was itself an
+    // agent CLI session must not be inherited by the sessions this app spawns. See
+    // `NESTED_AGENT_ENV_STRIP` for the measurement (an inherited CLAUDE_CODE_CHILD_SESSION turned
+    // transcript saving OFF in every pane, which costs the ⌘M view, the context meter, the
+    // find-bar index and `--resume`).
+    for (const k of NESTED_AGENT_ENV_STRIP) delete env[k]
 
     // A GUI app launched from Finder/Dock inherits only a minimal PATH, so spawned terminals
     // couldn't find tools in /usr/local/bin, Homebrew, ~/.local/bin, nvm, bun, etc. (the classic
@@ -3429,14 +4463,19 @@ export class PtyManager {
     // managed launcher by NAME, so its directory goes first on THIS session's PATH only. A plain
     // terminal, and every other agent, sees the PATH it always saw. The launcher itself falls back
     // to the bare CLI, so a session that gets the PATH but no identity is still a working session.
-    if (options.agentId && hasSharedIdentity(options.agentId as AgentId) && !options.sshRemote) {
-      // Windows exposes the inherited variable as `Path`; reading only the POSIX spelling
+    // `codexLauncherPathDir()` is null on Windows, where shared identity is gated off (phase 1).
+    const launcherDir =
+      options.agentId && hasSharedIdentity(options.agentId as AgentId) && !options.sshRemote
+        ? codexLauncherPathDir()
+        : null
+    if (launcherDir) {
+      // (Path-key aware for when Windows support lands — phase 2.) Windows exposes the inherited variable as `Path`; reading only the POSIX spelling
       // silently drops the user's PATH and leaves the managed launcher unable to find `codex`.
       // Prepend onto the key the environment ALREADY uses: a spread of Windows' `process.env` spells
       // it `Path`, and adding a second `PATH` beside it hands the child two case-insensitively equal
       // variables — which one it reads is up to the child's runtime.
       const pathKey = envPathKey(env)
-      env[pathKey] = `${codexLauncherDir()}${path.delimiter}${env[pathKey] ?? ''}`
+      env[pathKey] = `${launcherDir}${path.delimiter}${env[pathKey] ?? ''}`
     }
 
     // Managed Claude account: the whole session runs under the account's private config
@@ -3482,6 +4521,22 @@ export class PtyManager {
       env.CODEX_HOME = codexScope.CODEX_HOME
       env.NODETERM_CODEX_ACCOUNT_ID = codexScope.NODETERM_CODEX_ACCOUNT_ID
       for (const k of CODEX_AUTH_ENV_STRIP) delete env[k]
+      // Codex reads its hooks and their config.toml trust at SESSION START, from THIS session's
+      // CODEX_HOME (a managed account's private home, or the system one). Boot was the only place
+      // we installed them, so a config.toml rewritten while the app ran left every Codex session
+      // started afterwards with no status hooks (badge dark, messages expiring targetStatusStale).
+      // Re-check that home before the pane spawns; repairs only on drift and never throws. An id
+      // that is not a known Codex account gets no repair (and never a fallback to ~/.codex). SSH
+      // sessions run the host's codex, whose files RemoteHooks owns. Routed through the
+      // agent-integration lifecycle (issue #744): only an ENABLED codex is repaired, and with no
+      // lifecycle registered nothing is written.
+      if (
+        options.agentId &&
+        capabilityAgentId(options.agentId as AgentId) === 'codex' &&
+        (!options.accountId || this.isCodexAccount(options.accountId))
+      ) {
+        currentIntegrationLifecycle()?.ensureCodexHooksForLaunch(codexScope.CODEX_HOME)
+      }
     }
 
     // Shared model gateway: resolve through the node's BASE harness in one shared mapping, then
@@ -3570,14 +4625,25 @@ export class PtyManager {
     const settings = this.getSettings()
     let file: string
     let args: string[]
+    // The argv a NATIVE ssh pty channel parses — set ONLY by the two remote-ssh branches below, from
+    // the remote-tmux builders, and never by a local branch. `args` is shared by every branch (the
+    // local tmux `-e PATH=…` list, the zellij client's shell, the session-host's), and handing the
+    // shared variable to NativeSshPty let static analysis (CodeQL js/indirect-command-line-injection)
+    // trace local, environment-derived argv into the REMOTE command a channel executes. A dedicated
+    // variable states the real invariant: only a remote-tmux argv ever reaches the native transport.
+    let nativeSshArgv: string[] | null = null
     // Set true only by the session-host branch below. Decides which of the two `proc =` paths
     // runs further down — see there for why this can't just be "no local tmux was found" (a
     // remote/ssh node must never fall into it, and neither may a node with no persistKey at all).
     let useSessionHost = false
     let attachExistingHost = false
+    let watchHost = false
     // Unlike the installed-binary probe, this records the backend selected for THIS generation.
     // A Windows profile may coexist with an MSYS/Cygwin tmux on PATH and must not inherit it.
     let useLocalTmux = false
+    // Set only where the seed was actually chained onto a `new-session` — so the answer the
+    // renderer gets describes what this spawn did, not what `spawnNew` hoped it would do.
+    let scrollbackSeeded = false
     // Set by the Zellij branch below; see zellij-backend.ts.
     let useLocalZellij = false
     const zellijBin =
@@ -3733,7 +4799,7 @@ export class PtyManager {
       // look inside the index's cache window (a respawn, a co-attach) cannot be told it is cold —
       // which is what makes the renderer replay a snapshot and type a resume line into a live pane.
       this.remoteSessions.markPresent(options.sshRemote.controlPath, sessionName(options.persistKey))
-      args = remoteTmuxPtyArgs(
+      nativeSshArgv = remoteTmuxPtyArgs(
         options.sshRemote.conn,
         options.sshRemote.controlPath,
         sessionName(options.persistKey),
@@ -3750,6 +4816,13 @@ export class PtyManager {
         options.sshRemote.tmuxConfPath,
         remoteSessionEnv
       )
+      args = nativeSshArgv
+    } else if (isSessionHostWatch(options)) {
+      // A proven session-host generation, joined read-only (see `SESSION_HOST_WATCH`).
+      useSessionHost = true
+      watchHost = true
+      file = ''
+      args = []
     } else if (warmWindowsBackend === 'session-host') {
       useSessionHost = true
       attachExistingHost = true
@@ -3799,7 +4872,9 @@ export class PtyManager {
           // `-d` detaches other clients, so it follows `tmuxAttachFlags`' mirror rule.
           ...(sinks || options.joinOnly ? [] : ['-d']),
           '-t',
-          sessionName(options.persistKey)
+          // Exact: an attach-only reattach must reach THIS node's proven session, never a longer
+          // one its name prefixes (`exactSessionTarget`).
+          exactSessionTarget(sessionName(options.persistKey))
         ]
       } else {
       // The hook-server env (port/token/node id/agent id) is passed explicitly via `-e`
@@ -3862,6 +4937,12 @@ export class PtyManager {
         args.push(shell)
         args.push(...programArgs)
       }
+      // Cold restore: write the staged snapshot into the pane this invocation creates, as a
+      // second tmux command on the same line (after the session program, which it must follow).
+      if (scrollbackSeed) {
+        args.push(...scrollbackSeedTmuxArgs(scrollbackSeed, sessionName(options.persistKey)))
+        scrollbackSeeded = true
+      }
       }
     } else if (
       !options.sshRemote &&
@@ -3883,6 +4964,9 @@ export class PtyManager {
     }
 
     let proc: pty.IPty
+    const hostLaunchDialect = useSessionHost
+      ? windowsLaunchDialectForShell(localSessionShell, this.runtimePlatform)
+      : undefined
     if (useSessionHost) {
       // Cast to the small `IPty` subset this file actually touches — see `SessionHostPty`'s own
       // doc comment for exactly what it implements and why that is enough. Its constructor kicks
@@ -3901,7 +4985,9 @@ export class PtyManager {
       //
       // The non-session-host branch above already resolves this correctly. Sharing that logic is
       // the fix; two places deciding "which shell" is what let them disagree.
-      proc = (attachExistingHost
+      proc = (watchHost
+        ? watchExistingSessionHostPty(sessionName(options.persistKey as string))
+        : attachExistingHost
         ? attachExistingSessionHostPty(sessionName(options.persistKey as string))
         : createSessionHostPty(
             sessionName(options.persistKey as string),
@@ -3911,17 +4997,28 @@ export class PtyManager {
               args: localSessionArgs,
               env,
               cols: options.cols,
-              rows: options.rows
+              rows: options.rows,
+              // Win32 + a Windows-native shell only (pwsh / powershell / cmd): the host then accepts
+              // a trusted `executeLaunch` for this generation. Absent everywhere else, so a POSIX
+              // or Git Bash/WSL spawn request is byte-identical to before.
+              ...(hostLaunchDialect ? { launchDialect: hostLaunchDialect } : {})
             },
-            settings.tmuxScrollback
+            // NOT the raw tmux history-limit: the host's headless xterm holds every line at full
+            // width, and the renderer can never show more than its own cap. See shared/scrollback.
+            xtermScrollback(settings.tmuxScrollback)
           )) as unknown as pty.IPty
     } else {
+      // A tmux client must not pin the project dir as the shared server's cwd (#1131): the pane's
+      // directory is the `-c` argument above, never the client's own cwd.
+      const spawnCwd = useLocalTmux ? localTmuxClientCwd() : cwd
       try {
         proc =
-          !!(options.sshRemote && options.persistKey && remoteSsh) && useNativeSsh()
+          nativeSshArgv && useNativeSsh()
             ? // The remote terminal as a pty CHANNEL on the project's one native connection: no ssh
               // process (it could not multiplex on Windows). See remote-ssh/native/native-pty.ts.
-              (new NativeSshPty(nativeMux(), args, {
+              // `nativeSshArgv` is non-null exactly when one of the two remote-ssh branches ran
+              // (sshRemote && persistKey && a resolved ssh) — the condition this used to spell out.
+              (new NativeSshPty(nativeMux(), nativeSshArgv, {
                 cols: options.cols,
                 rows: options.rows,
                 name: 'xterm-256color'
@@ -3930,8 +5027,11 @@ export class PtyManager {
                 name: 'xterm-256color',
                 cols: options.cols,
                 rows: options.rows,
-                cwd,
-                env
+                cwd: spawnCwd,
+                env,
+                // Win32 only: node-pty's bundled ConPTY when present (see windows-conpty-dll.ts);
+                // `{}` on every other platform, so the options are byte-identical there.
+                ...windowsConptySpawnOptions()
               })
       } catch (err) {
         // node-pty surfaces the underlying failure as a bare "posix_spawnp failed." with no errno.
@@ -3943,7 +5043,7 @@ export class PtyManager {
         // Re-read the devices rather than reusing the pre-flight's reading: this spawn just consumed
         // (and, per the leak above, kept) devices of its own, so the number the user is shown should
         // be the one that was true when the failure happened.
-        throw this.spawnFailureError(reason, file, cwd, spawnHelperArchMismatch(), readPtyDevices())
+        throw this.spawnFailureError(reason, file, spawnCwd, spawnHelperArchMismatch(), readPtyDevices())
       }
     }
 
@@ -3968,7 +5068,7 @@ export class PtyManager {
     const session: Session = {
       proc,
       nativeWindowsPane: process.platform === 'win32' && !persisted
-        ? new NativeWindowsPane(proc, { ...options, scrollback: settings.tmuxScrollback })
+        ? new NativeWindowsPane(proc, { ...options, scrollback: xtermScrollback(settings.tmuxScrollback) })
         : undefined,
       subscribers: spawnSub === null ? new Set<SubKey>() : new Set<SubKey>([spawnSub]),
       // A non-voting view (`sizeVote: false`) that got here — a hosted-relay viewer's warm tmux
@@ -3991,7 +5091,12 @@ export class PtyManager {
       // The spawn's claim went to the backend unbounded (a renderer view adapts to any size).
       appliedBounding: false,
       nodeId: options.persistKey,
-      indexKey: options.persistKey && !sinks ? options.persistKey : undefined,
+      // A read-only session-host attachment is never the node's session either: an owner opening the
+      // node must spawn its own (typing, size-voting) attachment rather than join this one.
+      indexKey:
+        options.persistKey && !sinks && !watchHost
+          ? options.persistKey
+          : undefined,
       onData: sinks?.onData,
       onExit: sinks?.onExit,
       onSinkSize: sinks?.onSize,
@@ -4009,10 +5114,19 @@ export class PtyManager {
       // asks a different question of it: not "is it worth snapshotting" but "would releasing this
       // pty client destroy anything" (pty-reap.ts).
       tmuxBacked: persisted,
+      // A real tmux client (local or the SSH project's remote one) gives up on its handshake after
+      // ~5 s; anything else has no known deadline. Zellij is not measured, so it gets the generous one.
+      daReplies: new DaReplyGate(
+        persisted && !useSessionHost && !useLocalZellij ? DA_REPLY_TTL_TMUX_MS : DA_REPLY_TTL_OTHER_MS
+      ),
       unwatchedSince: null,
       pausedBy: new Set<string>(),
       accountFallback,
+      ...(scrollbackSeeded ? { scrollbackSeeded } : {}),
       sessionHost: useSessionHost,
+      ...(useSessionHost && options.agentId ? { launchAgentId: options.agentId } : {}),
+      ...(useSessionHost && env[envPathKey(env)] ? { launchPath: env[envPathKey(env)] } : {}),
+      ...(watchHost ? { watcherClient: true } : {}),
       ...(useLocalZellij ? { zellij: true } : {})
     }
     // Both shared timers are armed by the first session that needs them: the scrollback snapshots
@@ -4055,6 +5169,7 @@ export class PtyManager {
       // rollback removes this exact generation, late callbacks must not recreate its flush timer
       // or leak bytes into a replacement that happens to reuse the same node id.
       if (this.sessions.get(sessionId) !== session) return
+      session.daReplies.noteOutput(data, Date.now())
       session.nativeWindowsPane?.recordOutput(data)
       this.queueData(sessionId, session, data)
     })
@@ -4499,6 +5614,10 @@ export class PtyManager {
   write(clientId: ClientId | null, sessionId: string, data: string): void {
     const session = this.sessions.get(sessionId)
     if (!session) return this.backgroundWriteBySessionId(sessionId, data)
+    // Every viewer's xterm answers the tmux client's DA handshake; only one answer per question may
+    // reach tmux, or the rest are typed into the pane (issue #1172, da-reply-gate.ts).
+    data = session.daReplies.filterInput(data, Date.now())
+    if (!data) return
     if (clientId !== null && session.nodeId && presenceHub.peerCount() > 1)
       presenceHub.noteTyping(clientId, session.nodeId)
     session.proc.write(data)
@@ -4715,7 +5834,7 @@ export class PtyManager {
     try {
       const { stdout } = await runAsync(
         this.tmuxPath,
-        ['-L', TMUX_SOCKET, 'capture-pane', '-p', '-t', sessionName(persistKey), '-S', full ? '-' : '-200'],
+        ['-L', TMUX_SOCKET, 'capture-pane', '-p', '-t', exactPaneTarget(sessionName(persistKey)), '-S', full ? '-' : '-200'],
         { encoding: 'utf-8', maxBuffer: 50 * 1024 * 1024 }
       )
       return stdout
@@ -4757,6 +5876,53 @@ export class PtyManager {
   }
 
   /**
+   * The VISIBLE screen of a session, with the cursor read in the same tmux invocation — never
+   * history (the phone's resume repaint). On tmux and SSH `altScreen` is the caller's (a
+   * tmux-backed client paints on the alternate screen; see `VisibleCapture`). Which backends get
+   * one, the exact target and the parse are `capture-route.ts`. The session host
+   * (scrollback only), a direct Windows pane and a plain shell get `unavailableCapture()`, as does
+   * any failure — a dead ControlMaster, tmux's own "can't find session" for an exact-target miss.
+   */
+  async captureVisible(sessionId: string): Promise<VisibleCapture> {
+    const session = this.sessions.get(sessionId)
+    const key = session ? session.persistKey ?? session.indexKey : undefined
+    if (!session || !key) return unavailableCapture()
+    const route = visibleCaptureRoute(session, !!this.tmuxPath)
+    const target = sessionName(key)
+    try {
+      if (route === 'sessionHost') {
+        // The host's own emulator answers (a negotiated `captureVisible`); an older host, a gone
+        // session or any failure is null ⇒ no visible capture. Never the scrollback `capture` in its place.
+        // `altScreen` comes from the emulator's ACTIVE buffer: no tmux client sits between the pane
+        // and the stream here, so the pane's own buffer IS the stream's.
+        const cap = await sessionHostCaptureVisible(target)
+        return cap ? { screen: cap.screen, cursor: cap.cursor, altScreen: cap.altScreen } : unavailableCapture()
+      }
+      if (route === 'ssh' && session.sshRemote) {
+        // A remote node is captured on its HOST or not at all: never falls through to local tmux.
+        const ssh = findSsh()
+        if (!ssh) return unavailableCapture()
+        const { stdout } = await runAsync(
+          ssh,
+          remoteCaptureVisibleArgs(session.sshRemote.conn, session.sshRemote.controlPath, target),
+          { encoding: 'utf-8', maxBuffer: 8 * 1024 * 1024 }
+        )
+        return parseVisibleCapture(stdout)
+      }
+      if (route === 'tmux' && this.tmuxPath) {
+        const { stdout } = await runAsync(this.tmuxPath, localCaptureVisibleArgs(TMUX_SOCKET, target), {
+          encoding: 'utf-8',
+          maxBuffer: 8 * 1024 * 1024
+        })
+        return parseVisibleCapture(stdout)
+      }
+    } catch {
+      return unavailableCapture()
+    }
+    return unavailableCapture()
+  }
+
+  /**
    * Where the pane's cursor is, for a client about to PAINT a captured screen.
    *
    * `capture-pane` returns the pane's text and nothing else, so a client painted from it ends up
@@ -4791,7 +5957,7 @@ export class PtyManager {
         'display-message',
         '-p',
         '-t',
-        target,
+        exactPaneTarget(target),
         '#{cursor_x} #{cursor_y} #{cursor_flag}'
       ])
       return parsePaneCursor(stdout)
@@ -4868,7 +6034,7 @@ export class PtyManager {
     try {
       const { stdout } = await runAsync(
         this.tmuxPath,
-        ['-L', TMUX_SOCKET, 'capture-pane', '-p', '-e', '-t', sessionName(persistKey), '-S', '-1500'],
+        ['-L', TMUX_SOCKET, 'capture-pane', '-p', '-e', '-t', exactPaneTarget(sessionName(persistKey)), '-S', '-1500'],
         { encoding: 'utf-8', maxBuffer: 50 * 1024 * 1024 }
       )
       return stdout ? await this.writeScrollbackIfChanged(persistKey, stdout) : true
@@ -4917,10 +6083,112 @@ export class PtyManager {
    * composition is exported, both callers use it, and the only thing left in this method is which
    * transport runs it.
    */
-  async sendText(persistKey: string, text: string, opts?: { enter?: boolean }): Promise<TextDeliveryResult> {
+  async sendText(
+    persistKey: string,
+    text: string,
+    opts?: { enter?: boolean; typedFor?: AgentId }
+  ): Promise<TextDeliveryResult> {
+    return this.serializePaneWrite(persistKey, () => this.sendTextNow(persistKey, text, opts))
+  }
+
+  /** Per-pane write chain: see `serializePaneWrite`. */
+  private paneWrites = new Map<string, Promise<unknown>>()
+
+  /**
+   * Run one write into a pane only after every earlier write into the SAME pane has finished.
+   * A typed chat prompt (core/typed-input.ts) takes seconds — one tmux paste per line, then a
+   * settle wait before its Enter — and a paste arriving in that window (an agent message, a
+   * reminder, dictation) would land between its lines and be submitted as part of it. So every
+   * `sendText` and `sendEnvelope` queues here instead of interleaving. Each write is itself bounded
+   * (process timeouts, a fixed number of settle polls), so a slow one delays the next, never wedges
+   * it; a failed one does not poison the chain.
+   */
+  private serializePaneWrite<T>(persistKey: string, run: () => Promise<T>): Promise<T> {
+    const key = sessionName(persistKey)
+    const prev = this.paneWrites.get(key) ?? Promise.resolve()
+    const next = prev.then(run, run)
+    const settled = next.then(
+      () => undefined,
+      () => undefined
+    )
+    this.paneWrites.set(key, settled)
+    void settled.then(() => {
+      if (this.paneWrites.get(key) === settled) this.paneWrites.delete(key)
+    })
+    return next
+  }
+
+  private async sendTextNow(
+    persistKey: string,
+    text: string,
+    opts?: { enter?: boolean; typedFor?: AgentId }
+  ): Promise<TextDeliveryResult> {
     const enter = opts?.enter ?? true
-    const target = sessionName(persistKey)
     const live = this.liveSessionForPersistKey(persistKey)
+    // `typedFor` (the ⌘M chat view, set only by `sendChatPrompt`): deliver as keystrokes, not a
+    // paste — see core/typed-input.ts. Only a SUBMITTED prompt on a tmux backend; everything else
+    // keeps the paste path below.
+    if (opts?.typedFor !== undefined && enter) {
+      const typed = await this.sendTyped(persistKey, text, opts.typedFor)
+      if (typed !== null) return typed
+    }
+    // An agent whose TUI ignores an Enter bundled into the same tmux invocation as a bracketed paste
+    // (SEPARATE_SUBMIT_AGENTS, cursor: MEASURED, the line sits unsubmitted in its composer) gets the
+    // paste and then a bare Enter as a second write. ONE place for every one-way writer: the chat
+    // composer, the phone, canvas `write`, trigger delivery and rename all reach here (review
+    // 2026-10-02 found only rename split it). Windows panes and the session host already submit
+    // with a separate, settled Enter, so they are left alone. The paste and its Enter run inside
+    // `serializePaneWrite`, so two overlapping sends cannot interleave as paste, paste, Enter, Enter.
+    if (enter && text && !live?.nativeWindowsPane && !live?.sessionHost && this.submitsSeparatelyKey(persistKey)) {
+      if (await this.cursorDialogShowing(persistKey)) return false // nothing written
+      const pasted = await this.deliverText(persistKey, text, false, live)
+      if (pasted !== true) return pasted
+      await new Promise((r) => setTimeout(r, SEPARATE_SUBMIT_DELAY_MS))
+      if (await this.cursorDialogShowing(persistKey)) return 'pasted-not-submitted'
+      const entered = await this.deliverText(persistKey, '', true, live)
+      return entered === true ? true : 'pasted-not-submitted'
+    }
+    return this.deliverText(persistKey, text, enter, live)
+  }
+
+  /**
+   * The agent a pane runs: create()'s record this app run, else this machine's workspace records
+   * (`setRelayNodeResolver`) when every placement agrees. After a restart a node not mounted yet
+   * (off-screen canvas `write`, trigger, phone send) has no create() record.
+   */
+  private agentForKey(persistKey: string): string | undefined {
+    const known = this.agentByKey.get(persistKey)
+    if (known) return known
+    const ids = new Set((this.relayNodes?.placements(persistKey) ?? []).map((p) => p.node.agentId))
+    return ids.size === 1 ? [...ids][0] : undefined
+  }
+
+  /** Does this pane's agent ignore an Enter bundled with its paste (SEPARATE_SUBMIT_AGENTS)? */
+  private submitsSeparatelyKey(persistKey: string): boolean {
+    const agent = this.agentForKey(persistKey)
+    return !!agent && submitsSeparately(capabilityAgentId(agent as AgentId))
+  }
+
+  /**
+   * Is a Cursor dialog (approval, AskQuestion, plan "Ready to build?") on screen? The split's bare
+   * Enter must not answer one that opened during the gap. An empty or failed capture is not
+   * evidence (the `sendChatPrompt` rule): the Enter goes as before.
+   * note: Cursor detectors only; SEPARATE_SUBMIT_AGENTS is cursor alone today.
+   * note: fail-open on a blind capture: failing closed would block every send whenever the pane
+   * cannot be read (e.g. ssh missing).
+   */
+  private async cursorDialogShowing(persistKey: string): Promise<boolean> {
+    const screen = await this.captureSession(persistKey).catch(() => '')
+    return cursorApprovalIn(screen) || cursorQuestionIn(screen) || cursorPlanPromptIn(screen)
+  }
+
+  private async deliverText(
+    persistKey: string,
+    text: string,
+    enter: boolean,
+    live: ReturnType<PtyManager['liveSessionForPersistKey']>
+  ): Promise<TextDeliveryResult> {
+    const target = sessionName(persistKey)
     // A direct (non-persistent) Windows PTY has no session-host entry and no tmux: it is typed
     // into through the pane itself. Routing it to the session host below failed every time.
     if (live?.nativeWindowsPane) return live.nativeWindowsPane.sendText(text, enter)
@@ -4959,6 +6227,341 @@ export class PtyManager {
   }
 
   /**
+   * The typed half of `sendText` — `null` when this session's backend has no typed path (a direct
+   * Windows PTY, the Windows session host, Zellij, no tmux), so the caller falls back to the paste.
+   * Runs inside `serializePaneWrite`, so nothing else writes into the pane while it types.
+   *
+   * Typing takes seconds, so `sendChatPrompt`'s dialog check (made before the first keystroke) can
+   * be stale by the time the Enter goes: for an agent whose screen we can read, the screen is
+   * checked again right before the Enter, and a dialog that opened meanwhile gets no Enter — the
+   * text stays in the composer and the caller hears `pasted-not-submitted`.
+   *
+   * `submit: false` (carrying a chat draft over, `putChatDraft`) types and confirms the text arrived,
+   * and sends no Enter: `true` then means "in the composer, unsent".
+   */
+  private async sendTyped(
+    persistKey: string,
+    text: string,
+    agentId: AgentId,
+    opts?: { submit?: boolean }
+  ): Promise<TextDeliveryResult | null> {
+    const submitting = opts?.submit !== false
+    const target = sessionName(persistKey)
+    const live = this.liveSessionForPersistKey(persistKey)
+    if (live?.nativeWindowsPane || this.isZellij(persistKey, live)) return null
+    const sshRemote = live?.sshRemote
+    // A message ending in `\`: Enter right after it would be read as a line break (typed-input.ts).
+    const leftFirst = endsWithBackslash(typedLines(text))
+    let type: (stdin: string) => Promise<unknown>
+    let submit: () => Promise<unknown>
+    if (sshRemote) {
+      const ssh = findSsh()
+      if (!ssh) return false
+      type = (stdin) =>
+        runWithStdin(ssh, remoteTypedArgs(sshRemote.conn, sshRemote.controlPath, target, pasteBufferName()), stdin)
+      submit = () =>
+        runAsync(ssh, remoteTmuxEnterArgs(sshRemote.conn, sshRemote.controlPath, target, { cursorLeftFirst: leftFirst }))
+    } else if (live?.sessionHost || !this.tmuxPath) {
+      return null
+    } else {
+      const tmuxPath = this.tmuxPath
+      type = (stdin) =>
+        runTypedScript(localTypedArgs(TMUX_SOCKET, target, pasteBufferName()), stdin, localTypedEnv(tmuxPath))
+      submit = () => runAsync(tmuxPath, localTmuxEnterArgs(TMUX_SOCKET, target, { cursorLeftFirst: leftFirst }))
+    }
+    const ok = async (run: () => Promise<unknown>): Promise<boolean> => {
+      try {
+        await run()
+        return true
+      } catch {
+        return false
+      }
+    }
+    // For an agent whose composer we can read, the settle check reads the draft in its input box
+    // (`readClaudeDraft`), which needs the styled capture: the placeholder is told apart by being dim.
+    const readsDraft = readsScreenDialogs(agentId)
+    try {
+      return await typeThenSubmitWhenSettled(text, {
+        capture: async () => {
+          const screen = readsDraft
+            ? await this.captureStyledScreen(persistKey)
+            : await this.captureSession(persistKey)
+          return screen === '' ? null : screen
+        },
+        draftOf: readsDraft ? readClaudeDraft : undefined,
+        type: (stdin) => ok(() => type(stdin)),
+        // An empty capture is not evidence of a dialog (the `sendChatPrompt` rule).
+        canSubmit: async () => {
+          if (!submitting || !readsScreenDialogs(agentId)) return true
+          const screen = await this.captureSession(persistKey)
+          return screen === '' || screenGate(screen) === null
+        },
+        submit: submitting ? () => ok(submit) : async () => true
+      })
+    } catch {
+      return 'pasted-not-submitted'
+    }
+  }
+
+  /**
+   * A prompt from the ⌘M chat view. For an agent whose screen we can read (`readsScreenDialogs`),
+   * refused before anything is written when the agent's own UI owns the keyboard: such dialogs
+   * (the folder-trust prompt, `/model`, one-time setup questions) fire no hook, so the chat view's
+   * state gate cannot see them, and a paste into one swallowed the text while its Enter answered
+   * the dialog. An empty capture (no session, a failed read) is not evidence of a dialog: the
+   * prompt is sent exactly as before. A PASTED prompt submits in the same step; a TYPED one
+   * (`typesChatInput`, core/typed-input.ts) checks the screen again right before its Enter.
+   * Everything else is `sendText`, unchanged.
+   */
+  async sendChatPrompt(persistKey: string, text: string, agentId: string): Promise<ChatPromptResult> {
+    if (readsScreenDialogs(agentId)) {
+      const screen = await this.captureSession(persistKey)
+      const refused = screen === '' ? null : screenGate(screen)
+      if (refused !== null) return refused
+    }
+    // Typed, not pasted, for an agent whose composer is MEASURED to take M-Enter as a newline:
+    // Claude Code records a multi-line paste as <pasted_content>, which its model is told may not
+    // be the user's own words. Decided here from the agent id — never by a renderer-sent flag.
+    return typesChatInput(agentId) ? this.sendText(persistKey, text, { typedFor: agentId }) : this.sendText(persistKey, text)
+  }
+
+  /**
+   * Where a node's pane lives when asked BY NODE ID. A live session's own master wins; with nothing
+   * attached, the persisted index decides (`setRemoteNodeOwner`). An SSH-project node whose project
+   * has no live master answers 'unreachable' — never the local socket, which is the wrong machine.
+   */
+  private paneRemoteRef(
+    persistKey: string,
+    live: Session | undefined
+  ): { kind: 'local' } | { kind: 'remote'; conn: SshConnection; controlPath: string } | { kind: 'unreachable' } {
+    if (live?.sshRemote) return { kind: 'remote', conn: live.sshRemote.conn, controlPath: live.sshRemote.controlPath }
+    const owner = this.remoteNodeOwner?.(persistKey) ?? null
+    // A node the persisted index places in an SSH project is NEVER local — not even when a live
+    // LOCAL session exists for its id (that is the stray the local-fallback bug leaves behind).
+    if (!owner) return { kind: 'local' }
+    if (live) return { kind: 'unreachable' }
+    return owner.remote
+      ? { kind: 'remote', conn: owner.remote.conn, controlPath: owner.remote.controlPath }
+      : { kind: 'unreachable' }
+  }
+
+  /**
+   * Type raw keys into a node's tmux pane by node id — no mounted terminal needed. Same stdin-only
+   * `source-file -` plan of pane-input.ts (bytes never ride argv; exact target
+   * `=nt-<id>:`), local or over the owning project's ControlMaster. Never rejects.
+   */
+  async sendPaneKeys(persistKey: string, data: string): Promise<PaneKeysResult> {
+    if (typeof persistKey !== 'string' || typeof data !== 'string' || data.length === 0) {
+      return { ok: false, reason: 'failed' }
+    }
+    const live = this.liveSessionForPersistKey(persistKey)
+    if (this.isZellij(persistKey, live)) return { ok: false, reason: 'unsupported-backend' }
+    if (live && (live.sessionHost || live.nativeWindowsPane || !live.tmuxBacked)) {
+      return { ok: false, reason: 'unsupported-backend' }
+    }
+    const ref = this.paneRemoteRef(persistKey, live)
+    if (ref.kind === 'unreachable') return { ok: false, reason: 'not-connected' }
+    const target = sessionName(persistKey)
+    const chunk = { kind: 'keys' as const, data }
+    try {
+      if (ref.kind === 'remote') {
+        const ssh = findSsh()
+        if (!ssh) return { ok: false, reason: 'no-ssh' }
+        const plan = remoteControlInputPlan(ref.conn, ref.controlPath, target, chunk)
+        if (!plan) return { ok: false, reason: 'failed' }
+        return (await runPasteDelivery(plan, (a, i) => runWithStdin(ssh, a, i)))
+          ? { ok: true }
+          : { ok: false, reason: 'failed' }
+      }
+      const tmuxPath = this.tmuxPath
+      if (!tmuxPath) return { ok: false, reason: 'unsupported-backend' }
+      const plan = controlInputPlan(TMUX_SOCKET, target, chunk)
+      if (!plan) return { ok: false, reason: 'failed' }
+      return (await runPasteDelivery(plan, (a, i) => runWithStdin(tmuxPath, a, i)))
+        ? { ok: true }
+        : { ok: false, reason: 'failed' }
+    } catch {
+      return { ok: false, reason: 'failed' }
+    }
+  }
+
+  /**
+   * Write `text` + Enter into an agent's composer ONLY when that composer is empty — the app's own
+   * unsolicited notes (the context-link discovery note, a sticky note pushed over a note link).
+   * Issue #1144: those were `sendText` calls gated on nothing but `state !== 'working'`, so a note
+   * landed in front of the user's half-typed draft and the Enter submitted both as one prompt (and a
+   * `blocked`/`waiting` pane would have had its dialog ANSWERED by that Enter).
+   *
+   * Emptiness is read off a STYLED capture (`readClaudeComposer`: the placeholder is dim, a draft is
+   * not), so only an agent with a measured composer reader may receive one (`readsScreenDialogs`);
+   * every other agent answers `unsupported` and nothing is written. The read and the write run inside
+   * `serializePaneWrite`, so no other app write lands between them. What no gate closes: a keystroke
+   * the user makes in the milliseconds between the capture and the paste. A claude composer is TYPED
+   * (`typesChatInput`) and re-checks for a dialog before its Enter, like a chat prompt.
+   */
+  async sendToEmptyPrompt(persistKey: string, text: string, agentId: string): Promise<EmptyPromptResult> {
+    if (!readsScreenDialogs(agentId)) return { sent: false, reason: 'unsupported' }
+    return this.serializePaneWrite(persistKey, async (): Promise<EmptyPromptResult> => {
+      const composer = readClaudeComposer(await this.captureStyledScreen(persistKey))
+      if (composer !== 'empty') return { sent: false, reason: composer }
+      const delivered = await this.sendTextNow(
+        persistKey,
+        text,
+        typesChatInput(agentId) ? { typedFor: agentId } : undefined
+      )
+      if (delivered === true) return { sent: true }
+      return { sent: false, reason: delivered === 'pasted-not-submitted' ? 'not-submitted' : 'failed' }
+    })
+  }
+
+  /**
+   * One read of the pane for the ⌘M chat view's screen poll: the dialog check the poll always made,
+   * plus the prompt the agent suggests next. A STYLED capture, because only the styling tells
+   * Claude's dim suggestion from typed text (`readClaudeSuggestion`). Where no styled capture exists
+   * (a native Windows pane), the plain capture still answers the dialog check, with no suggestion.
+   */
+  async readChatScreen(persistKey: string, agentId: string): Promise<ChatScreenRead> {
+    if (!readsScreenDialogs(agentId)) return { screen: { kind: 'unknown' }, suggestion: null }
+    const styled = await this.captureStyledScreen(persistKey)
+    if (styled === '') return { screen: readClaudeScreen(await this.captureSession(persistKey)), suggestion: null }
+    return { screen: readClaudeScreen(styled), suggestion: readClaudeSuggestion(styled) }
+  }
+
+  /**
+   * Esc from the ⌘M chat view: interrupt the running turn as Esc typed in the terminal would. Only
+   * for an agent whose interrupt and screen are measured (`interruptsFromChat`, claude), and refused
+   * before anything is written when the agent's own dialog owns the keyboard or no input box is on
+   * screen: Esc there would cancel the dialog. An empty capture is not evidence of a dialog (the
+   * `sendChatPrompt` rule). The Esc goes through `sendPaneKeys`, so it reaches the pane by node id
+   * with no mounted terminal, local or over the project's ControlMaster.
+   *
+   * MEASURED on Claude Code 2.1.318: an Esc before the reply's first token puts the prompt back into
+   * Claude's own input box, where the chat view cannot see it, and the next chat send would be typed
+   * after it. So when `sentText` (the chat view's last send) is given and the box comes to hold
+   * that text (or, for a prompt taller than the box, its end), it is cleared and handed back as
+   * `restored`. Any other text in the box is the user's and is left alone. Cleared with Ctrl-U, never
+   * Ctrl-C: Ctrl-C clears it too but then shows "Press Ctrl-C again to exit" for a few seconds, and a
+   * Ctrl-C the user presses in that window would quit Claude. Runs inside `serializePaneWrite`, so a
+   * chat send cannot land between the Esc and the read.
+   */
+  async interruptChat(persistKey: string, agentId: string, sentText?: string): Promise<ChatInterruptResult> {
+    if (!interruptsFromChat(agentId) || !readsScreenDialogs(agentId)) return { sent: false, reason: 'unsupported' }
+    return this.serializePaneWrite(persistKey, async (): Promise<ChatInterruptResult> => {
+      const screen = await this.captureSession(persistKey)
+      const gate = screen === '' ? null : screenGate(screen)
+      if (gate !== null) return { sent: false, reason: 'dialog', dialog: gate.dialog }
+      const esc = await this.sendPaneKeys(persistKey, '\x1b')
+      if (!esc.ok) return { sent: false, reason: esc.reason }
+      const want = sentText === undefined ? '' : sentText.replace(/\s/g, '')
+      if (want === '') return { sent: true, restored: null }
+      const took = await this.takeBackInterruptedPrompt(persistKey, sentText ?? '', want)
+      return { sent: true, restored: took ? (sentText ?? null) : null }
+    })
+  }
+
+  /** After an interrupt: wait briefly for Claude to put `want` (whitespace removed) back in its input
+   *  box, then clear it. true only when the box held that text and reads empty afterwards. */
+  private async takeBackInterruptedPrompt(persistKey: string, sentText: string, want: string): Promise<boolean> {
+    type Box = { draft: string; rows: number } | null
+    const readBox = async (): Promise<Box> => readClaudeDraftBox(await this.captureStyledScreen(persistKey))
+    const until = async (done: (box: Box) => boolean, ms: number): Promise<Box> => {
+      const deadline = Date.now() + ms
+      for (;;) {
+        const box = await readBox()
+        if (done(box) || Date.now() >= deadline) return box
+        await new Promise((r) => setTimeout(r, INTERRUPT_RESTORE_POLL_MS))
+      }
+    }
+    // Stop at the first non-empty draft: ours, or text the user typed into the terminal (left alone).
+    let box = await until((b) => b !== null && b.draft !== '', INTERRUPT_RESTORE_WAIT_MS)
+    // A prompt taller than the box shows only its end (`readClaudeDraftBox`), so the end of what was
+    // sent counts as ours. Text that happens to be that end loses nothing: the whole prompt goes back.
+    if (box === null || box.draft === '' || !want.endsWith(box.draft)) return false
+    // MEASURED (2.1.319): one Ctrl-U clears the visual ROW the caret is on, so a long line wrapped onto
+    // several rows needs one per row, and at the start of a line one more joins it to the line above.
+    // Two per row on screen (never fewer than two per line sent) plus spares clears what the box shows;
+    // a Ctrl-U on an empty box does nothing. A box scrolled past its height stays full height and shows
+    // earlier rows, so this repeats while what is left still ends, caret and all, earlier in what was
+    // sent than it did before the round.
+    const lines = sentText.split('\n').length
+    let end = want.length
+    for (let round = 0; round < INTERRUPT_CLEAR_MAX_ROUNDS; round++) {
+      const before: string = box.draft
+      const cleared = await this.sendPaneKeys(persistKey, '\x15'.repeat(2 * Math.max(box.rows, lines) + 2))
+      if (!cleared.ok) return false
+      box = await until((b) => b === null || b.draft !== before, INTERRUPT_RESTORE_WAIT_MS)
+      if (box === null || box.draft === before) return false
+      if (box.draft === '') return true
+      const next = endsEarlierIn(want, box.draft, end)
+      if (next === null) return false
+      end = next
+    }
+    return false
+  }
+
+  /**
+   * ⌘M chat view → terminal: type the chat composer's draft into the agent's own input box, WITHOUT
+   * submitting it, so the user can carry on in the terminal. Only into an EMPTY box (two drafts are
+   * never merged) and only when no dialog owns the keyboard; typed (`sendTyped`, `submit: false`), so
+   * a multi-line draft keeps its lines (M-Enter) and is not recorded as a paste. The caller empties
+   * its own draft only on `put: true`. Runs inside `serializePaneWrite`. An empty capture is NOT
+   * evidence of anything here: nothing is typed into a box we cannot see.
+   */
+  async putChatDraft(persistKey: string, agentId: string, text: string): Promise<ChatDraftPutResult> {
+    if (!readsScreenDialogs(agentId) || !typesChatInput(agentId)) return { put: false, reason: 'unsupported' }
+    if (text.trim() === '') return { put: false, reason: 'empty' }
+    return this.serializePaneWrite(persistKey, async (): Promise<ChatDraftPutResult> => {
+      const styled = await this.captureStyledScreen(persistKey)
+      if (styled === '' || screenGate(styled) !== null) return { put: false, reason: 'unreadable' }
+      const composer = readClaudeComposer(styled)
+      if (composer === 'draft') return { put: false, reason: 'has-draft' }
+      if (composer !== 'empty') return { put: false, reason: 'unreadable' }
+      const typed = await this.sendTyped(persistKey, text, agentId, { submit: false })
+      if (typed === null) return { put: false, reason: 'unsupported' }
+      if (typed === true) return { put: true }
+      return { put: false, reason: typed === false ? 'failed' : 'unconfirmed' }
+    })
+  }
+
+  /**
+   * Terminal → ⌘M chat view: take the draft out of the agent's own input box, for the chat
+   * composer. Only a draft that can be read back EXACTLY (`readClaudeDraftLine`: one row, the
+   * ordinary prompt, no collapsed paste); anything else stays where it is and the caller says why.
+   * Cleared with Ctrl-E then Ctrl-U — MEASURED (2.1.319): Ctrl-U alone deletes only what is left of
+   * the cursor, so a draft whose cursor the user had moved lost only part of it; Ctrl-E first clears
+   * the whole row. Never Ctrl-C (see `interruptChat`). The text is handed over only once the box
+   * reads empty, so it is never in both places. Runs inside `serializePaneWrite`.
+   */
+  async takeChatDraft(persistKey: string, agentId: string): Promise<ChatDraftTakeResult> {
+    if (!readsScreenDialogs(agentId)) return { taken: false, reason: 'unsupported' }
+    return this.serializePaneWrite(persistKey, async (): Promise<ChatDraftTakeResult> => {
+      const readLine = async () => readClaudeDraftLine(await this.captureStyledScreen(persistKey))
+      const draft = await readLine()
+      if (draft === null) return { taken: false, reason: 'unreadable' }
+      if (draft.kind === 'empty') return { taken: false, reason: 'empty' }
+      if (draft.kind === 'refused') return { taken: false, reason: draft.reason }
+      const cleared = await this.sendPaneKeys(persistKey, '\x05\x15')
+      if (!cleared.ok) return { taken: false, reason: cleared.reason === 'unsupported-backend' ? 'unsupported' : 'failed' }
+      const deadline = Date.now() + INTERRUPT_RESTORE_WAIT_MS
+      for (;;) {
+        const now = await readLine()
+        if (now?.kind === 'empty') return { taken: true, text: draft.text }
+        if (Date.now() >= deadline) return { taken: false, reason: 'not-cleared' }
+        await new Promise((r) => setTimeout(r, INTERRUPT_RESTORE_POLL_MS))
+      }
+    })
+  }
+
+  /** The visible screen WITH its SGR, for `readClaudeComposer`: an ssh-project node's capture already
+   *  carries `-e` (`remoteCapturePaneArgs`), everything else is `captureSnapshot`. '' on any failure. */
+  private async captureStyledScreen(persistKey: string): Promise<string> {
+    const live = this.liveSessionForPersistKey(persistKey)
+    if (live?.sshRemote) return this.captureSession(persistKey)
+    if (live?.nativeWindowsPane) return ''
+    return this.captureSnapshot(persistKey)
+  }
+
+  /**
    * The command currently in the foreground of a node's tmux pane (e.g. 'claude', 'zsh') — how
    * the in-place agent restart observes that the CLI has exited and a shell owns the pane again.
    * null when it is unknown: no live session, tmux unavailable, or the query failed. Unknown is
@@ -4969,11 +6572,20 @@ export class PtyManager {
    * session registered with `sshRemote` is queried on the REMOTE tmux over the project's
    * ControlMaster (`remotePaneCommandArgs`); everything else asks the local socket.
    */
-  async paneCommand(persistKey: string): Promise<string | null> {
+  async paneCommand(persistKey: string, opts?: { resolveUnmounted?: boolean }): Promise<string | null> {
     const target = sessionName(persistKey)
     const live = this.liveSessionForPersistKey(persistKey)
     if (this.isZellij(persistKey, live)) return this.zellijPaneCommand(target)
-    const sshRemote = live?.sshRemote
+    // Legacy (default): the live session's own master, else local. `resolveUnmounted` (bulk pause)
+    // opts in to the persisted-index resolution; other callers (messaging, terminateForeground)
+    // still act on the live session's route only, so they must not be told a host owner they
+    // cannot then write to.
+    let sshRemote: { conn: SshConnection; controlPath: string } | undefined = live?.sshRemote
+    if (opts?.resolveUnmounted === true) {
+      const ref = this.paneRemoteRef(persistKey, live)
+      if (ref.kind === 'unreachable') return null
+      sshRemote = ref.kind === 'remote' ? { conn: ref.conn, controlPath: ref.controlPath } : undefined
+    }
     if (sshRemote) {
       const ssh = findSsh()
       if (!ssh) return null
@@ -5001,7 +6613,7 @@ export class PtyManager {
         'display-message',
         '-p',
         '-t',
-        target,
+        exactPaneTarget(target),
         '#{pane_current_command}'
       ])
       return stdout.trim() || null
@@ -5040,6 +6652,10 @@ export class PtyManager {
         return null
       }
     }
+    // The session host answers from the cwd the pane last REPORTED (OSC 7 / 9;9 / 633), null when it
+    // never reported one or the host predates the `paneCwd` feature. A released or never-attached
+    // node asks the backend that owns it (`sessionHostOwns`), exactly as messaging does.
+    if (this.sessionHostOwns(persistKey, live)) return sessionHostPaneCwd(target).catch(() => null)
     if (live?.sessionHost || !this.tmuxPath) return null
     try {
       const { stdout } = await runAsync(this.tmuxPath, [
@@ -5048,7 +6664,7 @@ export class PtyManager {
         'display-message',
         '-p',
         '-t',
-        target,
+        exactPaneTarget(target),
         '#{pane_current_path}'
       ])
       return stdout.trim() || null
@@ -5123,20 +6739,45 @@ export class PtyManager {
    * `unknown` both refuse (fail-closed — we are about to send a signal). Omitting the id preserves
    * the legacy shell-only guard for any caller that has no agent to assert.
    */
-  async terminateForeground(persistKey: string, expectedAgentId?: string): Promise<boolean> {
+  async terminateForeground(persistKey: string, expectedAgentId?: string): Promise<boolean | 'unsupported'> {
     if (typeof persistKey !== 'string' || !persistKey || persistKey.length > REF_MAX_LEN) return false
+    const live = this.liveSessionForPersistKey(persistKey)
     // Refused on Zellij (ZELLIJ_BACKEND_GAPS): a signal aimed at a process group read off `ps`
     // without the pane-owner proof the tmux leg has would be a guess at which process to kill.
-    if (this.isZellij(persistKey, this.liveSessionForPersistKey(persistKey))) return false
+    if (this.isZellij(persistKey, live)) return false
     // Identity gate: prove the expected harness owns the foreground group before signalling it.
     // `paneOwner` reads the full argv (local or over the project's ControlMaster) and is null on
     // any uncertainty, which `isAgentPane` maps to `unknown` → refuse.
+    let owner: PaneOwner | null = null
     if (expectedAgentId) {
-      const owner = await this.paneOwner(persistKey)
+      owner = await this.paneOwner(persistKey)
       // Pass the custom-agent list so a `custom:<uuid>` harness is verifiable by its launchCmd
       // binary instead of collapsing to `unknown` (which would fail-closed on every model switch).
       const binaries = binariesFor(expectedAgentId, this.getSettings().customAgents)
       if (isAgentPane(owner, expectedAgentId, binaries) !== 'agent') return false
+    }
+    // Windows panes (a direct ConPTY, or a session-host session) have no process group and no
+    // `ps`: the kill is the PROVEN agent's process tree (`taskkill /T /F` on the one pid the owner
+    // read named), re-proven by OS birth time right before it, and never the console root — the
+    // shell survives for the recycle that follows. Both legs REQUIRE the identity gate: the legacy
+    // "not a shell" guard below has no Windows equivalent that could stand in for it.
+    if (live?.nativeWindowsPane) {
+      if (!owner) return false
+      const pane = live.nativeWindowsPane
+      const handle = { generation: '', exited: false, proc: { pid: live.proc.pid } }
+      return terminatePaneOwner(
+        () => (this.liveSessionForPersistKey(persistKey) === live ? handle : undefined),
+        owner,
+        { probe: () => pane.owner(), terminate: (pid) => this.terminateProcessTree(pid) }
+      )
+    }
+    if (!live?.sshRemote && this.sessionHostOwns(persistKey, live)) {
+      if (!owner) return false
+      try {
+        return await sessionHostTerminateOwner(sessionName(persistKey), owner)
+      } catch {
+        return false
+      }
     }
     const target = sessionName(persistKey)
     const sshRemote = this.sessionByPersistKey(persistKey)?.sshRemote
@@ -5163,7 +6804,7 @@ export class PtyManager {
         'display-message',
         '-p',
         '-t',
-        target,
+        exactPaneTarget(target),
         '#{pane_pid}|#{pane_current_command}'
       ])
       const pane = parsePaneProcess(stdout)
@@ -5188,6 +6829,23 @@ export class PtyManager {
     } catch {
       return false
     }
+  }
+
+  /**
+   * How long a `paneOwner` read for this node may take, for callers that bound it.
+   *
+   * The backend decides, because they differ by an order of magnitude: a tmux/ssh read is one or
+   * two round-trips, while both Windows backends shell out to PowerShell + CIM, measured at ~2.4 s
+   * on a loaded Windows 11 machine. Asks the same two questions `paneOwner` asks, in its order
+   * (a native pane first, then `sessionHostOwns`), so the budget and the backend that answers can
+   * never disagree. SSH and tmux keep `PANE_PROBE_TIMEOUT_MS`: that bound exists for ssh's sake.
+   */
+  paneProbeTimeoutMs(persistKey: string): number {
+    const live = this.liveSessionForPersistKey(persistKey)
+    if (this.isZellij(persistKey, live)) return PANE_PROBE_TIMEOUT_MS
+    return live?.nativeWindowsPane || (!live?.sshRemote && this.sessionHostOwns(persistKey, live))
+      ? WINDOWS_PANE_PROBE_TIMEOUT_MS
+      : PANE_PROBE_TIMEOUT_MS
   }
 
   /**
@@ -5216,14 +6874,23 @@ export class PtyManager {
    * sibling builder does. That is safe only because `sessionName()` sanitises to `[A-Za-z0-9_-]`
    * before it ever gets here — the guarantee lives THERE, not in this call.
    */
-  async paneOwner(persistKey: string): Promise<PaneOwner | null> {
+  async paneOwner(persistKey: string, opts?: { resolveUnmounted?: boolean }): Promise<PaneOwner | null> {
     const target = sessionName(persistKey)
     const live = this.liveSessionForPersistKey(persistKey)
     // Agent messaging is refused into a Zellij pane (ZELLIJ_BACKEND_GAPS): null = "could not
     // prove the owner", which every messaging gate already reads as a refusal.
     if (this.isZellij(persistKey, live)) return null
     if (live?.nativeWindowsPane) return live.nativeWindowsPane.owner()
-    const sshRemote = live?.sshRemote
+    // Legacy (default): the live session's own master, else local. `resolveUnmounted` (bulk pause)
+    // opts in to the persisted-index resolution; other callers (messaging, terminateForeground)
+    // still act on the live session's route only, so they must not be told a host owner they
+    // cannot then write to.
+    let sshRemote: { conn: SshConnection; controlPath: string } | undefined = live?.sshRemote
+    if (opts?.resolveUnmounted === true) {
+      const ref = this.paneRemoteRef(persistKey, live)
+      if (ref.kind === 'unreachable') return null
+      sshRemote = ref.kind === 'remote' ? { conn: ref.conn, controlPath: ref.controlPath } : undefined
+    }
     try {
       if (sshRemote) {
         // ONE round-trip, not two (issue #460): under a saturated or dead ControlMaster every
@@ -5249,7 +6916,7 @@ export class PtyManager {
         'display-message',
         '-p',
         '-t',
-        target,
+        exactPaneTarget(target),
         PANE_OWNER_FMT
       ])
       const identity = parsePaneOwner(first.stdout)
@@ -5295,7 +6962,11 @@ export class PtyManager {
    * accidental submit a messaging delivery must never perform — an empty envelope refuses here.
    * (`buildEnvelope` can never return '', so this is a guard against a future caller, not a path.)
    */
-  async sendEnvelope(persistKey: string, envelope: string, expected?: PaneOwner): Promise<boolean> {
+  async sendEnvelope(persistKey: string, envelope: string, expected?: PaneOwner): Promise<boolean | 'dialog'> {
+    return this.serializePaneWrite(persistKey, () => this.sendEnvelopeNow(persistKey, envelope, expected))
+  }
+
+  private async sendEnvelopeNow(persistKey: string, envelope: string, expected?: PaneOwner): Promise<boolean | 'dialog'> {
     if (envelope.length === 0) return false
     const live = this.liveSessionForPersistKey(persistKey)
     if (this.isZellij(persistKey, live)) return false
@@ -5305,24 +6976,36 @@ export class PtyManager {
       return expected ? sessionHostMessageEnvelope(target, envelope, expected) : false
     }
     const sshRemote = this.sessionByPersistKey(persistKey)?.sshRemote
-    try {
-      if (sshRemote) {
-        const ssh = findSsh()
-        if (!ssh) return false
-        const plan = remotePasteDelivery(sshRemote.conn, sshRemote.controlPath, target, envelope, true)
+    const deliver = async (body: string, enter: boolean): Promise<boolean> => {
+      try {
+        if (sshRemote) {
+          const ssh = findSsh()
+          if (!ssh) return false
+          const plan = remotePasteDelivery(sshRemote.conn, sshRemote.controlPath, target, body, enter)
+          if (!plan) return false
+          return await runPasteDelivery(plan, (args, input) => runWithStdin(ssh, args, input))
+        }
+        if (!this.tmuxPath) return false
+        const tmuxPath = this.tmuxPath
+        const plan = localPasteDelivery(TMUX_SOCKET, target, body, enter)
         if (!plan) return false
-        return await runPasteDelivery(plan, (args, input) => runWithStdin(ssh, args, input))
+        return await runPasteDelivery(plan, (args, input) => runWithStdin(tmuxPath, args, input))
+      } catch {
+        // A builder throwing (an unsafe target) lands here; `runPasteDelivery` itself answers false
+        // rather than throwing, so the buffer sweep is never skipped.
+        return false
       }
-      if (!this.tmuxPath) return false
-      const tmuxPath = this.tmuxPath
-      const plan = localPasteDelivery(TMUX_SOCKET, target, envelope, true)
-      if (!plan) return false
-      return await runPasteDelivery(plan, (args, input) => runWithStdin(tmuxPath, args, input))
-    } catch {
-      // A builder throwing (an unsafe target) lands here; `runPasteDelivery` itself answers false
-      // rather than throwing, so the buffer sweep is never skipped.
-      return false
     }
+    if (!this.submitsSeparatelyKey(persistKey)) return deliver(envelope, true)
+    // `sendText`'s split, inlined: this op already holds the pane's `serializePaneWrite` slot, so
+    // calling `sendText` here would queue behind itself. A dialog before the paste writes nothing
+    // ('dialog'). Once the paste is in, the answer is `true` whatever the Enter does (the
+    // `DeliveryDeps.sendEnvelope` contract), so the receipt watch reports `stalled`, not `targetGone`.
+    if (await this.cursorDialogShowing(persistKey)) return 'dialog'
+    if (!(await deliver(envelope, false))) return false
+    await new Promise((r) => setTimeout(r, SEPARATE_SUBMIT_DELAY_MS))
+    if (!(await this.cursorDialogShowing(persistKey))) await deliver('', true)
+    return true
   }
 
   /**
@@ -5938,8 +7621,11 @@ export class PtyManager {
     // `tombstones`); a RECYCLE explicitly forgets, because the node is not going anywhere and its
     // replacement session must be spawnable. Recorded even when no live session exists in this
     // process: the node may be deleted from a canvas whose terminal was never opened here.
-    if (intent === 'delete') this.tombstone(persistKey, clientId)
-    else this.tombstones.delete(persistKey)
+    if (intent === 'delete') {
+      this.tombstone(persistKey, clientId)
+      // The node is gone; a recycle keeps it, and its respawn's create() re-records the agent.
+      this.agentByKey.delete(persistKey)
+    } else this.tombstones.delete(persistKey)
     if (dyingId && dying) {
       this.byPersistKey.delete(persistKey)
       dying.indexKey = undefined
@@ -6042,8 +7728,8 @@ export class PtyManager {
         // Which socket(s) to aim at. Holding the session ourselves means we KNOW: it is the local one,
         // one kill, unchanged. Holding nothing means the name is all we have — and then the fan-out
         // is the CALLER's to ask for, because on this machine a `nt-<id>` we hold nothing for can
-        // also be living on the `nodeterm-rmt` socket, where ANOTHER machine's nodeterm puts the
-        // sessions it SSHes in to spawn. Only the session-memory panel's speculative kill sets
+        // also be living on the legacy `nodeterm-rmt` socket, where a pre-unification build on ANOTHER
+        // machine put the sessions it SSHed in to spawn. Only the session-memory panel's speculative kill sets
         // `everySocket`: it sweeps both sockets and offers to end what it found, so a kill that only
         // tried `node-terminal` showed a confirm saying "this stops its tmux session" and did
         // nothing. An ordinary node-× on a node never mounted in this process takes the same unheld

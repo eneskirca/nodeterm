@@ -192,7 +192,7 @@ tab).
 ### Trust (4d — scoped to the crypto/pairing layer)
 
 - The peer's device key becomes **persistent** (today the client key is ephemeral)
-  and is **pinned on both ends**; SAS (6-digit) is verified **mutually**.
+  and is **pinned on both ends**; SAS (10-digit v2; a v1 peer shows the first six) is verified **mutually**.
 - Revocation is a first-class action (facepile avatar → "Remove"): it unpins the key
   **and kills the live session** — closes the relay connection, drops the peer's pty
   subscriptions, leaves presence. Unpinning alone would leave the peer connected.
@@ -237,7 +237,7 @@ function confirmLocal(s: MutualApproval): MutualApproval
 function confirmRemote(s: MutualApproval): MutualApproval
 function isMutuallyApproved(s: MutualApproval): boolean
 function recordApproval(store: ApprovedDevices, s: MutualApproval): ApprovedDevices   // pins s.peerKeyB64 only when both confirmed
-function mutualSas(shared: Uint8Array): string                                        // "NNN NNN"; alias of sasFromSharedKey
+function mutualSas(shared: Uint8Array): string                                        // "NNN NNN NNNN"; alias of sasFromSharedKey
 ```
 
 Flow: `emptyMutualApproval(peerKeyB64, sessionId)` → `confirmLocal` on this human's SAS
@@ -470,6 +470,37 @@ made the **host listener** multi-peer and packaged it.
 - **Backend contract (separate repo, api.nodeterm.dev):** the `seats` signer (Stripe per-seat
   subscription → webhook → the Ed25519 payload), optional real email delivery of invites (v1 the app
   generates + the user shares), and v2 server-side seat enforcement. Documented, not built here.
+- **Which projects a seat opens: one tab per project the host has OPEN.** A Team seats invite
+  carries no `projectId`, so the host serves its WHOLE workspace: every project, the closed ones
+  too. The joiner mirrors the host's tab bar at connect time (`hostProjectsToOpen`,
+  `renderer/session/relay-tab.ts`): every open project, in host order; never a closed one (it
+  arrives with `closed: true`, which the joiner's tab bar hides — the host then said "connected"
+  while the joiner saw nothing, issue #1507); a project the host cannot read (`unavailable`) only
+  when it is all there is. The tab that takes the screen is the one the host is looking at
+  (`hostProjectToOpen`).
+  - **One connection, N tabs, the same model as a hosted team.** The tabs are placed by
+    `seatMount` (`renderer/lib/relayTabPlacer.ts`) through `createTeamTabs`, keyed `seat:<first
+    connection id>`. **A tab always carries the host's own project id** — canvas sync, the board
+    log and the rest are addressed by it and the relay api translates none. The store's
+    `adoptProject` derives a new id when the host's is taken, which it is whenever the user closed
+    this host's tab earlier in the same run; the model replaces that closed relay copy instead, and
+    gives no tab to a project whose id is this desktop's own. Closing one tab dismisses it for that
+    connection; closing the last one ends the connection.
+  - **Offline and back together.** A drop greys every tab (`handleRelayDrop`). ONE new pairing code
+    brings them all back, whichever greyed tab was clicked: the tabs are reused in place (nodes and
+    position kept), a project the host opened meanwhile gains a tab, one it closed loses its tab,
+    and the clicked tab takes the screen. A new pairing pasted into Connect instead of a greyed
+    tab's Reconnect is recognised as the same thing (a project the host offers IS a greyed seat
+    tab) and revives those tabs rather than opening a placeholder beside them. A live connection's
+    tabs and a hosted team's are never taken over.
+  - **Nothing to show is said, two ways.** `NOTHING_OPEN_NOTICE` when the host has no open project;
+    `NOTHING_PLACED_NOTICE` when it has some and none could be opened here. Either way the
+    connection's one placeholder tab stands, named after the connection.
+  - **Not built: following the host's tab bar while connected.** A desktop host sends no event when
+    it opens or closes a project (canvas sync is node-level; `sharedChanged` exists only in a hosted
+    host's canvas authority), so the tab set is as of the last connect and a reconnect is what
+    updates it. A seat reconnect also still needs a fresh single-use code and the SAS on both
+    sides; a hosted team's bookmark + auto-reconnect has no seat equivalent.
 - **Follow-up:** a seat row shows the invite email + generic connected/pending state; joining a seat
   to its presence name/color (different id spaces — renderer UUID vs ClientId) is deferred.
 
@@ -586,7 +617,7 @@ session):
   `/tmp/nt-B`). Then:
   1. On A, start a remote host (New Remote Connection → host), **pick which project to share**
      (default = active), and copy the pairing offer.
-  2. On B, paste the offer → both show the **same 6-digit SAS** → B sees the **ConsentNotice**
+  2. On B, paste the offer → both show the **same 10-digit SAS** → B sees the **ConsentNotice**
      on A's approval → confirm on both → the **shared project opens as a tab on B, already
      populated with A's nodes** (NOT a blank canvas — this is the project-scope check). B sees ONLY
      the shared project, not A's other projects.

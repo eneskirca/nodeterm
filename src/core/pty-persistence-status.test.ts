@@ -3,12 +3,19 @@ import { initPlatform, resetPlatformForTests } from './platform'
 import { fakePlatform } from './platform-fake'
 import { PtyManager } from './pty-manager'
 
-const host = vi.hoisted(() => ({ supported: vi.fn(() => false) }))
-vi.mock('./session-host-backend', () => ({ sessionHostSupported: host.supported }))
+const host = vi.hoisted(() => ({
+  supported: vi.fn(() => false)
+}))
+vi.mock('./session-host-backend', () => ({
+  sessionHostSupported: host.supported
+}))
 vi.mock('node-pty', () => ({ spawn: vi.fn() }))
 
 describe('local persistence discovery (#575)', () => {
-  beforeEach(() => { initPlatform(fakePlatform()); host.supported.mockReturnValue(false) })
+  beforeEach(() => {
+    initPlatform(fakePlatform())
+    host.supported.mockReturnValue(false)
+  })
   afterEach(() => { vi.restoreAllMocks(); resetPlatformForTests() })
 
   function manager(platform: NodeJS.Platform, tmux: boolean, enabled = true): PtyManager {
@@ -32,6 +39,10 @@ describe('local persistence discovery (#575)', () => {
   })
   it('never treats a Windows tmux path as protection', () => {
     expect(manager('win32', true).tmuxStatus().persistence?.backend).toBeNull()
+  })
+  it('reports the session-host backend and nothing else', () => {
+    host.supported.mockReturnValue(true)
+    expect(manager('win32', false).tmuxStatus().persistence).toEqual({ enabled: true, backend: 'session-host' })
   })
   it('keeps the user setting distinct from backend discovery', () => {
     host.supported.mockReturnValue(true)

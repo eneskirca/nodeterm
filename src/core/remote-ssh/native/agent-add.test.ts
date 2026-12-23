@@ -25,6 +25,8 @@ import {
   SSH_AGENT_SUCCESS
 } from './agent-add'
 import { findExecutableSync } from '../../exec-path'
+import { ed25519KeyPair } from './test-keys'
+import { pickWindowsAgent } from './windows-agent-discovery'
 
 function parsed(k: string, pass?: string): ParsedKey {
   const p = utils.parseKey(k, pass)
@@ -35,7 +37,7 @@ function parsed(k: string, pass?: string): ParsedKey {
 
 const PASS = 'pw'
 const KEYS: Record<string, ParsedKey> = {
-  ed25519: parsed(utils.generateKeyPairSync('ed25519', { passphrase: PASS, cipher: 'aes256-ctr', rounds: 4 }).private, PASS),
+  ed25519: parsed(ed25519KeyPair({ passphrase: PASS, cipher: 'aes256-ctr', rounds: 4 }).private, PASS),
   ecdsa256: parsed(utils.generateKeyPairSync('ecdsa', { bits: 256, passphrase: PASS, cipher: 'aes256-ctr', rounds: 4 }).private, PASS),
   ecdsa384: parsed(utils.generateKeyPairSync('ecdsa', { bits: 384 }).private),
   ecdsa521: parsed(utils.generateKeyPairSync('ecdsa', { bits: 521 }).private),
@@ -155,6 +157,10 @@ describe('decideAgentAdd', () => {
     expect(decideAgentAdd({ agentPath: WIN, addKeysToAgent: 'false', windowsAgentOptIn: true })).toEqual({})
     expect(decideAgentAdd({ agentPath: WIN.toUpperCase(), addKeysToAgent: 'false', windowsAgentOptIn: true })).toEqual({})
     expect(decideAgentAdd({ agentPath: '\\\\.\\pipe\\pageant.x', addKeysToAgent: 'false', windowsAgentOptIn: true })).toBeNull()
+    // The Pageant pipe windows-agent-discovery.ts picks as a default agent is never written to by the opt-in.
+    const discovered = pickWindowsAgent({ pipes: ['pageant.dev.3f9a1c0b2e'], user: 'dev' }) as string
+    expect(discovered).toBe('\\\\.\\pipe\\pageant.dev.3f9a1c0b2e')
+    expect(decideAgentAdd({ agentPath: discovered, addKeysToAgent: 'false', windowsAgentOptIn: true })).toBeNull()
     expect(decideAgentAdd({ agentPath: '/tmp/agent.sock', addKeysToAgent: 'false', windowsAgentOptIn: true })).toBeNull()
   })
   it("the host's own AddKeysToAgent is honoured on any agent, a lifetime kept as a constraint", () => {

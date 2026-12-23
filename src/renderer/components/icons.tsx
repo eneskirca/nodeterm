@@ -38,6 +38,14 @@ export const IconNote = () => (
   </svg>
 )
 
+export const IconWhiteboard = () => (
+  <svg {...S}>
+    <rect x="3" y="4" width="18" height="13" rx="1.5" />
+    <path d="M7 13c1.5-3 3-3 4-1s2.5 2 4-2" />
+    <path d="M9 21l3-4 3 4" />
+  </svg>
+)
+
 export const IconDino = () => (
   <svg width={16} height={16} viewBox="0 0 24 24" fill="currentColor" stroke="none">
     {/* Blocky right-facing T-Rex silhouette (tail, body, head+snout, arm, legs). */}
@@ -117,6 +125,16 @@ export const IconGrid = () => (
   </svg>
 )
 
+/** Layer bands with a shared opener above them: the lineage tidy. */
+export const IconLineage = () => (
+  <svg {...S}>
+    <rect x="9.5" y="3" width="5" height="4" rx="1" />
+    <rect x="3" y="17" width="5" height="4" rx="1" />
+    <rect x="16" y="17" width="5" height="4" rx="1" />
+    <path d="M12 7v4M5.5 17v-2.5h13V17" />
+  </svg>
+)
+
 export const IconCollapse = () => (
   <svg {...S}>
     <path d="M8 4v4H4M16 4v4h4M8 20v-4H4M16 20v-4h4" />
@@ -154,6 +172,15 @@ export const IconRemote = () => (
   <svg {...S}>
     <circle cx="12" cy="12" r="9" />
     <path d="M3 12h18M12 3c2.5 2.5 2.5 15 0 18M12 3c-2.5 2.5-2.5 15 0 18" />
+  </svg>
+)
+
+/** Claude Remote Control on/off in a terminal header — an antenna with signal arcs. Not
+ *  `IconRemote` (the globe already means "web view"). */
+export const IconRemoteAccess = () => (
+  <svg {...S}>
+    <circle cx="12" cy="9" r="1.8" />
+    <path d="M12 10.8V21M8.5 21h7M8.2 12.8a5.4 5.4 0 0 1 0-7.6M15.8 12.8a5.4 5.4 0 0 0 0-7.6M5.4 15.6a9.4 9.4 0 0 1 0-13.2M18.6 15.6a9.4 9.4 0 0 0 0-13.2" />
   </svg>
 )
 
@@ -507,5 +534,25 @@ export const IconRestoreSize = () => (
     <path d="M20 4l-6 6" />
     <path d="M4 14h6v6" />
     <path d="M4 20l6-6" />
+  </svg>
+)
+
+/** GitHub mark, drawn in the same 24px/2px stroke grid as the lucide glyphs it sits beside (the
+ *  project-icon picker's Avatar tab). Ours because lucide-react 1.x removed its brand icons. */
+export const IconGithub = ({ className }: { className?: string }) => (
+  <svg
+    width={24}
+    height={24}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth={2}
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={className}
+    aria-hidden="true"
+  >
+    <path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4" />
+    <path d="M9 18c-4.51 2-5-2-7-2" />
   </svg>
 )

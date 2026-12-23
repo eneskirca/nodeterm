@@ -1,6 +1,7 @@
 import { relayPtyDataKey } from '../../shared/relay-pty-channel'
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { IPC } from '../../shared/ipc'
+import { E_UNSUPPORTED } from '../../shared/rpc'
 import type { NodeTerminalApi } from '../../shared/types'
 import type { FrameTransport } from './frame-transport'
 import { buildRelayApi } from './relay-api'
@@ -50,6 +51,7 @@ function fakeLocalApi() {
     githubControl: { NAME: 'local-github-control' },
     dialog: { NAME: 'local-dialog' },
     license: { NAME: 'local-license' },
+    projectLimit: { NAME: 'local-project-limit' },
     pty: { onData: ptyOnData },
     claude: { cliCaps: () => Promise.resolve({}), readTranscript: () => Promise.reject() },
     relayClient: { disconnect: vi.fn() }
@@ -95,6 +97,8 @@ describe('buildRelayApi', () => {
     expect(api.clipboard).toBe(local.clipboard)
     expect(api.settings).toBe(local.settings)
     expect(api.license).toBe(local.license)
+    // The free-project allowance is THIS machine's; the host refuses `projectLimit:*` from a peer.
+    expect(api.projectLimit).toBe(local.projectLimit)
     expect(api.githubControl).toBe(local.githubControl)
   })
 
@@ -150,6 +154,19 @@ describe('buildRelayApi', () => {
     await expect(ready()).resolves.toBeUndefined()
     close()
     expect((local.relayClient.disconnect as ReturnType<typeof vi.fn>)).toHaveBeenCalledWith('conn-7')
+  })
+
+  it('share with team: a relay tab takes the E_UNSUPPORTED stub, never the LOCAL preload member', async () => {
+    const { local } = fakeLocalApi()
+    const localShareTeam = { probe: vi.fn() }
+    ;(local as unknown as { shareTeam: unknown }).shareTeam = localShareTeam
+    ;(globalThis as Record<string, unknown>).window = { nodeTerminal: local }
+    const t = new FakeTransport()
+    const { api } = buildRelayApi('conn-1', t)
+    expect(api.shareTeam).not.toBe(localShareTeam)
+    await expect(api.shareTeam.probe('p', [])).rejects.toMatchObject({ code: E_UNSUPPORTED })
+    expect(localShareTeam.probe).not.toHaveBeenCalled()
+    expect(t.sent).toEqual([])
   })
 
   it('produces a value that satisfies NodeTerminalApi', () => {
@@ -217,6 +234,17 @@ describe('buildRelayApi — hosted team tabs', () => {
     api.hosted!.onPendingClosed((p) => seen.push(p))
     t.emit(JSON.stringify({ t: 'ev', channel: IPC.relayHostedPendingClosed, args: [{ pendingId: 'x', reason: 'denied' }] }))
     expect(seen).toEqual([pending, { pendingId: 'x', reason: 'denied' }])
+  })
+
+  it('a shared-set change reaches the onSharedChanged subscribers', () => {
+    const t = new FakeTransport()
+    const { api } = buildRelayApi('conn-1', t, { hosted: true })
+    const seen: unknown[] = []
+    const off = api.hosted!.onSharedChanged((p) => seen.push(p))
+    t.emit(JSON.stringify({ t: 'ev', channel: IPC.relayHostedSharedChanged, args: [{ projectIds: ['p1', 'p2'] }] }))
+    off()
+    t.emit(JSON.stringify({ t: 'ev', channel: IPC.relayHostedSharedChanged, args: [{ projectIds: [] }] }))
+    expect(seen).toEqual([{ projectIds: ['p1', 'p2'] }])
   })
 
   it('before the role is known, a hosted tab sends only what a viewer may (fail closed)', async () => {

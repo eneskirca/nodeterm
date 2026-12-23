@@ -11,6 +11,7 @@ import { IPC } from '../shared/ipc'
 import { initPlatform, resetPlatformForTests } from './platform'
 import { fakePlatform, type FakePlatform } from './platform-fake'
 import type { ContextLinkMap } from '../shared/types'
+import { buildLinkMap } from '../shared/context-link-map'
 import type { PtyManager } from './pty-manager'
 
 const dir = mkdtempSync(join(tmpdir(), 'ctxlink-h-'))
@@ -43,7 +44,7 @@ function start(deps: ContextLinkDeps = {}): void {
   // own ~/.claude and merged nodeterm's marker block into their ~/.codex/AGENTS.md,
   // ~/.gemini/GEMINI.md and opencode AGENTS.md. Nothing under test needs those writes — the read
   // handler and the dataDir shim are registered regardless.
-  initContextLink(fakePty(), deps, { installAgentIntegrations: false })
+  initContextLink(fakePty(), deps)
 }
 
 beforeEach(() => start())
@@ -95,6 +96,37 @@ describe('handleContextLinkRequest — authorization', () => {
     expect(await handleContextLinkRequest({ verb: 'list', nodeId: 'node-A', args: {} })).toContain(
       'No linked nodes'
     )
+  })
+
+  // Issue #852 end to end: the canvas edge → buildLinkMap → the served documents. The one-way
+  // refusal must hold at the READ, not only in what the discovery note tells the agent.
+  const info = (id: string) => ({ id, title: id === 'node-A' ? 'Reader' : 'Source', sticky: false })
+
+  it('a one-way link lets the reader read and refuses the other side', async () => {
+    await setLinks(buildLinkMap([{ source: 'node-A', target: 'node-B', reader: 'node-A' }], info))
+    expect(await handleContextLinkRequest({ verb: 'list', nodeId: 'node-A', args: {} })).toContain('Source')
+    const back = await handleContextLinkRequest({
+      verb: 'transcript',
+      nodeId: 'node-B',
+      args: { node: 'node-A' }
+    })
+    expect(back).toContain('No linked nodes')
+    expect(back).not.toContain('Reader')
+  })
+
+  it('flipping the direction moves the permission with it', async () => {
+    await setLinks(buildLinkMap([{ source: 'node-A', target: 'node-B', reader: 'node-A' }], info))
+    await setLinks(buildLinkMap([{ source: 'node-A', target: 'node-B', reader: 'node-B' }], info))
+    expect(await handleContextLinkRequest({ verb: 'list', nodeId: 'node-A', args: {} })).toContain(
+      'No linked nodes'
+    )
+    expect(await handleContextLinkRequest({ verb: 'list', nodeId: 'node-B', args: {} })).toContain('Reader')
+  })
+
+  it('a reader-less (pre-#852) link still serves both sides', async () => {
+    await setLinks(buildLinkMap([{ source: 'node-A', target: 'node-B' }], info))
+    expect(await handleContextLinkRequest({ verb: 'list', nodeId: 'node-A', args: {} })).toContain('Source')
+    expect(await handleContextLinkRequest({ verb: 'list', nodeId: 'node-B', args: {} })).toContain('Reader')
   })
 })
 
@@ -166,7 +198,11 @@ describe('handleContextLinkRequest — remote (SSH) reads', () => {
       'node-A': [{ id: 'node-R', title: 'Remote', agentId: 'opencode', sessionId: 'ses_6f2a9c1d' }]
     })
     await handleContextLinkRequest({ verb: 'transcript', nodeId: 'node-A', args: {} })
-    expect(sent).toEqual([`opencode export 'ses_6f2a9c1d'`])
+    // One command line that works on opencode 1.x and 2.x (issue #1438); the id reaches it ONLY as
+    // the single-quoted positional after the script, never interpolated into the script itself.
+    expect(sent).toHaveLength(1)
+    expect(sent[0].endsWith(` sh 'ses_6f2a9c1d'`)).toBe(true)
+    expect(sent[0].split('ses_6f2a9c1d')).toHaveLength(2)
   })
 
   // The id is refused before the remote branch too: quoting keeps shell syntax out, but only the

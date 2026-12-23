@@ -41,11 +41,32 @@ describe('isHostOnlyChannel', () => {
     expect(isHostOnlyChannel(IPC.agentBoardCommentDeliver)).toBe(true)
   })
 
+  it('covers every simulator channel — a relay peer must not drive the host’s devices', () => {
+    for (const ch of (Object.values(IPC) as unknown[]).filter((c): c is string => typeof c === 'string' && c.startsWith('simulator:'))) {
+      expect(isHostOnlyChannel(ch)).toBe(true)
+    }
+    expect(isHostOnlyChannel(IPC.simulatorInput)).toBe(true)
+    expect(isHostOnlyChannel(IPC.simulatorAction)).toBe(true)
+  })
+
   it('covers both station-notice request channels', () => {
     // A guest may not report a pane verdict about the host's nodes…
     expect(isHostOnlyChannel(IPC.stationNoticeDropped)).toBe(true)
     // …nor list every project's failed stations: a guest scoped to one project must not read the rest.
     expect(isHostOnlyChannel(IPC.stationNoticeList)).toBe(true)
+  })
+
+  it('a relay peer cannot invoke projectLimit:state / projectLimit:claim (inbound requests)', () => {
+    // A claim spends the HOST's per-device allowance on the host's machine hash, and the state names
+    // the host's Pro and DNT facts. This list only gates what a peer SENDS: the outbound
+    // `projectLimit:changed` push is a separate rule (sent to this machine's windows only, never via
+    // platform().broadcast), so it is deliberately not asserted here — a prefix match on it would
+    // protect nothing.
+    expect(isHostOnlyChannel(IPC.projectLimitState)).toBe(true)
+    expect(isHostOnlyChannel(IPC.projectLimitClaim)).toBe(true)
+    expect(isHostOnlyChannel('projectLimit:claim')).toBe(true)
+    // A namespace, not a list: a request verb added later is refused the day it is added.
+    expect(isHostOnlyChannel('projectLimit:something-new')).toBe(true)
   })
 
   it('leaves the read-only/lifecycle channels alone — the gate is on ACTION, not on the namespace', () => {

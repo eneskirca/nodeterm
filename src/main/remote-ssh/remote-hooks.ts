@@ -1,20 +1,30 @@
-import { createHash, randomUUID } from 'crypto'
+import { createHash, randomInt, randomUUID } from 'crypto'
 import { parseEndpointEnv } from '../../core/agents/hook-endpoint-parse'
 import { legacyEndpointMigration } from './legacy-hook-endpoint'
 // Connection-time remote hook setup for SSH projects: opens the reverse unix-socket tunnel
-// (local loopback hook server → remote socket), writes the owner-only remote endpoint file,
+// (local loopback hook server → remote socket; loopback TCP on the host as the fallback when the
+// socket is unusable, e.g. Tailscale SSH), writes the owner-only remote endpoint file,
 // and installs the managed hook into the remote agent configs (claude + gemini JSON settings,
 // codex's hooks.json + config.toml trust, and grok's own file inside the host's hooks directory).
 // Every step fails open: any remote failure → setup returns null (or, for codex/grok, that agent
 // simply runs without status). Takes an INJECTED runner so the flow is unit-testable without real
 // ssh/electron.
-import { childArgs, hookForwardArgs, hookForwardCancelArgs, remoteEndpointFileContents } from '../../core/remote-ssh/control-master'
+import {
+  childArgs,
+  hookForwardArgs,
+  hookForwardCancelArgs,
+  hookTcpForwardArgs,
+  hookTcpForwardCancelArgs,
+  remoteEndpointFileContents,
+  remoteTcpEndpointFileContents
+} from '../../core/remote-ssh/control-master'
 import { CLAUDE_HOOK_EVENTS, GEMINI_HOOK_EVENTS, type ManagedHookEvent } from '@shared/agents/hook-events'
 import { GROK_EVENTS } from '../../core/agents/hooks/grok'
 import { GROK_HOOK_FILE, REMOTE_GROK_HOME_PROBE, resolveReportedGrokHome } from '../../core/agents/grok-paths'
 import { isSafeNodeId, isSafeRemoteHome } from '../../core/remote-safety'
 import { hookServer } from '../../core/agents/hook-server'
 import {
+  stripRemoteSettingsFile,
   updateRemoteSettingsFile,
   updateRemoteSettingsFileResult,
   updateRemoteTextFile,
@@ -34,6 +44,7 @@ import {
   COPILOT_HOOK_FILE,
   isSafeRemoteCopilotHome
 } from '../../core/agents/hooks/copilot'
+import { applyCursorHooks, cursorCommandFor, CURSOR_SCRIPT_FILE } from '../../core/agents/hooks/cursor'
 
 /**
  * Remote hook scripts get NO Codex thread-identity root.
@@ -44,30 +55,19 @@ import {
  * hosts is a later slice; when it lands, this becomes the REMOTE host's root, not null.
  */
 const REMOTE_IDENTITY_ROOT = null
-import { buildManagedHookCommand, mergeManagedHook, type HookSettings } from '../../core/agents/hooks/install-helper'
+import { buildManagedHookCommand, mergeManagedHook, stripManagedHook, type HookSettings } from '../../core/agents/hooks/install-helper'
 import {
+  stripCodexManagedHooks,
   buildCodexHooksAndTrust,
   buildManagedCommand as buildCodexManagedCommand,
   type HooksConfig as CodexHooksConfig
 } from '../../core/agents/hooks/codex'
 import { upsertHookTrustEntriesInContent, type CodexTrustEntry } from '../../core/agents/hooks/codex-trust'
 import { ensureFullscreenTui } from '../../core/agents/hooks/claude-tui'
-import {
-  CANVAS_CONTROL_MARKERS,
-  CONTROL_SHIM_SCRIPT,
-  buildCanvasControlInstructions,
-  buildCanvasSkillBody,
-  frameCanvasControlBlock,
-  mergeCanvasControlBlock
-} from '../../core/canvas-control-core'
-import {
-  CONTEXT_SHIM_SCRIPT,
-  LINKED_CONTEXT_MARKERS,
-  buildContextLinkSkillBody,
-  buildLinkedContextInstructions,
-  frameInstructionsBlock,
-  mergeInstructionsBlock
-} from '../../core/context-link-core'
+import { CANVAS_CONTROL_MARKERS, CONTROL_SHIM_SCRIPT, buildCanvasSkillBody } from '../../core/canvas-control-core'
+import { CONTEXT_SHIM_SCRIPT, LINKED_CONTEXT_MARKERS, buildContextLinkSkillBody } from '../../core/context-link-core'
+import { canContextLink, canControlCanvas } from '../../shared/agents/config'
+import { stripMarkerBlock } from '../../core/integration-files'
 import { isSafeAccountId } from '../../core/claude-accounts-core'
 import { formatCksum, posixCksum } from '../../core/remote-ssh/posix-cksum'
 import { posixQuote, type SshConnection } from '../../shared/ssh'
@@ -118,6 +118,15 @@ export function openCodeInstructionsTarget(remoteHome: string): { prelude: strin
   }
 }
 
+/** What nodeterm may install on one SSH host, and what it must remove there (issue #744). */
+export interface RemoteIntegrationPlan {
+  install: ReadonlySet<string>
+  remove: ReadonlySet<string>
+  /** The host has an answer (enabled or declined). Undecided ⇒ install nothing, remove nothing. */
+  decided: boolean
+}
+export const NO_REMOTE_INTEGRATION: RemoteIntegrationPlan = { install: new Set(), remove: new Set(), decided: false }
+
 export interface RemoteRunner {
   /** Run one ssh child command (over the master); optional stdin written to the child. */
   run: (args: string[], stdin?: string) => Promise<{ code: number; stdout: string }>
@@ -141,8 +150,9 @@ const AGENT_TARGETS: { agentId: string; config: string; events: readonly Managed
 
 /** Where the host's instruction files live — one marker block per feature in each. */
 type InstructionTarget = 'codex' | 'gemini' | 'copilot' | 'opencode'
-const CANVAS_TARGETS: readonly InstructionTarget[] = ['codex', 'gemini', 'copilot', 'opencode']
-const CONTEXT_TARGETS: readonly InstructionTarget[] = ['codex', 'gemini', 'opencode']
+/** Every instruction file an older build merged a discovery block into; stripped once per host
+ *  per run when the host has an answer (`stripLegacyInstructionBlocks`). */
+const LEGACY_INSTRUCTION_TARGETS: readonly InstructionTarget[] = ['codex', 'gemini', 'copilot', 'opencode']
 
 /**
  * One thing the agent tools put on a host, as DATA. The installers write these and the freshness
@@ -173,40 +183,57 @@ const contextShimPath = (home: string) => `${home}/.nodeterm/context.sh`
 const skillFilePath = (configDir: string, name: string) => `${configDir}/skills/${name}/SKILL.md`
 const accountConfigDir = (home: string, accountId: string) => `${home}/.nodeterm/claude-accounts/${accountId}`
 
-function canvasControlArtifacts(home: string): AgentToolArtifact[] {
+/**
+ * Where the skills go on a HOST, per agent (issue #744 — skills replaced the ~17 KB instruction
+ * blocks that crowded codex's AGENTS.md budget). Claude reads `<config dir>/skills`; every other
+ * agent here reads `~/.agents/skills` WHATEVER its relocation env var says (measured 2026-10-03:
+ * codex 0.156.1 `debug prompt-input`, gemini 0.62.0 `skills list`, opencode 1.18.33 `debug skill`,
+ * grok 1.0.44 `inspect --json`; copilot 1.0.89 documents it in `copilot skill --help`). One
+ * env-independent dir is what a host we cannot introspect cheaply needs: `$COPILOT_HOME`,
+ * `$GROK_HOME` and `$XDG_CONFIG_HOME` on the host say nothing about it. cursor-agent loads
+ * `~/.agents/skills` too (its bundle's skill roots, docs/cursor-agent.md; not run on a host).
+ */
+const AGENTS_SKILLS_AGENTS: readonly string[] = ['codex', 'gemini', 'copilot', 'opencode', 'grok', 'cursor']
+const claudeSkillsRoot = (home: string) => `${home}/.claude`
+const agentsSkillsRoot = (home: string) => `${home}/.agents`
+
+/** The config roots (each gets `skills/<name>/SKILL.md`) one feature's skill goes into, for the
+ *  agents this host may integrate with and that have the feature. */
+function skillRoots(home: string, agents: ReadonlySet<string>, capable: (id: string) => boolean): string[] {
+  const roots: string[] = []
+  if (agents.has('claude') && capable('claude')) roots.push(claudeSkillsRoot(home))
+  if (AGENTS_SKILLS_AGENTS.some((a) => agents.has(a) && capable(a))) roots.push(agentsSkillsRoot(home))
+  return roots
+}
+
+function canvasControlArtifacts(home: string, agents: ReadonlySet<string>): AgentToolArtifact[] {
+  const roots = skillRoots(home, agents, canControlCanvas)
+  if (!roots.length) return []
   const shim = canvasShimPath(home)
-  const block = buildCanvasControlInstructions(shim)
   const g = { group: 'canvas', label: 'canvas control' }
   return [
     { ...g, kind: 'file', path: shim, body: CONTROL_SHIM_SCRIPT, mode: '755' },
-    { ...g, kind: 'file', path: skillFilePath(`${home}/.claude`, 'manage-nodeterm-canvas'), body: buildCanvasSkillBody(shim) },
-    ...CANVAS_TARGETS.map((target): AgentToolArtifact => ({
+    ...roots.map((r): AgentToolArtifact => ({
       ...g,
-      kind: 'block',
-      target,
-      block,
-      framed: frameCanvasControlBlock(block),
-      markers: CANVAS_CONTROL_MARKERS,
-      merge: mergeCanvasControlBlock
+      kind: 'file',
+      path: skillFilePath(r, 'manage-nodeterm-canvas'),
+      body: buildCanvasSkillBody(shim)
     }))
   ]
 }
 
-function contextLinkArtifacts(home: string): AgentToolArtifact[] {
+function contextLinkArtifacts(home: string, agents: ReadonlySet<string>): AgentToolArtifact[] {
+  const roots = skillRoots(home, agents, canContextLink)
+  if (!roots.length) return []
   const shim = contextShimPath(home)
-  const block = buildLinkedContextInstructions(shim)
   const g = { group: 'context', label: 'context link' }
   return [
     { ...g, kind: 'file', path: shim, body: CONTEXT_SHIM_SCRIPT, mode: '755' },
-    { ...g, kind: 'file', path: skillFilePath(`${home}/.claude`, 'get-linked-context'), body: buildContextLinkSkillBody(shim) },
-    ...CONTEXT_TARGETS.map((target): AgentToolArtifact => ({
+    ...roots.map((r): AgentToolArtifact => ({
       ...g,
-      kind: 'block',
-      target,
-      block,
-      framed: frameInstructionsBlock(block),
-      markers: LINKED_CONTEXT_MARKERS,
-      merge: mergeInstructionsBlock
+      kind: 'file',
+      path: skillFilePath(r, 'get-linked-context'),
+      body: buildContextLinkSkillBody(shim)
     }))
   ]
 }
@@ -236,10 +263,51 @@ function describeArtifact(a: AgentToolArtifact): string {
   return a.kind === 'file' ? a.path : `the ${a.target} instructions file (${a.label} block)`
 }
 
+/**
+ * Where a project's reverse hook tunnel lands on the host. `sock` is the normal path; `tcp` is the
+ * loopback fallback for hosts whose SSH server creates the stream-local socket as another user
+ * (Tailscale SSH: root, mode 0600), which the login user can never connect to.
+ */
+export type HookTunnel = { kind: 'sock'; sock: string } | { kind: 'tcp'; remotePort: number }
+
+/** The exact `-R` cancel for a tunnel — ssh matches a cancel against the opened spec verbatim. */
+function tunnelCancelArgs(conn: SshConnection, controlPath: string, t: HookTunnel, hookPort: number): string[] {
+  return t.kind === 'sock'
+    ? hookForwardCancelArgs(conn, controlPath, t.sock, hookPort)
+    : hookTcpForwardCancelArgs(conn, controlPath, t.remotePort, hookPort)
+}
+
+/**
+ * The remote command that makes `dir` (the host's `~/.nodeterm`) an owner-only umbrella: created
+ * under `umask 077`, and an EXISTING one tightened to 0700 — `mkdir -p` never changes the mode of
+ * a directory that is already there, and every host connected before this shipped has a 0755 one.
+ *
+ * Everything secret inside is 0600 on its own (endpoint files, node tokens), but a directory others
+ * can traverse makes the safety of each future file depend on that file remembering its own mode.
+ *
+ * The tightening refuses three things, each a way of changing a mode that is not ours to change:
+ * a SYMLINK (`chmod` follows it, so a `~/.nodeterm` the user linked to a shared directory would
+ * have that directory's mode changed), anything that is not a directory, and a directory the login
+ * user does not OWN (`-O`: only matters for a root login, the one user whose chmod would succeed on
+ * someone else's directory). `-O` is not POSIX but dash, bash, busybox, zsh and BSD sh all have it;
+ * a shell without it fails the test and so skips the chmod — never the other way round.
+ * No `--` after the mode: BSD chmod does not permute (see remote-atomic-write.ts); the path is
+ * absolute (a validated `$HOME`), so it cannot read as an option.
+ */
+export function privateRemoteDirCommand(dir: string): string {
+  const d = posixQuote(dir)
+  return `umask 077; mkdir -p -- ${d} && if [ -d ${d} ] && [ ! -L ${d} ] && [ -O ${d} ]; then chmod 700 ${d}; fi`
+}
+
+/** Remote loopback port range the TCP fallback draws from (above the usual dev-server ports). */
+export const TCP_FALLBACK_PORT_MIN = 41000
+export const TCP_FALLBACK_PORT_MAX = 60999
+const TCP_FALLBACK_ATTEMPTS = 3
+
 export class RemoteHooks {
   // Remember the absolute sock path + hook port used at setup per project so teardown cancels
   // the exact `-R` spec (teardown does not re-resolve $HOME).
-  private specs = new Map<string, { sock: string; port: number }>()
+  private specs = new Map<string, { tunnel: HookTunnel; port: number }>()
   /** Per HOST (user, host, port, remote $HOME — several projects share one host's files): what the
    *  last agent-tools check confirmed, and the backoff after failed ones. See agent-tools-freshness. */
   private agentToolsState = new Map<string, AgentToolsHostState>()
@@ -249,7 +317,30 @@ export class RemoteHooks {
    *  every 45 s per project — do not rebuild ~150 KB of skill text and its checksums each time. */
   private agentToolsPlans = new Map<string, { plan: AgentToolArtifact[]; expected: string[]; setId: string }>()
 
-  constructor(private r: RemoteRunner) {}
+  /** Hosts whose legacy instruction blocks this run already stripped (once per host per run). */
+  private legacyStripped = new Set<string>()
+
+  /**
+   * `integrations` answers, per connection, what nodeterm may install on that HOST and what it must
+   * remove there (issue #744, `remoteIntegrationPlan`). REQUIRED: a RemoteHooks built without an
+   * answer would install by omission. `NO_REMOTE_INTEGRATION` is the fail-closed answer.
+   */
+  constructor(
+    private r: RemoteRunner,
+    private integrations: (conn: SshConnection) => RemoteIntegrationPlan,
+    /** Where we record the bytes of each skill we wrote on a host, so a later decline can remove a
+     *  file an OLDER build wrote (not just this build's exact bytes). Optional. */
+    private receipts?: { get(key: string): string | undefined; set(key: string, v: string | null): void }
+  ) {}
+
+  /** The plan for one connection; a provider that throws installs and removes nothing. */
+  planFor(conn: SshConnection): RemoteIntegrationPlan {
+    try {
+      return this.integrations(conn)
+    } catch {
+      return NO_REMOTE_INTEGRATION
+    }
+  }
 
   /**
    * Is THIS project's reverse hook tunnel still answering? (issue #735)
@@ -274,7 +365,7 @@ export class RemoteHooks {
     const spec = this.specs.get(projectId)
     if (!spec) return { alive: false, detail: 'no forward registered for this project in this app run' }
     if (!token) return { alive: false, detail: 'no hook token' }
-    return this.probeTunnel(conn, controlPath, spec.sock, token)
+    return this.probeTunnel(conn, controlPath, spec.tunnel, token)
   }
 
   async setup(
@@ -340,18 +431,37 @@ export class RemoteHooks {
           await this.r.run(hookForwardCancelArgs(conn, controlPath, sock, hook.port)).catch(() => {})
         }
         sock = `${remoteDir}/hook-${randomUUID().replace(/-/g, '').slice(0, 20)}.sock`
-        await this.r.run(childArgs(conn, controlPath, `mkdir -p ${posixQuote(remoteDir)}`))
+        // 0700 umbrella, tightened when it already exists (see privateRemoteDirCommand). Its exit
+        // status is ignored as the bare mkdir's always was: a forward that cannot bind says so.
+        await this.r.run(childArgs(conn, controlPath, privateRemoteDirCommand(remoteDir)))
         const fwd = await this.r.run(hookForwardArgs(conn, controlPath, sock, hook.port))
         if (fwd.code !== 0) continue
-        verified = await this.verifyTunnel(conn, controlPath, sock, hook.token)
+        verified = await this.verifyTunnel(conn, controlPath, { kind: 'sock', sock }, hook.token)
       }
+      let tunnel: HookTunnel = { kind: 'sock', sock }
       if (!verified) {
         await this.r.run(hookForwardCancelArgs(conn, controlPath, sock, hook.port)).catch(() => {})
+        // 1b. Loopback-TCP fallback. A socket that binds but never answers is not always a stale
+        // forward: under Tailscale SSH the socket is created by root with mode 0600, so the login
+        // user can never connect to it, however many times it is rebound. A loopback TCP listener
+        // has no file owner. Same end-to-end verification bar as the socket — only this run's hook
+        // server answering 204 counts — and a bind that fails (port taken) simply tries another.
+        const tcp = await this.setupTcpTunnel(conn, controlPath, hook)
+        if (!tcp) {
+          console.warn(
+            `[remote-hooks] reverse hook tunnel failed verification for ${projectId} (unix socket and loopback TCP) — remote agents run without status hooks`
+          )
+          return null
+        }
         console.warn(
-          `[remote-hooks] reverse hook tunnel failed verification for ${projectId} — remote agents run without status hooks`
+          `[remote-hooks] unix-socket hook tunnel failed verification for ${projectId}; using loopback TCP port ${tcp.remotePort} on the host instead`
         )
-        return null
+        tunnel = tcp
       }
+      const endpointContents = (): string =>
+        tunnel.kind === 'sock'
+          ? remoteEndpointFileContents(tunnel.sock, hook.token, hook.version, `${remoteDir}/node-tokens`)
+          : remoteTcpEndpointFileContents(tunnel.remotePort, hook.token, hook.version, `${remoteDir}/node-tokens`)
       const previous = this.specs.get(projectId)
       // Read the installation-qualified file BEFORE replacing it: its prior bearer can prove
       // ownership after a normal app quit removed the local endpoint advertisement.
@@ -364,7 +474,7 @@ export class RemoteHooks {
       // publish a new 0600 inode through an invocation-owned temp instead.
       const endpointWrite = remoteAtomicWrite(
         endpoint,
-        remoteEndpointFileContents(sock, hook.token, hook.version, `${remoteDir}/node-tokens`),
+        endpointContents(),
         { restrictPermissions: true, mode: '600', makeParent: false }
       )
       const endpointResult = await this.r.run(
@@ -372,7 +482,7 @@ export class RemoteHooks {
         endpointWrite.stdin
       )
       if (endpointResult.code !== 0) {
-        await this.r.run(hookForwardCancelArgs(conn, controlPath, sock, hook.port)).catch(() => {})
+        await this.r.run(tunnelCancelArgs(conn, controlPath, tunnel, hook.port)).catch(() => {})
         return null
       }
       const legacy = `${remoteDir}/hook-endpoint-${projectId}.env`
@@ -381,7 +491,7 @@ export class RemoteHooks {
           `test ! -L ${posixQuote(legacy)} && cat ${posixQuote(legacy)} 2>/dev/null`))
         if (old.code === 0 && old.stdout) {
           const migration = legacyEndpointMigration(legacy, old.stdout,
-            remoteEndpointFileContents(sock, hook.token, hook.version, `${remoteDir}/node-tokens`),
+            endpointContents(),
             [hook.token, previousToken ?? '', hookServer.getPreviousEndpointToken()])
           const migrated = migration && await this.r.run(childArgs(conn, controlPath, migration.command), migration.stdin)
           if (!migrated || migrated.code !== 0) {
@@ -392,9 +502,9 @@ export class RemoteHooks {
       } catch {
         console.warn('[remote-hooks] Legacy hook endpoint migration unavailable; restart affected agent sessions to adopt the new endpoint directly.')
       }
-      this.specs.set(projectId, { sock, port: hook.port })
+      this.specs.set(projectId, { tunnel, port: hook.port })
       if (previous) {
-        await this.r.run(hookForwardCancelArgs(conn, controlPath, previous.sock, previous.port)).catch(() => {})
+        await this.r.run(tunnelCancelArgs(conn, controlPath, previous.tunnel, previous.port)).catch(() => {})
       }
       // 3-6. Per-agent hook installs — CONCURRENT, because they are independent of each other.
       //
@@ -413,23 +523,189 @@ export class RemoteHooks {
       // the time we get here, so ONE agent's installer failing must not discard a working setup for
       // every other agent. Each installer already catches its own errors, so today nothing rejects —
       // this is the guard for the next one that forgets to.
-      const installs = await Promise.allSettled([
-        ...AGENT_TARGETS.map((t) => this.installJsonAgentRemote(conn, controlPath, home, remoteDir, t)),
-        // codex: hooks.json merge + config.toml trust (its own shape — not a JSON-settings agent).
-        this.installCodexRemote(conn, controlPath, home, remoteDir),
-        // grok: our own file in its hooks DIRECTORY, under the HOST's $GROK_HOME.
-        this.installGrokRemote(conn, controlPath, home, remoteDir),
-        // copilot: its own file/grammar under the HOST's $COPILOT_HOME hooks directory.
-        this.installCopilotRemote(conn, controlPath, home, remoteDir)
-      ])
-      for (const r of installs) {
-        if (r.status === 'rejected') {
-          console.warn('[remote-hooks] one agent hook install failed; the others are installed', r.reason)
-        }
-      }
+      await this.installAgentHooks(conn, controlPath, home)
       return { endpointPath: endpoint }
     } catch {
       return null // fail-open: agent runs without hooks
+    }
+  }
+
+  /**
+   * Install the managed status hook for every agent this host may integrate with (the consent plan
+   * — nothing for an agent the user has not enabled for this host). CONCURRENT, because the
+   * installers are independent of each other.
+   *
+   * Each one writes its own script under `<remoteDir>/agent-hooks/` and merges its own agent's
+   * config file; no two touch the same remote path, and the only shared statement is an idempotent
+   * `mkdir -p` of that one directory. Run serially they were ~16 remote round trips in a row —
+   * MEASURED at 3.54 s on a 50 ms-RTT link, which is wall-clock every terminal of a switched-to
+   * project used to wait through. The `SshChildGate` (cap 6 per ControlMaster) is what makes the
+   * fan-out safe against a stock host's `MaxSessions`.
+   *
+   * ORDER IS STILL LOAD-BEARING in `setup()`: the tunnel must be verified and the endpoint file
+   * written first, because that file is what every one of these hooks POSTs through.
+   *
+   * `allSettled`, not `all`: ONE agent's installer failing must not discard the others.
+   */
+  async installAgentHooks(conn: SshConnection, controlPath: string, home: string): Promise<void> {
+    const plan = this.planFor(conn)
+    if (!plan.install.size) return
+    const remoteDir = `${home}/.nodeterm`
+    const installs = await Promise.allSettled([
+      ...AGENT_TARGETS.filter((t) => plan.install.has(t.agentId)).map((t) =>
+        this.installJsonAgentRemote(conn, controlPath, home, remoteDir, t)
+      ),
+      // codex: hooks.json merge + config.toml trust (its own shape — not a JSON-settings agent).
+      ...(plan.install.has('codex') ? [this.installCodexRemote(conn, controlPath, home, remoteDir)] : []),
+      // grok: our own file in its hooks DIRECTORY, under the HOST's $GROK_HOME.
+      ...(plan.install.has('grok') ? [this.installGrokRemote(conn, controlPath, home, remoteDir)] : []),
+      // copilot: its own file/grammar under the HOST's $COPILOT_HOME hooks directory.
+      ...(plan.install.has('copilot') ? [this.installCopilotRemote(conn, controlPath, home, remoteDir)] : []),
+      // cursor: merge into the host's SHARED ~/.cursor/hooks.json, only where cursor-agent exists.
+      ...(plan.install.has('cursor') ? [this.installCursorRemote(conn, controlPath, home, remoteDir)] : [])
+    ])
+    for (const r of installs) {
+      if (r.status === 'rejected') {
+        console.warn('[remote-hooks] one agent hook install failed; the others are installed', r.reason)
+      }
+    }
+  }
+
+  /**
+   * Bring a host to its consent answer on the REMOVAL side: strip the legacy instruction blocks
+   * older builds merged (once per host per run, for any answered host), and remove what we wrote
+   * for every agent the plan removes — our hook entries (exact command match; the user's own hooks
+   * survive), our owned hook files, our hook scripts, and our skills (only a file whose bytes are
+   * what this build writes or what we recorded writing; anything else is the user's and is kept and
+   * reported). An unanswered host is left exactly as it is. Never throws.
+   */
+  async applyIntegrationRemovals(
+    conn: SshConnection,
+    controlPath: string,
+    home: string,
+    accountIds: readonly string[],
+    receiptsArg?: { get(key: string): string | undefined; set(key: string, v: string | null): void }
+  ): Promise<{ retained: string[] }> {
+    const receipts = receiptsArg ?? this.receipts
+    const retained: string[] = []
+    const plan = this.planFor(conn)
+    if (!plan.decided || !isSafeRemoteHome(home)) return { retained }
+    try {
+      const hostKey = `${conn.user}@${conn.host}:${conn.port ?? 22}\0${home}`
+      if (!this.legacyStripped.has(hostKey)) {
+        this.legacyStripped.add(hostKey)
+        await this.stripLegacyInstructionBlocks(conn, controlPath, home)
+      }
+      if (!plan.remove.size) return { retained }
+      const run = (cmd: string, stdin?: string) => this.r.run(childArgs(conn, controlPath, cmd), stdin)
+      const remoteDir = `${home}/.nodeterm`
+      const accounts = [...new Set(accountIds.filter(isSafeAccountId))]
+      // Hooks in the JSON-settings agents (claude system + managed account dirs, gemini).
+      for (const t of AGENT_TARGETS) {
+        if (!plan.remove.has(t.agentId)) continue
+        const files = [`${home}/${t.config}`]
+        if (t.agentId === 'claude') for (const id of accounts) files.push(`${accountConfigDir(home, id)}/settings.json`)
+        for (const f of files) {
+          await stripRemoteSettingsFile(f, run, (cfg) => stripManagedHook(cfg as HookSettings, `${t.agentId}.sh`, t.events) as Record<string, unknown>)
+        }
+      }
+      if (plan.remove.has('codex')) {
+        await stripRemoteSettingsFile(`${home}/.codex/hooks.json`, run, (cfg) => (stripCodexManagedHooks(cfg as CodexHooksConfig) ?? cfg) as Record<string, unknown>)
+      }
+      if (plan.remove.has('cursor')) {
+        // Our entries only (exact managed command); the IDE's and other tools' hooks stay.
+        await stripRemoteSettingsFile(`${home}/.cursor/hooks.json`, run, (cfg) => (cfg.hooks === undefined ? cfg : applyCursorHooks(cfg, null)))
+      }
+      // Files we own outright: grok's and copilot's hook configs, and our hook scripts.
+      const owned: string[] = []
+      if (plan.remove.has('grok')) {
+        const { stdout } = await run(REMOTE_GROK_HOME_PROBE)
+        const grokHome = resolveReportedGrokHome(stdout) ?? `${home}/.grok`
+        owned.push(`${grokHome.replace(/\/$/, '')}/hooks/${GROK_HOOK_FILE}`)
+      }
+      if (plan.remove.has('copilot')) {
+        const copilotHome = await this.resolveCopilotHome(conn, controlPath, home)
+        owned.push(`${copilotHome.replace(/\/$/, '')}/hooks/${COPILOT_HOOK_FILE}`)
+      }
+      for (const a of plan.remove) owned.push(`${remoteDir}/agent-hooks/${a}.sh`)
+      if (owned.length) await run(`rm -f -- ${owned.map(posixQuote).join(' ')}`)
+      // Skills, by exact content.
+      const keep = new Set(plan.install)
+      const removeRoots: string[] = []
+      if (!keep.has('claude')) {
+        removeRoots.push(claudeSkillsRoot(home))
+        for (const id of accounts) removeRoots.push(accountConfigDir(home, id))
+      }
+      if (!AGENTS_SKILLS_AGENTS.some((a) => keep.has(a))) removeRoots.push(agentsSkillsRoot(home))
+      for (const root of removeRoots) {
+        for (const [name, body] of [
+          ['manage-nodeterm-canvas', buildCanvasSkillBody(canvasShimPath(home))],
+          ['get-linked-context', buildContextLinkSkillBody(contextShimPath(home))]
+        ] as const) {
+          const file = skillFilePath(root, name)
+          const receiptKey = `ssh:${conn.user}@${conn.host}:${file}`
+          const sums = [formatCksum(posixCksum(Buffer.from(body, 'utf8')))]
+          const rec = receipts?.get(receiptKey)
+          if (rec) sums.push(rec)
+          const verdict = await this.removeRemoteFileIfOurs(run, file, sums)
+          if (verdict === 'retained') retained.push(file)
+          if (verdict !== 'retained') receipts?.set(receiptKey, null)
+        }
+      }
+      if (retained.length) {
+        console.warn(`[remote-hooks] kept ${retained.length} file(s) on ${conn.user}@${conn.host} that were changed since nodeterm wrote them: ${retained.join(', ')}`)
+      }
+    } catch (e) {
+      warnNotInstalled('the integration clean-up', e)
+    }
+    return { retained }
+  }
+
+  /** `rm` one regular file only when its POSIX cksum is one of `sums`; then drop its now-empty
+   *  directory. A link, a directory, or different bytes are left alone (`retained`). */
+  private async removeRemoteFileIfOurs(
+    run: (cmd: string, stdin?: string) => Promise<{ code: number; stdout: string }>,
+    file: string,
+    sums: readonly string[]
+  ): Promise<'removed' | 'absent' | 'retained'> {
+    const f = posixQuote(file)
+    const cases = sums.map((x) => posixQuote(x)).join('|')
+    const cmd =
+      `if [ ! -e ${f} ] && [ ! -L ${f} ]; then echo ABSENT; ` +
+      `elif [ -L ${f} ] || [ ! -f ${f} ]; then echo RETAINED; ` +
+      `else s=$(cksum < ${f} | awk '{print $1" "$2}'); case "$s" in ${cases}) rm -f -- ${f} && rmdir -- "$(dirname -- ${f})" 2>/dev/null; echo REMOVED;; *) echo RETAINED;; esac; fi`
+    const { stdout } = await run(cmd)
+    const out = stdout.trim()
+    return out.endsWith('REMOVED') ? 'removed' : out === 'ABSENT' ? 'absent' : 'retained'
+  }
+
+  /** Strip both legacy discovery blocks from every instruction file older builds merged them into
+   *  (~17 KB in codex's AGENTS.md, crowding its 32 KiB project-doc budget — #744). Writes only
+   *  when a block was there; an unreadable file is left alone. */
+  private async stripLegacyInstructionBlocks(conn: SshConnection, controlPath: string, home: string): Promise<void> {
+    const strip = (existing: string): string =>
+      stripMarkerBlock(stripMarkerBlock(existing, CANVAS_CONTROL_MARKERS), LINKED_CONTEXT_MARKERS)
+    for (const target of LEGACY_INSTRUCTION_TARGETS) {
+      try {
+        const t =
+          target === 'copilot'
+            ? { pathExpr: posixQuote(`${await this.resolveCopilotHome(conn, controlPath, home)}/copilot-instructions.md`) }
+            : this.instructionTarget(home, target)
+        await updateRemoteTextFile(
+          { pathExpr: t.pathExpr, prelude: t.prelude ?? '', label: t.pathExpr },
+          (cmd, stdin) => this.r.run(childArgs(conn, controlPath, cmd), stdin),
+          (before) => {
+            if (before === null) return null
+            const next = strip(before)
+            // The transaction never publishes an empty file; a file that held only our blocks keeps
+            // one newline (it may be a dotfile link the user owns).
+            return next === before ? null : next.trim() === '' ? '\n' : next
+          },
+          { createMode: '644' }
+        )
+      } catch (e) {
+        warnNotInstalled(`the legacy ${target} instructions clean-up`, e)
+      }
     }
   }
 
@@ -729,6 +1005,40 @@ export class RemoteHooks {
     }
   }
 
+  /**
+   * Install Cursor's status hook on the host: the same pure merge as the local installer
+   * (`applyCursorHooks`: other tools' entries survive, an unparseable file is left alone) through
+   * the locked stdin transaction (`updateRemoteSettingsFile`). Only where `cursor-agent` is on the
+   * host (PATH, or the vendor's `~/.local/bin`, which a non-login ssh shell often lacks): the file
+   * is shared with the Cursor IDE, so a host without the CLI gets nothing written. A command
+   * holding `//` is refused (cursor strips it as a JSONC comment and the whole file breaks).
+   * Fail-open, but logged (`warnNotInstalled`).
+   */
+  private async installCursorRemote(
+    conn: SshConnection,
+    controlPath: string,
+    home: string,
+    remoteDir: string
+  ): Promise<void> {
+    try {
+      const script = `${remoteDir}/agent-hooks/${CURSOR_SCRIPT_FILE}`
+      const command = cursorCommandFor(script)
+      if (command.includes('//')) return
+      const probe = await this.r.run(childArgs(conn, controlPath,
+        `command -v cursor-agent >/dev/null 2>&1 || [ -x ${posixQuote(`${home}/.local/bin/cursor-agent`)} ]`))
+      if (probe.code !== 0) return
+      await this.writeOwnedFile(conn, controlPath, script, buildManagedScript('cursor', REMOTE_IDENTITY_ROOT), {
+        mode: '755'
+      })
+      await updateRemoteSettingsFile(`${home}/.cursor/hooks.json`,
+        (cmd, stdin) => this.r.run(childArgs(conn, controlPath, cmd), stdin),
+        (cfg) => applyCursorHooks(cfg, command))
+    } catch (e) {
+      // Fail-open for the connect, not silent: the remote cursor session runs without status hooks.
+      warnNotInstalled('cursor status hook', e)
+    }
+  }
+
   private async resolveCopilotHome(
     conn: SshConnection,
     controlPath: string,
@@ -756,6 +1066,7 @@ export class RemoteHooks {
     remoteHome: string,
     accountId: string
   ): Promise<void> {
+    if (!this.planFor(conn).install.has('claude')) return
     try {
       const remoteDir = `${remoteHome}/.nodeterm`
       const script = `${remoteDir}/agent-hooks/claude.sh`
@@ -805,10 +1116,9 @@ export class RemoteHooks {
    * instead of telling the user canvas control is unavailable. Fail-open per step otherwise.
    */
   async installCanvasControl(conn: SshConnection, controlPath: string, remoteHome: string): Promise<void> {
-    // codex / gemini / copilot / opencode have no skill system — they get the same marker-delimited
-    // instruction block the desktop merges into their global instruction files. The copilot home is
-    // the HOST's, resolved only when that block is reached.
-    await this.applyAgentTools(conn, controlPath, remoteHome, canvasControlArtifacts(remoteHome), () =>
+    // Skills in each consented agent's skills dir on the host (claude's own, `~/.agents/skills` for
+    // the rest) — nothing for an agent the user has not enabled for this host.
+    await this.applyAgentTools(conn, controlPath, remoteHome, canvasControlArtifacts(remoteHome, this.planFor(conn).install), () =>
       this.resolveCopilotHome(conn, controlPath, remoteHome)
     )
   }
@@ -824,6 +1134,7 @@ export class RemoteHooks {
     remoteHome: string,
     accountId: string
   ): Promise<void> {
+    if (!this.planFor(conn).install.has('claude')) return
     try {
       const shim = `${remoteHome}/.nodeterm/nodeterm.sh`
       // Idempotently (re)write the shim: installCanvasControl may not have run (fail-open) yet.
@@ -851,7 +1162,7 @@ export class RemoteHooks {
    * verified tunnel; fail-open per step.
    */
   async installContextLink(conn: SshConnection, controlPath: string, remoteHome: string): Promise<void> {
-    await this.applyAgentTools(conn, controlPath, remoteHome, contextLinkArtifacts(remoteHome), () =>
+    await this.applyAgentTools(conn, controlPath, remoteHome, contextLinkArtifacts(remoteHome, this.planFor(conn).install), () =>
       this.resolveCopilotHome(conn, controlPath, remoteHome)
     )
   }
@@ -863,6 +1174,7 @@ export class RemoteHooks {
     remoteHome: string,
     accountId: string
   ): Promise<void> {
+    if (!this.planFor(conn).install.has('claude')) return
     try {
       const shim = `${remoteHome}/.nodeterm/context.sh`
       await this.writeRemoteShim(conn, controlPath, shim, CONTEXT_SHIM_SCRIPT)
@@ -936,6 +1248,9 @@ export class RemoteHooks {
                 ...(a.gateDir ? { requireDir: a.gateDir } : {})
               })
               written.push(a)
+              if (a.path.endsWith('/SKILL.md')) {
+                this.receipts?.set(`ssh:${conn.user}@${conn.host}:${a.path}`, formatCksum(posixCksum(Buffer.from(a.body, 'utf8'))))
+              }
             } catch (e) {
               // The account was removed between the probe and this write: nothing to keep current.
               if (!(a.gateDir && e instanceof RemoteWriteError && e.code === REMOTE_WRITE_NO_DIR)) throw e
@@ -997,7 +1312,11 @@ export class RemoteHooks {
       const key = `${conn.user}@${conn.host}:${conn.port ?? 22}\0${remoteHome}`
       const inFlight = this.agentToolsInFlight.get(key)
       if (inFlight) return await inFlight
-      const planned = this.agentToolsPlan(remoteHome, accounts)
+      const install = this.planFor(conn).install
+      // A managed account's skills follow the claude consent for this host.
+      const planned = this.agentToolsPlan(remoteHome, install.has('claude') ? accounts : [], install)
+      // Nothing consented for this host ⇒ nothing to keep current (and nothing to probe).
+      if (!planned.plan.length) return 'skipped'
       if (!agentToolsCheckDue(this.agentToolsState.get(key), planned.setId, now, trigger)) return 'skipped'
       const attempt = this.checkAgentTools(conn, controlPath, remoteHome, planned, trigger, key, now)
       this.agentToolsInFlight.set(key, attempt)
@@ -1014,14 +1333,15 @@ export class RemoteHooks {
 
   private agentToolsPlan(
     remoteHome: string,
-    accounts: readonly string[]
+    accounts: readonly string[],
+    install: ReadonlySet<string>
   ): { plan: AgentToolArtifact[]; expected: string[]; setId: string } {
-    const cacheKey = [remoteHome, ...accounts].join('\0')
+    const cacheKey = [remoteHome, [...install].sort().join(','), ...accounts].join('\0')
     const cached = this.agentToolsPlans.get(cacheKey)
     if (cached) return cached
     const plan = [
-      ...canvasControlArtifacts(remoteHome),
-      ...contextLinkArtifacts(remoteHome),
+      ...canvasControlArtifacts(remoteHome, install),
+      ...contextLinkArtifacts(remoteHome, install),
       ...accounts.flatMap((id) => accountSkillArtifacts(remoteHome, id))
     ]
     const expected = plan.map((a) => formatCksum(posixCksum(Buffer.from(a.kind === 'file' ? a.body : a.framed, 'utf8'))))
@@ -1196,6 +1516,7 @@ export class RemoteHooks {
    * so the path is absolute (a literal `~` would not expand). Fail-open.
    */
   async ensureFullscreenTui(conn: SshConnection, controlPath: string, remoteHome: string): Promise<void> {
+    if (!this.planFor(conn).install.has('claude')) return
     await this.ensureFullscreenTuiAt(conn, controlPath, `${remoteHome}/.claude/settings.json`)
   }
 
@@ -1206,6 +1527,7 @@ export class RemoteHooks {
     remoteHome: string,
     accountId: string
   ): Promise<void> {
+    if (!this.planFor(conn).install.has('claude')) return
     const config = `${remoteHome}/.nodeterm/claude-accounts/${accountId}/settings.json`
     await this.ensureFullscreenTuiAt(conn, controlPath, config)
   }
@@ -1244,28 +1566,56 @@ export class RemoteHooks {
   private async verifyTunnel(
     conn: SshConnection,
     controlPath: string,
-    sock: string,
+    tunnel: HookTunnel,
     token: string
   ): Promise<boolean> {
-    return (await this.probeTunnel(conn, controlPath, sock, token)).alive
+    return (await this.probeTunnel(conn, controlPath, tunnel, token)).alive
+  }
+
+  /**
+   * Open + verify the loopback-TCP fallback (see `hookTcpForwardArgs`). A random port in
+   * [TCP_FALLBACK_PORT_MIN, TCP_FALLBACK_PORT_MAX]; a forward the host refuses (port already bound —
+   * the mux master waits for the host's answer, so a refused bind exits non-zero) just tries another.
+   * Because WE hold the bind when the forward succeeds, the probe's bearer can only reach our own
+   * tunnel. Returns null when no attempt verifies; every failed spec is cancelled before returning.
+   */
+  private async setupTcpTunnel(
+    conn: SshConnection,
+    controlPath: string,
+    hook: { port: number; token: string }
+  ): Promise<{ kind: 'tcp'; remotePort: number } | null> {
+    for (let attempt = 0; attempt < TCP_FALLBACK_ATTEMPTS; attempt++) {
+      const remotePort = randomInt(TCP_FALLBACK_PORT_MIN, TCP_FALLBACK_PORT_MAX + 1)
+      const tunnel = { kind: 'tcp' as const, remotePort }
+      const fwd = await this.r.run(hookTcpForwardArgs(conn, controlPath, remotePort, hook.port)).catch(() => null)
+      if (!fwd || fwd.code !== 0) continue
+      if (await this.verifyTunnel(conn, controlPath, tunnel, hook.token)) return tunnel
+      await this.r.run(hookTcpForwardCancelArgs(conn, controlPath, remotePort, hook.port)).catch(() => {})
+    }
+    return null
   }
 
   /** `verifyTunnel` with the reason kept: the watchdog logs WHY a live tunnel stopped answering. */
   private async probeTunnel(
     conn: SshConnection,
     controlPath: string,
-    sock: string,
+    tunnel: HookTunnel,
     token: string
   ): Promise<{ alive: boolean; detail: string }> {
     try {
+      // Same request over either transport; only the curl target differs.
+      const target =
+        tunnel.kind === 'sock'
+          ? `--unix-socket ${posixQuote(tunnel.sock)} --config - http://localhost/verify`
+          : `--config - http://127.0.0.1:${tunnel.remotePort}/verify`
       const cmd =
-        `curl -s -m 5 -o /dev/null -w '%{http_code}' -X POST --unix-socket ${posixQuote(sock)} ` +
+        `curl -s -m 5 -o /dev/null -w '%{http_code}' -X POST ${target} ` +
         // `/verify` — the probe's OWN route, which answers 204 on the bearer alone and takes no
         // node identity at all. It used to POST `/hook/verify`, where it 204'd only as a side
         // effect of sending no payload; the identity label on `/hook/*` would have started judging
         // it there. `nodeId=verify` is kept in the body only so an OLDER desktop's script and this
         // one send the same bytes; the route reads nothing.
-        `--config - http://localhost/verify --data nodeId=verify`
+        `--data nodeId=verify`
       // ONE COPY OF THE QUOTING RULE. This used to build its own `header = "…"` line, escaping `\`
       // and `"` and ignoring the two line breaks — a second, weaker version of the rule that
       // `hook-curl-config-sh.ts` states for the generated sh clients. `curlHeaderConfigLine` is
@@ -1287,7 +1637,7 @@ export class RemoteHooks {
     this.specs.delete(projectId)
     if (!spec) return // nothing was set up (or already torn down)
     try {
-      await this.r.run(hookForwardCancelArgs(conn, controlPath, spec.sock, spec.port))
+      await this.r.run(tunnelCancelArgs(conn, controlPath, spec.tunnel, spec.port))
     } catch {
       /* fail open */
     }

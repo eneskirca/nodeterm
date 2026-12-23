@@ -12,12 +12,18 @@ import {
   ownerKeyProblem,
   ownerLabelProblem,
   projectIdProblem,
+  adoptCwdProblem,
   parseAdminRequest,
   ADMIN_REQUEST_MAX,
+  adminErrorCode,
+  codedError,
+  ADMIN_ERROR_CODE_RE,
+  CMD_TIMEOUT_MS,
   type AdminReply
 } from './team-admin'
 import { createHostKey } from './host-key'
 import { genKeyPair, publicKeyToB64 } from './e2ee'
+import { lowOrderKeysB64 } from './low-order-keys.test-support'
 import type { HostedService, HostedStatus } from './hosted-service'
 
 // A unix socket path is limited to ~107 bytes, and a long mkdtemp path (macOS's /var/folders/…)
@@ -143,6 +149,12 @@ describe('validation helpers (platform-neutral)', () => {
     expect(ownerKeyProblem(k.replace(/=$/, ''))).toMatch(/canonical/)
     expect(ownerKeyProblem(` ${k}`)).toMatch(/canonical/)
     expect(ownerKeyProblem(k.replace(/\+/g, '-').replace(/\//g, '_').replace(/=$/, ''))).not.toBeNull()
+    // Junk Node's decoder would skip still decodes to the key, but is not its spelling.
+    expect(ownerKeyProblem('!!!' + k)).not.toBeNull()
+  })
+
+  it('refuses a low-order key (the relay handshake refuses it: no device holds its secret)', () => {
+    for (const weak of lowOrderKeysB64()) expect(ownerKeyProblem(weak), weak).toMatch(/low-order/)
   })
 
   it('labels are at most 60 characters and control-free', () => {
@@ -175,6 +187,38 @@ describe('validation helpers (platform-neutral)', () => {
     expect(parseAdminRequest({ cmd: 'nuke' })).toMatch(/unknown command/)
     expect(parseAdminRequest(null)).toMatch(/bad request/)
     expect(parseAdminRequest([1])).toMatch(/bad request/)
+  })
+
+  it('a bootstrap request is refused with a stable code per field, or parsed whole', () => {
+    const k = validKey()
+    expect(parseAdminRequest({ cmd: 'bootstrap', ownerKey: k, ownerLabel: 'Mac', adoptCwd: '/srv/p' })).toEqual({
+      cmd: 'bootstrap',
+      ownerKey: k,
+      ownerLabel: 'Mac',
+      adoptCwd: '/srv/p'
+    })
+    expect(parseAdminRequest({ cmd: 'bootstrap', ownerKey: k, adoptCwd: '/srv/p' })).toMatchObject({ code: 'E_BAD_REQUEST' })
+    expect(parseAdminRequest({ cmd: 'bootstrap', ownerKey: 'K', ownerLabel: '', adoptCwd: '/srv/p' })).toMatchObject({
+      code: 'E_BAD_KEY',
+      refused: expect.stringMatching(/32 bytes/)
+    })
+    expect(parseAdminRequest({ cmd: 'bootstrap', ownerKey: k, ownerLabel: 'a\nb', adoptCwd: '/srv/p' })).toMatchObject({
+      code: 'E_BAD_REQUEST',
+      refused: expect.stringMatching(/control/)
+    })
+    expect(parseAdminRequest({ cmd: 'bootstrap', ownerKey: k, ownerLabel: '', adoptCwd: 'srv/p' })).toMatchObject({
+      code: 'E_BAD_CWD',
+      refused: expect.stringMatching(/absolute/)
+    })
+  })
+
+  it('the folder to adopt is an absolute, bounded, control-free path', () => {
+    expect(adoptCwdProblem('/home/u/proj')).toBeNull()
+    expect(adoptCwdProblem('~/proj')).toMatch(/absolute/)
+    expect(adoptCwdProblem('')).toMatch(/absolute/)
+    expect(adoptCwdProblem('/' + 'x'.repeat(4096))).toMatch(/too long/)
+    expect(adoptCwdProblem('/a\nb')).toMatch(/control/)
+    expect(adoptCwdProblem('/a\u202eb')).toMatch(/control/)
   })
 
   it('a socket path longer than a unix socket allows is refused by name, per platform', () => {
@@ -252,7 +296,7 @@ describe.skipIf(process.platform === 'win32')('team admin socket (unix socket, P
     expect(await callTeamAdmin(other, { cmd: 'remove', pubkey: 'K' })).toEqual({ ok: false, error: expect.stringMatching(/No team member/) })
   })
 
-  it('with no team on this server it serves only init, status and info', async () => {
+  it('with no team on this server it serves only init, status, info and bootstrap', async () => {
     const dataDir = tmp()
     const { svc, calls } = fakeService()
     await boot(dataDir, svc)
@@ -444,6 +488,133 @@ describe.skipIf(process.platform === 'win32')('team admin socket (unix socket, P
     expect(calls).toEqual(['init'])
   })
 
+  it('bootstrap is served without a team (it creates one) and returns the bootstrap result', async () => {
+    const dataDir = tmp()
+    const { svc, calls } = fakeService()
+    Object.assign(svc, {
+      waitForHosting: async () => 'up',
+      roleOf: () => null,
+      sharedProjectIds: () => new Set<string>()
+    })
+    const adopted: string[] = []
+    const admin = await startTeamAdmin(dataDir, svc, {
+      adoptFolder: async (cwd) => {
+        adopted.push(cwd)
+        return { projectId: 'project-9', projectName: 'p', created: true }
+      }
+    })
+    closers.push(() => admin.close())
+    const k = validKey()
+    const r = await callTeamAdmin(dataDir, { cmd: 'bootstrap', ownerKey: k, ownerLabel: 'Mac', adoptCwd: '/srv/p' })
+    expect(r).toEqual({
+      ok: true,
+      result: {
+        hostId: 'H',
+        projectId: 'project-9',
+        projectName: 'p',
+        joinCode: 'nodeterm://join/CODE',
+        hosting: 'up',
+        created: { team: true, owner: true, project: true, share: true }
+      }
+    })
+    expect(calls).toEqual(['init', 'start', `owner:${k}:Mac`, 'share:project-9:true'])
+    expect(adopted).toEqual(['/srv/p'])
+  })
+
+  it('bootstrap refuses a bad key with E_BAD_KEY and a relative folder with E_BAD_CWD, before touching the service', async () => {
+    const dataDir = tmp()
+    const { svc, calls } = fakeService()
+    const admin = await startTeamAdmin(dataDir, svc, { adoptFolder: async () => ({ projectId: 'x', projectName: 'x', created: true }) })
+    closers.push(() => admin.close())
+    expect(await callTeamAdmin(dataDir, { cmd: 'bootstrap', ownerKey: 'nope', ownerLabel: '', adoptCwd: '/a' })).toMatchObject({
+      ok: false,
+      code: 'E_BAD_KEY'
+    })
+    expect(await callTeamAdmin(dataDir, { cmd: 'bootstrap', ownerKey: validKey(), ownerLabel: '', adoptCwd: 'a/b' })).toMatchObject({
+      ok: false,
+      code: 'E_BAD_CWD'
+    })
+    expect(JSON.parse(await rawExchange(dataDir, '{"cmd":"bootstrap","ownerKey":7}\n'))).toMatchObject({
+      ok: false,
+      code: 'E_BAD_REQUEST'
+    })
+    expect(calls).toEqual([])
+    expect(fs.existsSync(path.join(relayDir(dataDir), 'team.json'))).toBe(false)
+  })
+
+  it('bootstrap without an adoptFolder op answers E_UNSUPPORTED', async () => {
+    const dataDir = tmp()
+    const { svc, calls } = fakeService()
+    await boot(dataDir, svc)
+    expect(await callTeamAdmin(dataDir, { cmd: 'bootstrap', ownerKey: validKey(), ownerLabel: '', adoptCwd: '/a' })).toMatchObject({
+      ok: false,
+      code: 'E_UNSUPPORTED'
+    })
+    expect(calls).toEqual([])
+  })
+
+  it('a bootstrap whose hosting does not start answers E_HOSTING_OFF', async () => {
+    const dataDir = tmp()
+    const { svc } = fakeService({ start: 'host-key-unreadable' })
+    const admin = await startTeamAdmin(dataDir, svc, { adoptFolder: async () => ({ projectId: 'x', projectName: 'x', created: true }) })
+    closers.push(() => admin.close())
+    expect(await callTeamAdmin(dataDir, { cmd: 'bootstrap', ownerKey: validKey(), ownerLabel: '', adoptCwd: '/a' })).toMatchObject({
+      ok: false,
+      code: 'E_HOSTING_OFF'
+    })
+  })
+
+  it('resume hands the parsed session list to the resume op and returns its result', async () => {
+    const dataDir = tmp()
+    writeTeam(dataDir)
+    const asked: unknown[] = []
+    const admin = await startTeamAdmin(dataDir, fakeService().svc, {
+      resume: async (req) => {
+        asked.push(req)
+        return { results: [{ nodeId: 'n', status: 'resumed' }] }
+      }
+    })
+    closers.push(() => admin.close())
+    const sessions = [{ nodeId: 'n', agentId: 'claude', sessionId: 's' }]
+    expect(await callTeamAdmin(dataDir, { cmd: 'resume', projectId: 'p', sessions })).toEqual({
+      ok: true,
+      result: { results: [{ nodeId: 'n', status: 'resumed' }] }
+    })
+    expect(asked).toEqual([{ cmd: 'resume', projectId: 'p', sessions }])
+  })
+
+  it('resume refuses a malformed session list with E_BAD_REQUEST', async () => {
+    const dataDir = tmp()
+    writeTeam(dataDir)
+    const admin = await startTeamAdmin(dataDir, fakeService().svc, {
+      resume: async () => ({ results: [] })
+    })
+    closers.push(() => admin.close())
+    expect(JSON.parse(await rawExchange(dataDir, '{"cmd":"resume","projectId":"p","sessions":{}}\n'))).toMatchObject({
+      ok: false,
+      code: 'E_BAD_REQUEST'
+    })
+  })
+
+  it('resume without a team answers NO_TEAM (no code), and without a resume op E_UNSUPPORTED', async () => {
+    const dataDir = tmp()
+    let called = false
+    const admin = await startTeamAdmin(dataDir, fakeService().svc, {
+      resume: async () => {
+        called = true
+        return { results: [] }
+      }
+    })
+    closers.push(() => admin.close())
+    const req = { cmd: 'resume' as const, projectId: 'p', sessions: [] }
+    expect(await callTeamAdmin(dataDir, req)).toEqual({ ok: false, error: expect.stringMatching(/no hosted team/) })
+    expect(called).toBe(false)
+    const other = tmp()
+    writeTeam(other)
+    await boot(other, fakeService().svc)
+    expect(await callTeamAdmin(other, req)).toMatchObject({ ok: false, code: 'E_UNSUPPORTED' })
+  })
+
   it('close() removes the socket and does not hang on a connection that never sends a request', async () => {
     const dataDir = tmp()
     const admin = await startTeamAdmin(dataDir, fakeService().svc)
@@ -453,5 +624,62 @@ describe.skipIf(process.platform === 'win32')('team admin socket (unix socket, P
     await admin.close()
     expect(fs.existsSync(adminSocketPath(dataDir))).toBe(false)
     idle.destroy()
+  })
+})
+
+describe('admin error codes', () => {
+  it('adminErrorCode reads a well-formed E_ code off a thrown error and ignores anything else', () => {
+    expect(adminErrorCode(codedError('E_BAD_CWD', 'nope'))).toBe('E_BAD_CWD')
+    expect(adminErrorCode(Object.assign(new Error('x'), { code: 'ENOENT' }))).toBeUndefined()
+    expect(adminErrorCode(Object.assign(new Error('x'), { code: 'E_lower' }))).toBeUndefined()
+    expect(adminErrorCode('E_BAD_KEY')).toBeUndefined()
+    expect(adminErrorCode(null)).toBeUndefined()
+    expect(ADMIN_ERROR_CODE_RE.test('E_HOSTING_OFF')).toBe(true)
+  })
+  it('bootstrap and resume get longer client timeouts than the 30 s default', () => {
+    expect(CMD_TIMEOUT_MS.bootstrap).toBe(45_000)
+    expect(CMD_TIMEOUT_MS.resume).toBe(60_000)
+    expect(CMD_TIMEOUT_MS.init).toBeUndefined()
+  })
+})
+
+describe.skipIf(process.platform === 'win32')('coded failures over the socket', () => {
+  it('a throw carrying an E_ code reaches the client with its code', async () => {
+    const dataDir = tmp()
+    writeTeam(dataDir)
+    const { svc } = fakeService()
+    ;(svc as { share: HostedService['share'] }).share = async () => {
+      throw codedError('E_ADOPT_FAILED', 'the project file is unreadable')
+    }
+    await boot(dataDir, svc)
+    expect(await callTeamAdmin(dataDir, { cmd: 'share', projectId: 'p1', on: true })).toEqual({
+      ok: false,
+      error: 'the project file is unreadable',
+      code: 'E_ADOPT_FAILED'
+    })
+  })
+  it('a plain throw stays code-less (byte-identical to before)', async () => {
+    const dataDir = tmp()
+    writeTeam(dataDir)
+    const { svc } = fakeService()
+    ;(svc as { share: HostedService['share'] }).share = async () => {
+      throw new Error('disk full')
+    }
+    await boot(dataDir, svc)
+    expect(await callTeamAdmin(dataDir, { cmd: 'share', projectId: 'p1', on: true })).toEqual({ ok: false, error: 'disk full' })
+  })
+})
+
+describe.skipIf(process.platform === 'win32')('client timeout', () => {
+  it('opts.timeoutMs overrides the default wait, and the message names it', async () => {
+    const dataDir = tmp()
+    writeTeam(dataDir)
+    const { svc } = fakeService()
+    ;(svc as { share: HostedService['share'] }).share = () => new Promise<void>(() => {})
+    await boot(dataDir, svc)
+    const started = Date.now()
+    const r = await callTeamAdmin(dataDir, { cmd: 'share', projectId: 'p1', on: true }, { timeoutMs: 100 })
+    expect(r).toEqual({ ok: false, error: expect.stringMatching(/did not answer within 0\.1 s/) })
+    expect(Date.now() - started).toBeLessThan(5_000)
   })
 })

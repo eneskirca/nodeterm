@@ -1,24 +1,30 @@
+import type { SshConnection } from '../shared/ssh'
 import { promises as fs } from 'fs'
 import { createHash, randomUUID } from 'node:crypto'
 import path from 'path'
-import { renameAtomic, writeFileAtomic } from './fs-atomic'
+import { renameAtomic, sweepForeignTempFiles, writeFileAtomic } from './fs-atomic'
 import { IPC } from '../shared/ipc'
 import { platform } from './platform'
 import {
   DEFAULT_PROJECT_ID, EMPTY_WORKSPACE,
-  type BridgeLink, type CanvasNodeState, type KanbanColumn, type KanbanLabel, type Project, type ProjectKanban,
-  type Workspace, type WorkspaceSaveOptions, type WorkspaceV1
+  type BridgeLink, type CanvasNodeState, type HandedOffTo, type KanbanColumn, type KanbanLabel, type Project,
+  type ProjectKanban, type Workspace, type WorkspaceSaveOptions, type WorkspaceV1
 } from '../shared/types'
 import { contentOf, type CanvasContent } from '../shared/canvas-content'
 import {
-  PROJECT_DIR, PROJECT_FILE, fileToProject, inlineProjectFileRelPath, isInlineProjectFileId,
+  PROJECT_DIR, PROJECT_FILE, appDataCanvas, fileToProject, folderFileCwd, inlineProjectFileRelPath, isFolderDataRef,
+  isInlineProjectFileId,
   projectToFile, resolveNodes, sameProjectContent,
   sanitizeLoadedClosedSessions, sanitizeNodeTriggers, serializeProjectFile, splitWorkspace,
+  sanitizeHandedOffTo,
   sanitizeKanban,
   sanitizeLinks,
   type IndexEntryV3, type ProjectFileV1, type WorkspaceIndexV3
 } from './workspace-files'
-import { readProjectSettingsFile, writeProjectSettingsFile } from './project-settings-files'
+import { projectSettingsPath, readProjectSettingsFile, writeProjectSettingsFile } from './project-settings-files'
+import { gitTracksFile } from './git-tracked'
+import { carryWhiteboards, type WhiteboardLocation } from './whiteboards'
+import type { PrepareFolderStorageResult, ProjectStorageKind, ReleaseFolderFilesResult } from '../shared/project-storage'
 import {
   parseProjectSettingsFile, sameProjectSettingsContent, sanitizeProjectLocalSettings,
   sanitizeProjectSettingsDoc, serializeProjectSettingsFile,
@@ -37,6 +43,21 @@ import {
 import { appendProjectNode, removeProjectNode, type RemoteNodeInput } from './project-node-append'
 import { editProjectCardLabels, ensureProjectBoard, setProjectCardColumn, type CardLabelEdit } from './project-kanban-write'
 import { boardLabels, cardMeta } from '../shared/kanban-labels'
+import { localizeAdoptedNode } from '../shared/adopt-cwd'
+import { routeSshProjectNode, routeSshProjectNodes } from '../shared/ssh-project-nodes'
+import { clampProjectName, folderName } from '../shared/project-name'
+import { countOpenProjects } from '../shared/project-limit'
+import { SYSTEM_NODE_COLORS } from '../shared/node-colors'
+import { codedError } from './relay/admin-error'
+import { createLaunchClaimLedger } from './launch-claim-ledger'
+
+/** What `WorkspaceStore.adoptFolder` did: the project now holding the folder, and whether this call
+ *  added it (`created: false` = an existing project already held the same real directory). */
+export interface AdoptFolderResult {
+  projectId: string
+  projectName: string
+  created: boolean
+}
 
 /**
  * The seam a content authority (the Server Edition's canvas authority, `core/canvas-authority.ts`)
@@ -85,6 +106,24 @@ const projectFilePath = (cwd: string): string => {
 /** The data file of one cwd-less ("inline") project: `userData/inline-projects/<id>.json`. Only
  *  ever called with an id `isInlineProjectFileId` has already accepted — workspace.json is
  *  hand-editable, so an id read back out of it is input and may not reach a path unchecked. */
+/** Per-project side files (the board log) of a folder project kept in app data, under userData. */
+const PROJECT_SIDE_FILES_DIR = 'project-files'
+
+/**
+ * The directory whose `.nodeterm/` holds a local project's own files — settings.json and the board
+ * log: the folder of a folder ref, the per-project app-data root of a folder-data-ref (the folder's
+ * `.nodeterm/` layout, moved under userData), and none for ssh (routed separately) or a cwd-less
+ * canvas.
+ */
+export const appDataProjectRoot = (projectId: string): string =>
+  path.join(platform().userDataDir, PROJECT_SIDE_FILES_DIR, projectId)
+
+function settingsRootFor(e: IndexEntryV3): string | undefined {
+  if (e.ssh) return undefined
+  if (isFolderDataRef(e)) return isInlineProjectFileId(e.id) ? appDataProjectRoot(e.id) : undefined
+  return folderFileCwd(e)
+}
+
 const inlineFilePath = (projectId: string): string =>
   path.join(platform().userDataDir, inlineProjectFileRelPath(projectId))
 
@@ -213,24 +252,18 @@ export async function writeAtomic(filePath: string, content: string): Promise<vo
   await writeFileAtomic(filePath, content)
 }
 
-/** Remove tmp litter next to `target` left by writers that died mid-write: the legacy fixed
- *  `<file>.tmp` name and any `<file>.<pid>.<seq>[.<uuid>].tmp` from another (dead) pid. Our own
- *  pid's temps are in-flight writes and stay. Same family rule as provider-cookie's sweep. */
-async function sweepStaleTmp(target: string): Promise<void> {
-  try {
-    const dir = path.dirname(target)
-    const base = path.basename(target)
-    for (const entry of await fs.readdir(dir)) {
-      if (!entry.startsWith(base) || !entry.endsWith('.tmp')) continue
-      const middle = entry.slice(base.length, -'.tmp'.length) // '' or '.<pid>.<seq>[.<uuid>]'
-      const owner = /^\.(\d+)\.\d+(?:\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})?$/.exec(middle)?.[1]
-      if (middle === '' || (owner && owner !== String(process.pid))) {
-        await fs.rm(path.join(dir, entry), { force: true }).catch(() => undefined)
-      }
-    }
-  } catch {
-    // A dir we cannot read is not a reason to fail the load.
-  }
+/**
+ * Whether `real` (already a real path) is the filesystem root, the real home directory, or a folder
+ * that contains it. A shared folder is readable by every teammate, Viewers included, and a home
+ * holds the ssh keys, the agents' credentials and nodeterm's own hook tokens. An unreadable home is
+ * judged by the path as given; an empty one only refuses the root.
+ */
+async function containsHome(real: string, home: string): Promise<boolean> {
+  if (path.parse(real).root === real) return true
+  if (!home) return false
+  const homeReal = await fs.realpath(home).catch(() => home)
+  const rel = path.relative(real, homeReal)
+  return rel === '' || (!path.isAbsolute(rel) && rel.split(path.sep)[0] !== '..')
 }
 
 /**
@@ -325,6 +358,26 @@ export class WorkspaceStore {
   private index: WorkspaceIndexV3 | null = null
   /** Optional hook fired after every load()/save() — the watcher re-syncs its watch set (Task 5). */
   onPersist?: () => void
+  /**
+   * What the most recent `loadInner` found at the index path: `read` (a shape this build builds a
+   * workspace from, empty or not), `absent` (no file — a first run), or `unreadable` (the file is
+   * there but could not be read, did not parse, or is a shape this build does not recognise, such
+   * as a newer build's). It describes the LAST load, so a caller about to write a fresh index can
+   * ask whether doing so would replace one it never read
+   * (`adoptFolder`, which loads without sidelining and so leaves no backup behind).
+   */
+  private indexReadState: 'read' | 'absent' | 'unreadable' = 'absent'
+  /**
+   * Projects `adoptFolder` added that no renderer has loaded yet. A renderer's save is its whole
+   * workspace and `saveNow` rebuilds the index from it, so a browser tab opened before a headless
+   * adoption would otherwise delete the adopted entry on its next autosave. A renderer can only
+   * delete a project it has loaded, so an entry no renderer has seen is never treated as deleted:
+   * the renderer save path re-appends it (`withPendingAdoptions`) until an OWNER client's load
+   * hands it out (a client that cannot save cannot be the one whose save would drop it).
+   */
+  private pendingAdoptions = new Set<string>()
+  /** Exactly-once claim of renderer-delivered held launches across viewers (#1173). */
+  private readonly launchClaims = createLaunchClaimLedger()
   /** The content authority, when this process runs one (Server Edition hosting a team). */
   private contentAuthority: ContentAuthorityHooks | null = null
 
@@ -342,12 +395,36 @@ export class WorkspaceStore {
   }
 
   registerIpc(): void {
-    platform().handle(IPC.workspaceLoad, () => this.load())
+    platform().handleWithSender(IPC.workspaceLoad, async (senderId: number) => {
+      const workspace = await this.load()
+      // The renderer now holds these, so from here on its saves speak for them. Only the ids this
+      // load actually returned: an adoption that landed while the load was in flight stays pending.
+      // And only for a client that CAN save: a relay peer or a hosted-team guest reaches this same
+      // handler but is refused `workspace:save`, so its load proves nothing about the owner's tabs,
+      // and clearing on it let the first teammate to join hand a stale owner tab the right to drop
+      // the shared project. A platform that cannot tell (a test double) counts every caller.
+      if (platform().isOwnerClient?.(senderId) !== false) {
+        for (const p of workspace.projects) this.pendingAdoptions.delete(p.id)
+      }
+      return workspace
+    })
     platform().handle(IPC.workspaceSave, (workspace: Workspace, opts?: WorkspaceSaveOptions) =>
-      this.save(workspace, { localOnly: opts?.localOnly === true }))
+      this.saveFromRenderer(workspace, opts?.localOnly === true))
+    platform().handleWithSender(IPC.workspaceClaimLaunch,
+      (senderId: number, nodeId: unknown, command: unknown, manual: unknown) =>
+        this.launchClaims.claim(nodeId as string, command as string, manual === true, senderId))
     platform().handle(IPC.workspaceProbeFolder, (folder: string) => this.probeFolder(folder))
     platform().handle(IPC.workspaceProjectFileState, (cwd: unknown) =>
       typeof cwd === 'string' && cwd ? this.projectFileState(cwd) : 'unreadable')
+    // Issue #1145. Host-only for every peer (core/relay/access-policy.ts): both write files.
+    platform().handle(IPC.workspaceReleaseFolderFiles, (projectId: unknown, removeTracked: unknown) =>
+      typeof projectId === 'string'
+        ? this.releaseFolderFiles(projectId, removeTracked === true)
+        : { ok: false, reason: 'not-app-data' })
+    platform().handle(IPC.workspacePrepareFolderStorage, (projectId: unknown) =>
+      typeof projectId === 'string' ? this.prepareFolderStorage(projectId) : { ok: false, reason: 'not-app-data' })
+    platform().handle(IPC.workspaceProjectStorage, (projectId: unknown) =>
+      typeof projectId === 'string' ? this.projectStorage(projectId) : 'none')
     platform().handle(IPC.projectSettingsRead, (projectId: unknown) =>
       typeof projectId === 'string' ? this.readProjectSettings(projectId) : null)
     platform().handle(IPC.projectSettingsWriteShared, (projectId: unknown, doc: ProjectSettingsDoc) =>
@@ -385,11 +462,12 @@ export class WorkspaceStore {
   private async loadInner(sideline: boolean): Promise<Workspace> {
     // Read-only loads (sideline: false — the relay blob path) must not mutate the disk, so the
     // litter sweep rides the same flag as the corrupt-file sideline.
-    if (sideline) await sweepStaleTmp(this.indexPath)
+    if (sideline) await sweepForeignTempFiles(this.indexPath)
     let raw: string
     try {
       raw = await fs.readFile(this.indexPath, 'utf-8')
-    } catch {
+    } catch (err) {
+      this.indexReadState = (err as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'absent' : 'unreadable'
       // No index. Usually a first run — but it is also what a crash BETWEEN the sideline rename
       // below and the next index write leaves behind, and that case owes the user the note. Only
       // this branch pays for the readdir, and only for a load that may touch disk anyway.
@@ -400,6 +478,7 @@ export class WorkspaceStore {
     try {
       parsed = JSON.parse(raw)
     } catch {
+      this.indexReadState = 'unreadable'
       // Same rule as a corrupt project.json: sideline the only copy so the boot flow's
       // unconditional save cannot replace it with an empty index. Read-only callers must not
       // mutate the disk (sideline: false).
@@ -413,10 +492,25 @@ export class WorkspaceStore {
       }
       return EMPTY_WORKSPACE
     }
-    const anyParsed = parsed as { version?: number }
-    if (anyParsed?.version === 3) return this.loadV3(parsed as WorkspaceIndexV3, sideline)
+    const anyParsed = parsed as { version?: number; entries?: unknown }
+    // Only a v3 index with an entry list of objects is one: `{"version":3}` alone used to reach loadV3
+    // and throw (`index.entries is not iterable`); now it falls through, like any unrecognised shape.
+    if (anyParsed?.version === 3 && Array.isArray(anyParsed.entries) && anyParsed.entries.every(isObjectEntry)) {
+      try {
+        const built = await this.loadV3(parsed as WorkspaceIndexV3, sideline)
+        this.indexReadState = 'read'
+        return built
+      } catch (e) {
+        this.indexReadState = 'unreadable'
+        throw e
+      }
+    }
     // v1/v2: assemble in memory now; the first save() performs the actual migration.
     const legacy = migrateLegacy(parsed)
+    // PARSED, but no index this build recognises (`{}`, `null`, `[]`, a v2 without its projects list,
+    // a v3 without entries, a newer build's version): read as unreadable. A readable EMPTY v2/v3
+    // index is not this.
+    this.indexReadState = legacy === EMPTY_WORKSPACE ? 'unreadable' : 'read'
     if (legacy.projects.length) this.pendingV2Backup = raw
     return legacy
   }
@@ -456,17 +550,25 @@ export class WorkspaceStore {
       // layouts happens later, in `fileToProject`, which is the first point that knows what the
       // project file actually carries.
       entry.layoutViewports = sanitizeLayoutViewports(entry.layoutViewports)
+      // Same rule for the "Share with team" handover record: it decides whether this desktop may
+      // write an SSH project's file at all, so only a well-formed record is honoured.
+      entry.handedOffTo = sanitizeHandedOffTo(entry.handedOffTo)
     }
     this.index = index
     const built: LoadedEntry[] = []
     for (const e of index.entries) {
       // A LOCAL-DATA ref reads its own file first; `e.project` below is its cache and answers only
       // when the file is missing or unreadable (and for a pre-file entry, which has no file yet).
-      const fromDataFile = e.dataFile && !e.cwd && !e.ssh
+      // A FOLDER-DATA-REF (issue #1145) is a local-data ref with a working directory: the file and
+      // its cache are stored without `cwd` (see splitWorkspace), so the folder is put back here.
+      const folderData = isFolderDataRef(e)
+      const inFolder = (project: Project): Project =>
+        folderData ? { ...project, cwd: e.cwd, storeInAppData: true } : project
+      const fromDataFile = e.dataFile && !e.ssh
         ? await this.loadDataFileEntry(e, sideline)
         : null
       if (fromDataFile) {
-        built.push(fromDataFile)
+        built.push({ ...fromDataFile, project: inFolder(fromDataFile.project) })
       } else if (e.project) {
         // Inline projects are stored verbatim in the index (no fileToProject pass), so apply the
         // same kanban shape guard here — a v1/hand-edited board would otherwise crash the render —
@@ -490,7 +592,7 @@ export class WorkspaceStore {
         const history = sanitizeLoadedClosedSessions(closedSessions)
         built.push({
           entry: e,
-          project: {
+          project: inFolder({
             ...base,
             nodes: sanitizeNodeTriggers(base.nodes),
             ...(admittedBridges ? { bridges: admittedBridges } : {}),
@@ -498,10 +600,15 @@ export class WorkspaceStore {
             ...(history ? { closedSessions: history } : {}),
             ...(admitted ? { layouts: admitted } : {}),
             ...(views ? { layoutViewports: views } : {})
-          }
+          })
         })
+      } else if (folderData) {
+        // File AND cache gone. Never fall through to the folder branch below: that reads the
+        // folder's own `.nodeterm/project.json` — a stale copy or a teammate's canvas — and the
+        // next save would adopt it as this project. The grey placeholder keeps the kind instead.
+        built.push({ entry: e, project: { ...unavailableProject(e), storeInAppData: true } })
       } else if (e.cwd) {
-        if (sideline) await sweepStaleTmp(projectFilePath(e.cwd))
+        if (sideline) await sweepForeignTempFiles(projectFilePath(e.cwd))
         const read = await this.readProjectFile(e.cwd, sideline)
         if (read) {
           const p = read.file
@@ -518,6 +625,7 @@ export class WorkspaceStore {
               cwd: e.cwd,
               closed: e.closed,
               closedAt: e.closedAt,
+              handedOffTo: e.handedOffTo,
               viewport: e.viewport,
               defaultAccountId: e.defaultAccountId,
               breadcrumbs: e.breadcrumbs,
@@ -541,6 +649,7 @@ export class WorkspaceStore {
               ssh: e.ssh,
               closed: e.closed,
               closedAt: e.closedAt,
+              handedOffTo: e.handedOffTo,
               viewport: e.viewport,
               defaultAccountId: e.defaultAccountId,
               breadcrumbs: e.breadcrumbs,
@@ -720,9 +829,12 @@ export class WorkspaceStore {
     if (!e) return null
     const local = this.localSettingsByProject.get(projectId)
     if (e.ssh) return this.readSshSettings(projectId, e.ssh, local)
-    // An inline canvas has no folder, so there is no shared document to have.
-    if (!e.cwd) return { shared: null, local }
-    const read = await readProjectSettingsFile(e.cwd)
+    // An inline canvas has no folder, so there is no shared document to have. A folder project
+    // kept in app data has one, in its app-data root rather than the folder (issue #1145) — read
+    // exactly like the folder's, so its values still resolve as 'shared' and keep every consent.
+    const root = settingsRootFor(e)
+    if (!root) return { shared: null, local }
+    const read = await readProjectSettingsFile(root)
     if (read.status === 'ok') {
       // The rev source for the next write — a write that skipped the read would restart at rev 1
       // and lose the counter a remote/offline comparison depends on.
@@ -802,6 +914,9 @@ export class WorkspaceStore {
     ssh: NonNullable<Project['ssh']>,
     file: ProjectSettingsFileV1
   ): Promise<boolean> {
+    // Handed to a hosted team: the server core owns the host's `.nodeterm/` now. The cache keeps
+    // this machine's copy; nothing is pushed over the server's.
+    if (this.index?.entries.find((x) => x.id === projectId)?.handedOffTo) return false
     const io = this.remoteIO
     if (!io?.writeSettings) return false
     try {
@@ -914,8 +1029,9 @@ export class WorkspaceStore {
     const e = this.index?.entries.find((x) => x.id === projectId)
     if (!e) return false
     if (e.ssh) return this.writeSshSettings(projectId, e.ssh, doc)
-    if (!e.cwd) return false
-    const read = await readProjectSettingsFile(e.cwd)
+    const root = settingsRootFor(e)
+    if (!root) return false
+    const read = await readProjectSettingsFile(root)
     // absent → nothing to lose, start at rev 1. invalid → the read already sidelined the only
     // copy to `.corrupt-<ts>`, so this write destroys nothing either.
     if (read.status === 'conflict' || read.status === 'error') return false
@@ -926,7 +1042,7 @@ export class WorkspaceStore {
     }
     try {
       const written = await writeProjectSettingsFile(
-        e.cwd, doc, prev, new Date().toISOString()
+        root, doc, prev, new Date().toISOString()
       )
       this.lastSharedSettings.set(projectId, written)
       return true
@@ -1023,7 +1139,7 @@ export class WorkspaceStore {
   private async loadDataFileEntry(e: IndexEntryV3, sideline: boolean): Promise<LoadedEntry | null> {
     if (!isInlineProjectFileId(e.id)) return null
     const file = inlineFilePath(e.id)
-    if (sideline) await sweepStaleTmp(file)
+    if (sideline) await sweepForeignTempFiles(file)
     const read = await this.readDataFile(e.id, sideline)
     if (!read) return null
     this.revs.set(e.id, read.file.rev)
@@ -1032,6 +1148,7 @@ export class WorkspaceStore {
       id: e.id,
       closed: e.closed,
       closedAt: e.closedAt,
+      handedOffTo: e.handedOffTo,
       viewport: e.viewport,
       defaultAccountId: e.defaultAccountId,
       breadcrumbs: e.breadcrumbs,
@@ -1116,6 +1233,31 @@ export class WorkspaceStore {
     return run
   }
 
+  /**
+   * A RENDERER's whole-workspace save (the `workspace:save` IPC). Exactly `save()`, plus the
+   * pending-adoption rule (see `pendingAdoptions`). The merge runs inside the chain step, never
+   * before the enqueue: an await ahead of it would let a later save overtake this one.
+   */
+  private saveFromRenderer(workspace: Workspace, localOnly: boolean): Promise<void> {
+    const run = this.saveChain.then(async () =>
+      this.saveNow(this.pendingAdoptions.size ? await this.withPendingAdoptions(workspace) : workspace, localOnly))
+    this.saveChain = run.catch(() => {})
+    return run
+  }
+
+  /** `workspace` plus the store's own copy of every pending adoption it does not carry. Runs on
+   *  `saveChain`. An entry whose file cannot be read right now is left out, as before this rule. */
+  private async withPendingAdoptions(workspace: Workspace): Promise<Workspace> {
+    const carried = new Set(workspace.projects.map((p) => p.id))
+    const missing: Project[] = []
+    for (const id of this.pendingAdoptions) {
+      if (carried.has(id)) continue
+      const own = await this.readLocalRef(id)
+      if (own) missing.push(own)
+    }
+    return missing.length ? { ...workspace, projects: [...workspace.projects, ...missing] } : workspace
+  }
+
   /** The parse of `lastWritten.get(file)`, cached per raw string (see `lastWrittenParsed`). Throws
    *  exactly where the inline `JSON.parse` it replaces did. */
   private parsedLastWritten(file: string): ProjectFileV1 | null {
@@ -1144,7 +1286,7 @@ export class WorkspaceStore {
   async readProjectContent(projectId: string): Promise<CanvasContent | null> {
     const e = this.index?.entries.find((x) => x.id === projectId)
     if (!e || e.ssh) return null
-    if (e.cwd) {
+    if (folderFileCwd(e) && e.cwd) {
       const file = await this.knownProjectFile(e.cwd)
       if (!file) return null
       return contentOf(fileToProject(file, { id: e.id, cwd: e.cwd, localExec: localExecOverlay(e, file) }))
@@ -1200,7 +1342,7 @@ export class WorkspaceStore {
     const e = this.index?.entries.find((x) => x.id === projectId)
     if (!e || e.ssh) return false
     const savedAt = new Date().toISOString()
-    if (e.cwd) return this.writeFolderContent(e, e.cwd, content, savedAt)
+    if (folderFileCwd(e) && e.cwd) return this.writeFolderContent(e, e.cwd, content, savedAt)
     if (e.project) return this.writeInlineContent(e, e.project, content, savedAt)
     return false
   }
@@ -1369,8 +1511,24 @@ export class WorkspaceStore {
     // are joined here, through the index entry that owns the folder. At most one ref entry exists
     // per cwd (splitWorkspace's second tab on a folder becomes an inline entry, no cwd at all).
     const projectIdForCwd = new Map(
-      index.entries.filter((e) => e.cwd).map((e) => [e.cwd!, e.id] as const)
+      index.entries.filter((e) => folderFileCwd(e)).map((e) => [e.cwd!, e.id] as const)
     )
+    // What this store remembers of a folder file belongs to the entry that owned that folder in the
+    // PREVIOUS index. An entry that takes a folder over from a data file ("Set folder…", a move back
+    // from app data, issue #1145) starts without the record: the folder was probed empty right
+    // before, so a remembered copy can only describe a file that has since left the folder (a
+    // `git rm`, a branch checkout), and comparing against it would skip the write as "unchanged" —
+    // after which the sweep below would delete the data file, the only copy left.
+    const previousById = new Map((previousIndex?.entries ?? []).map((e) => [e.id, e] as const))
+    for (const e of index.entries) {
+      const cwd = folderFileCwd(e)
+      if (!cwd || !previousById.get(e.id)?.dataFile) continue
+      this.lastWritten.delete(projectFilePath(cwd))
+      this.lastWrittenParsed.delete(projectFilePath(cwd))
+    }
+    // The folder files this save actually wrote. The data-file sweep reads this, never `lastWritten`:
+    // only a write in this save shows that the folder holds the canvas now.
+    const folderFilesWritten = new Set<string>()
     for (const [cwd, candidate] of files) {
       const projectId = projectIdForCwd.get(cwd) ?? cwd
       const file = projectFilePath(cwd)
@@ -1390,7 +1548,29 @@ export class WorkspaceStore {
         await writeAtomic(file, content)
         this.lastWritten.set(file, content)
         this.revs.set(projectId, next.rev)
+        folderFilesWritten.add(file)
       } catch { /* folder gone (unmounted disk): the entry simply stays stale → unavailable next load */ }
+    }
+
+    // A folder project moving its canvas from app data INTO its folder (issue #1145) whose folder
+    // write did not land — the leg above swallows a failed write, an unchanged skip is impossible
+    // here (the record was dropped above) — stays a folder-data-ref for this save: same data file,
+    // same cache. Otherwise the index would name a folder file that is not there, a restart would
+    // open the project empty and unavailable, and its data file would be referenced by nothing.
+    // The renderer still asks for the folder, so the next save retries; `projectStorage` tells the
+    // menu the move did not happen. Unavailable placeholders never reach this (the loop further up
+    // already kept their `dataFile`, so they have no folder file to ask for).
+    for (const e of index.entries) {
+      const cwd = folderFileCwd(e)
+      if (!cwd || folderFilesWritten.has(projectFilePath(cwd))) continue
+      const before = previousById.get(e.id)
+      if (!before || !isFolderDataRef(before)) continue
+      const p = workspace.projects.find((x) => x.id === e.id)
+      if (!p) continue
+      const inline = appDataCanvas(p)
+      e.dataFile = true
+      e.project = inline
+      if (isInlineProjectFileId(e.id)) dataFiles.set(e.id, projectToFile(inline, this.revs.get(e.id) ?? 0, savedAt))
     }
 
     // Inline (cwd-less) canvases: their own file under userData, written before the index and with
@@ -1398,11 +1578,35 @@ export class WorkspaceStore {
     // candidate overwrite a populated file this store has not read — plus the one rule only this
     // leg needs (see `writeDataFile`): a second app instance shares this userData, so a file whose
     // rev has moved ahead of ours belongs to that instance and is not overwritten.
+    // A folder project that has just moved its canvas INTO app data (issue #1145) may find a file
+    // of its own already there — litter from an earlier "Set folder…" or move, same id and same
+    // lineage. It is never what this project holds now, and left alone it can win: an empty
+    // candidate is refused over a populated file this store never read, and the next load would
+    // adopt those stale bytes. So it is cleared before the write, for exactly that transition.
+    // Only for an id this store already had as a folder ref: a file under an id we never held is
+    // another instance's (see `sweepRemovedDataFiles`).
+    const wasFolderRef = new Set(
+      (previousIndex?.entries ?? []).filter((e) => folderFileCwd(e)).map((e) => e.id)
+    )
+    for (const e of index.entries) {
+      if (!isFolderDataRef(e) || !wasFolderRef.has(e.id) || !e.cwd) continue
+      // From this save on the folder's project.json is not this project's, whether or not the user
+      // later keeps a tracked copy of it: forget it, so nothing compares a future write against it.
+      this.lastWritten.delete(projectFilePath(e.cwd))
+      this.lastWrittenParsed.delete(projectFilePath(e.cwd))
+      if (!isInlineProjectFileId(e.id)) continue
+      const file = inlineFilePath(e.id)
+      await fs.rm(file, { force: true }).catch(() => undefined)
+      this.lastWritten.delete(file)
+      this.lastWrittenParsed.delete(file)
+    }
     for (const [projectId, candidate] of dataFiles) await this.writeDataFile(projectId, candidate)
 
     // ssh caches: bump rev on change so a later remote write can win; mirror write in Task 8.
     for (const e of index.entries) {
       if (!e.ssh || !e.cache) continue
+      if (e.handedOffTo) continue // handed to a hosted team: the server core is the only writer now
+      // (`markUnmirrored` may still add a handed-off id; every consumer of that debt refuses it.)
       const prevRev = this.revs.get(e.id) ?? 0
       const previousCache = this.index?.entries.find((old) => old.id === e.id && old.cache)?.cache
       const changedSinceLoad = !(previousCache && sameProjectContent(previousCache, e.cache))
@@ -1480,7 +1684,7 @@ export class WorkspaceStore {
         ? { json: indexJson, size: st.size, mtimeMs: st.mtimeMs, ino: st.ino }
         : null
     }
-    await this.sweepRemovedDataFiles(previousIndex, index)
+    await this.sweepRemovedDataFiles(previousIndex, index, folderFilesWritten)
     this.index = index
 
     if (migrating) platform().broadcast(IPC.workspaceMigrated, 'v2')
@@ -1556,17 +1760,51 @@ export class WorkspaceStore {
    */
   private async sweepRemovedDataFiles(
     previous: WorkspaceIndexV3 | null,
-    next: WorkspaceIndexV3
+    next: WorkspaceIndexV3,
+    folderFilesWritten: ReadonlySet<string>
   ): Promise<void> {
     if (!previous) return
-    const live = new Set(next.entries.map((e) => e.id))
+    // Ids whose entry still keeps its content in a data file. An id that is live but no longer a
+    // data ref left that storage — "Set folder…" bound it to a folder, or a folder-data-ref moved
+    // its canvas back into the folder (issue #1145) — and its file is deleted too: same id, same
+    // lineage, and a leftover with a higher rev would win `writeDataFile`'s rev rule (and its stale
+    // bytes be adopted) the day the project moved back into app data.
+    //
+    // Only once the folder holds the canvas, though: the folder leg swallows a failed write (an
+    // unmounted or read-only disk), and deleting the data file then would leave the canvas in
+    // memory only. So the file goes only when THIS save wrote the folder's file. What the store
+    // remembers having written there is not enough: the file may have left the folder since.
+    const nextById = new Map(next.entries.map((e) => [e.id, e] as const))
+    const keep = (id: string): boolean => {
+      const n = nextById.get(id)
+      if (!n) return false
+      if (n.dataFile) return true
+      const cwd = folderFileCwd(n)
+      return !cwd || !folderFilesWritten.has(projectFilePath(cwd))
+    }
     for (const e of previous.entries) {
-      if (!e.dataFile || live.has(e.id) || !isInlineProjectFileId(e.id)) continue
+      if (!e.dataFile || keep(e.id) || !isInlineProjectFileId(e.id)) continue
       const file = inlineFilePath(e.id)
       await fs.rm(file, { force: true }).catch(() => undefined)
       this.lastWritten.delete(file)
       this.lastWrittenParsed.delete(file)
-      this.revs.delete(e.id)
+      // A project that only moved its canvas keeps its rev: it continues in the new location, and
+      // resetting it would send the folder's next write out as rev 1 over the rev N just written.
+      if (!nextById.has(e.id)) this.revs.delete(e.id)
+      // A DELETED folder project kept in app data takes its app-data side files with it (settings,
+      // board log: `appDataProjectRoot`), as a folder ref's would go with its folder if the user
+      // deleted that. One that only moved back into its folder keeps them: its board log history
+      // stays there rather than vanish with a move.
+      if (!nextById.has(e.id) && isFolderDataRef(e)) {
+        await fs.rm(appDataProjectRoot(e.id), { recursive: true, force: true }).catch(() => undefined)
+      }
+      // A folder-data-ref that moved back into its folder: its app-data settings were carried into
+      // the folder by `prepareFolderStorage`. Removed only once the folder demonstrably has them —
+      // a move that skipped the carry must not lose the project's settings.
+      const moved = nextById.get(e.id)
+      if (moved?.cwd && isFolderDataRef(e) && (await readProjectSettingsFile(moved.cwd)).status === 'ok') {
+        await fs.rm(projectSettingsPath(appDataProjectRoot(e.id)), { force: true }).catch(() => undefined)
+      }
     }
   }
 
@@ -1581,11 +1819,16 @@ export class WorkspaceStore {
    * index entry owns the id for good.
    */
   async probeFolder(folder: string): Promise<Project | null> {
+    return (await this.probeFolderFile(folder))?.project ?? null
+  }
+
+  /** `probeFolder` plus the file's own `rev`, from the SAME read (`adoptFolder` continues it). */
+  private async probeFolderFile(folder: string): Promise<{ project: Project; rev: number } | null> {
     const read = await this.readProjectFile(folder, false)
     // No `localExec`: this folder is being ADOPTED (its project.json may have been cloned from
     // anywhere), so its nodes come up with no custom shell and no extra ssh args — the safe
     // defaults. Only values this machine typed itself are ever restored (@shared/node-exec).
-    return read ? fileToProject(read.file, { id: freshProjectId(), cwd: folder }) : null
+    return read ? { project: fileToProject(read.file, { id: freshProjectId(), cwd: folder }), rev: fileRev(read.file) } : null
   }
 
   /**
@@ -1598,6 +1841,124 @@ export class WorkspaceStore {
    * read is never evidence of absence — so the errno is the answer, and anything that is not a
    * definite ENOENT reports `unreadable`, the side that changes nothing. See issue #385.
    */
+  /**
+   * The second half of "Store in app data" (issue #1145), run once the move's save has landed:
+   * carry the folder's settings.json into the project's app-data root (when it has none of its
+   * own), then remove `.nodeterm/project.json` and `settings.json` from the folder, so a later
+   * "Open folder…", a worktree or an older build cannot adopt the stale copy as a second project.
+   *
+   * Refused unless the entry IS a folder-data-ref whose data file this store has written or read —
+   * the canvas must demonstrably be in app data before its folder copy goes. A file git tracks (or
+   * that could not be checked) is KEPT unless `removeTracked`: deleting it is a change in the
+   * user's repo, which the caller asks about first. A settings file that could not be carried over
+   * is kept too. Queued on `saveChain`, after any save in flight.
+   */
+  releaseFolderFiles(projectId: string, removeTracked: boolean): Promise<ReleaseFolderFilesResult> {
+    const run = this.saveChain.then(() => this.releaseFolderFilesNow(projectId, removeTracked))
+    this.saveChain = run.catch(() => {})
+    return run
+  }
+
+  private async releaseFolderFilesNow(projectId: string, removeTracked: boolean): Promise<ReleaseFolderFilesResult> {
+    const e = this.index?.entries.find((x) => x.id === projectId)
+    if (!e || !isFolderDataRef(e) || !e.cwd) return { ok: false, reason: 'not-app-data' }
+    if (!isInlineProjectFileId(e.id) || !this.lastWritten.has(inlineFilePath(e.id))) {
+      return { ok: false, reason: 'not-saved' }
+    }
+    const cwd = e.cwd
+    // Kept or removed, the folder's project.json is no longer this project's record (the move's save
+    // already forgot it; this covers a release that runs on its own).
+    this.lastWritten.delete(projectFilePath(cwd))
+    this.lastWrittenParsed.delete(projectFilePath(cwd))
+    const candidates: string[] = []
+    if ((await this.projectFileState(cwd)) === 'present') candidates.push(projectFilePath(cwd))
+
+    const folderSettings = await readProjectSettingsFile(cwd)
+    if (folderSettings.status === 'ok') {
+      // The folder's copy is the current one: this project read its settings from there until the
+      // move. An app-data file already present is a leftover (a sweep that did not finish), so it is
+      // overwritten rather than allowed to win, with its rev continued.
+      const root = appDataProjectRoot(e.id)
+      const own = await readProjectSettingsFile(root)
+      if (own.status === 'ok' || own.status === 'absent' || own.status === 'invalid') {
+        try {
+          const written = await writeProjectSettingsFile(
+            root, folderSettings.file, own.status === 'ok' ? own.file : null, new Date().toISOString()
+          )
+          this.lastSharedSettings.set(e.id, written)
+          candidates.push(projectSettingsPath(cwd))
+        } catch { /* not carried: the folder's copy stays */ }
+      }
+    }
+
+    const removed: string[] = []
+    const kept: string[] = []
+    for (const file of candidates) {
+      const tracked = await gitTracksFile(cwd, file)
+      if (tracked !== false && !removeTracked) {
+        kept.push(file)
+        continue
+      }
+      try {
+        await fs.rm(file, { force: true })
+        removed.push(file)
+      } catch {
+        kept.push(file)
+      }
+    }
+    // An emptied `.nodeterm/` goes too; one still holding images or a board log stays.
+    if (removed.length) await fs.rmdir(path.join(cwd, PROJECT_DIR)).catch(() => undefined)
+    return { ok: true, removed, kept }
+  }
+
+  /**
+   * The first half of "Store in folder" (issue #1145), run before the move's save: refuse when the
+   * folder already holds a project.json (the save would overwrite that canvas — the same
+   * probe-before-bind rule as "Set folder…") or a settings.json (this project's own would be lost),
+   * and an unreadable file is never taken for an absent one. Otherwise carry the project's
+   * app-data settings into the folder, so they are there the moment the canvas is, and its
+   * whiteboards (`carryWhiteboards`), so a board edited in app data is not hidden by the folder's
+   * older copy once the folder is read first again.
+   */
+  /**
+   * Where this store has a project's canvas, answered after any save in flight (queued on
+   * `saveChain`). The move into the folder asks it after its save: a save can land while the folder
+   * write inside it did not, in which case the project stays in app data and the menu must say so.
+   */
+  projectStorage(projectId: string): Promise<ProjectStorageKind> {
+    const run = this.saveChain.then((): ProjectStorageKind => {
+      const e = this.index?.entries.find((x) => x.id === projectId)
+      if (!e) return 'none'
+      if (isFolderDataRef(e)) return 'appData'
+      return folderFileCwd(e) ? 'folder' : 'none'
+    })
+    this.saveChain = run.catch(() => {})
+    return run
+  }
+
+  async prepareFolderStorage(projectId: string): Promise<PrepareFolderStorageResult> {
+    const e = this.index?.entries.find((x) => x.id === projectId)
+    if (!e || !isFolderDataRef(e) || !e.cwd) return { ok: false, reason: 'not-app-data' }
+    const state = await this.projectFileState(e.cwd)
+    if (state === 'present') return { ok: false, reason: 'occupied' }
+    if (state === 'unreadable') return { ok: false, reason: 'unreadable' }
+    const folderSettings = await readProjectSettingsFile(e.cwd)
+    if (folderSettings.status === 'ok' || folderSettings.status === 'conflict') return { ok: false, reason: 'settings-occupied' }
+    if (folderSettings.status === 'error') return { ok: false, reason: 'settings-unreadable' }
+    if (isInlineProjectFileId(e.id)) {
+      const own = await readProjectSettingsFile(appDataProjectRoot(e.id))
+      if (own.status === 'ok') {
+        try {
+          await writeProjectSettingsFile(e.cwd, own.file, null, new Date().toISOString())
+        } catch {
+          return { ok: false, reason: 'settings-unreadable' }
+        }
+      }
+      await carryWhiteboards(appDataProjectRoot(e.id), e.cwd)
+    }
+    return { ok: true }
+  }
+
   async projectFileState(cwd: string): Promise<'present' | 'absent' | 'unreadable'> {
     try {
       await fs.stat(projectFilePath(cwd))
@@ -1607,8 +1968,114 @@ export class WorkspaceStore {
     }
   }
 
+  /**
+   * HEADLESS adoption (`team bootstrap`): add the folder at `cwd` as a project of this core and
+   * save it, so the canvas authority can read it before it is shared. One project per REAL path:
+   * an entry whose folder resolves to the same directory is reused, never duplicated, because the
+   * desktop names the folder by whatever path it holds and a symlink must not mint a second
+   * project. A reused project that was closed is reopened. A folder with a project file is adopted
+   * with `probeFolder` semantics (fresh project id, node ids kept — they are tmux session names),
+   * and its `rev` continues from the file's own. One without becomes an empty project named after
+   * the folder.
+   *
+   * Every refusal is one that keeps the only copy of something: a project file that is present
+   * but cannot be read (see `projectFileState`) — whether or not an entry already names the folder
+   * (a reused entry whose file did not load is an `unavailable` placeholder with no content, which
+   * the authority could not read) — and an index this load could not read, which the save below
+   * would replace with one holding only the adopted project (and, when an earlier load this run did
+   * read it, `sweepRemovedDataFiles` would then delete every inline project's data file with it).
+   * Nothing here sidelines a corrupt file either; it is left in place for the user to fix. The root,
+   * the home directory and any folder containing the home are refused with E_BAD_CWD
+   * (`containsHome`): every teammate, Viewers included, may read any file under a shared folder.
+   *
+   * `home` expands the SSH project's `~` paths and drops its SSH-only node flags
+   * (`localizeAdoptedNode`), on a reused project too: a browser's "Open folder…" or an older
+   * desktop mirror push can have left that entry holding the SSH view. The server runs as the same
+   * user the desktop logged in as, so the home is the same. For a project the canvas authority
+   * already governs, the save is overlaid with the authority's own content (it owns shared
+   * content), so this localizes only a project that is not shared yet.
+   *
+   * The whole read-modify-write runs ON `saveChain`: a save queued meanwhile would otherwise write
+   * an index built before this project existed over the one that adds it. A created project stays
+   * in `pendingAdoptions` until a renderer loads it, so a browser tab that loaded before this call
+   * cannot drop it with its next autosave.
+   */
+  adoptFolder(cwd: string, opts: { home: string }): Promise<AdoptFolderResult> {
+    const run = this.saveChain.then(() => this.adoptFolderNow(cwd, opts))
+    this.saveChain = run.catch(() => {})
+    return run
+  }
+
+  private async adoptFolderNow(cwd: string, opts: { home: string }): Promise<AdoptFolderResult> {
+    if (!path.isAbsolute(cwd)) throw codedError('E_BAD_CWD', `Not an absolute path: ${cwd}`)
+    let real: string
+    try {
+      real = await fs.realpath(cwd)
+      if (!(await fs.stat(real)).isDirectory()) throw new Error('not a directory')
+    } catch {
+      throw codedError('E_BAD_CWD', `Not a directory on this host: ${cwd}`)
+    }
+    if (await containsHome(real, opts.home)) {
+      throw codedError(
+        'E_BAD_CWD',
+        `Refusing to share ${real}: it is the home directory or contains it, and every teammate, Viewers included, could read every file in it. Share a project folder instead.`
+      )
+    }
+    // `load` does not queue on `saveChain`, so calling it from this chain step cannot deadlock.
+    // Read-only (no sideline): adoption must not rename some OTHER project's conflict-marked file.
+    const workspace = structuredClone(await this.load({ sideline: false }))
+    // Set by the load just above. A load running beside it reads the same file, so it can only
+    // report a different state if the file itself changed in between.
+    if (this.indexReadState === 'unreadable') {
+      throw codedError('E_ADOPT_FAILED', `This server's workspace index could not be read; fix or move ${this.indexPath} first.`)
+    }
+    for (const p of workspace.projects) {
+      if (!p.cwd || p.ssh) continue
+      const theirs = await fs.realpath(p.cwd).catch(() => p.cwd as string)
+      if (theirs !== real) continue
+      if (p.unavailable) {
+        throw codedError('E_ADOPT_FAILED', `${projectFilePath(real)} could not be read; fix it before sharing this folder.`)
+      }
+      const nodes = p.nodes.map((n) => localizeAdoptedNode(n, opts.home))
+      const localized = nodes.some((n, i) => n !== p.nodes[i])
+      if (localized) p.nodes = nodes
+      const reopened = p.closed === true
+      if (reopened) {
+        p.closed = false
+        delete p.closedAt
+      }
+      if (localized || reopened) await this.saveNow(workspace, false)
+      return { projectId: p.id, projectName: p.name, created: false }
+    }
+    const state = await this.projectFileState(real)
+    if (state === 'unreadable') throw codedError('E_ADOPT_FAILED', `Could not read ${projectFilePath(real)}.`)
+    let project: Project
+    if (state === 'present') {
+      const probed = await this.probeFolderFile(real)
+      if (!probed) throw codedError('E_ADOPT_FAILED', `${projectFilePath(real)} is not a project file this server can read.`)
+      project = { ...probed.project, nodes: probed.project.nodes.map((n) => localizeAdoptedNode(n, opts.home)) }
+      // The save numbers the file from `revs` (+1). Without this the fresh id has no entry and the
+      // file would go back to rev 1, while every other writer keeps a project file's rev rising.
+      this.revs.set(project.id, probed.rev)
+    } else {
+      project = {
+        id: freshProjectId(),
+        name: clampProjectName(folderName(real)) || 'Project',
+        color: SYSTEM_NODE_COLORS[workspace.projects.length % SYSTEM_NODE_COLORS.length],
+        cwd: real,
+        viewport: { x: 0, y: 0, zoom: 1 },
+        nodes: []
+      }
+    }
+    workspace.projects.push(project)
+    if (!workspace.activeProjectId) workspace.activeProjectId = project.id
+    await this.saveNow(workspace, false)
+    this.pendingAdoptions.add(project.id)
+    return { projectId: project.id, projectName: project.name, created: true }
+  }
+
   localRefPaths(): string[] {
-    return (this.index?.entries ?? []).filter((e) => e.cwd).map((e) => projectFilePath(e.cwd!))
+    return (this.index?.entries ?? []).filter((e) => folderFileCwd(e)).map((e) => projectFilePath(e.cwd!))
   }
 
   isSelfWrite(filePath: string, content: string): boolean {
@@ -1616,7 +2083,7 @@ export class WorkspaceStore {
   }
 
   async readLocalRef(projectId: string): Promise<Project | null> {
-    const e = this.index?.entries.find((x) => x.id === projectId && x.cwd)
+    const e = this.index?.entries.find((x) => x.id === projectId && folderFileCwd(x))
     if (!e?.cwd) return null
     const read = await this.readProjectFile(e.cwd, false)
     if (!read) return null
@@ -1630,6 +2097,7 @@ export class WorkspaceStore {
       cwd: e.cwd,
       closed: e.closed,
       closedAt: e.closedAt,
+      handedOffTo: e.handedOffTo,
       viewport: e.viewport,
       defaultAccountId: e.defaultAccountId,
       breadcrumbs: e.breadcrumbs,
@@ -1642,7 +2110,12 @@ export class WorkspaceStore {
 
   /** Maps a watched file path back to its project and re-reads it. */
   async readLocalRefByPath(filePath: string): Promise<Project | null> {
-    const e = this.index?.entries.find((x) => x.cwd && projectFilePath(x.cwd) === filePath)
+    // `folderFileCwd`, not `cwd`: a folder-data-ref on the same folder as a folder ref must not
+    // answer for the ref's file, or the ref misses its outside edit.
+    const e = this.index?.entries.find((x) => {
+      const cwd = folderFileCwd(x)
+      return cwd !== undefined && projectFilePath(cwd) === filePath
+    })
     return e ? this.readLocalRef(e.id) : null
   }
 
@@ -1681,9 +2154,18 @@ export class WorkspaceStore {
     return adopted
   }
 
-  /** The ssh entry ids of the current index — what the connected-project poll iterates. */
+  /** The ssh entry ids of the current index: the IDENTITY list ("this project runs on someone
+   *  else's machine", connected or not, handed off or not), which the session-memory and dev-ports
+   *  scope checks read. */
   sshProjectIds(): string[] {
     return (this.index?.entries ?? []).filter((e) => e.ssh).map((e) => e.id)
+  }
+
+  /** The ssh entry ids this desktop still keeps in sync — what the connected-project poll and the
+   *  agent-status push iterate. Leaves out a project handed to a hosted team: the server core on its
+   *  host owns its file and sessions now, so it is never polled again. */
+  pollableSshProjectIds(): string[] {
+    return (this.index?.entries ?? []).filter((e) => e.ssh && !e.handedOffTo).map((e) => e.id)
   }
 
   /**
@@ -1701,10 +2183,79 @@ export class WorkspaceStore {
       .map((e) => ({ id: e.id, ssh: e.ssh as NonNullable<Project['ssh']> }))
   }
 
+  /** How many projects of the loaded index are open (`countOpenProjects`), or undefined before the
+   *  index is loaded. The index never holds a relay tab (`splitWorkspace` drops them), and an
+   *  unavailable placeholder is an entry like any other — it is still an open tab. Sync. */
+  openProjectCount(): number | undefined {
+    return this.index ? countOpenProjects(this.index.entries) : undefined
+  }
+
+  /** Every project in the loaded index as a `nodeterm://open` link may name it (main/open-link.ts):
+   *  id, name, folder, closed, and the two kinds a link never offers (SSH, handed to a hosted team).
+   *  Undefined before the index is loaded. Sync, like `localCwdForProject`. */
+  linkProjectEntries():
+    | { id: string; name: string; cwd?: string; closed?: boolean; ssh?: boolean; handedOff?: boolean }[]
+    | undefined {
+    if (!this.index) return undefined
+    return this.index.entries.map((e) => ({
+      id: e.id,
+      name: e.name,
+      ...(e.cwd ? { cwd: e.cwd } : {}),
+      ...(e.closed ? { closed: true } : {}),
+      ...(e.ssh ? { ssh: true } : {}),
+      ...(e.handedOffTo ? { handedOff: true } : {})
+    }))
+  }
+
   /** The local folder cwd of a project by id (index lookup), or undefined for ssh/inline/unknown
-   *  projects. Sync (reads the in-memory index): the board-log router's local-vs-unsupported call. */
+   *  projects. Sync (reads the in-memory index). Where the project's terminals RUN — which is
+   *  also a relay seat's folder jail. Not where nodeterm may write its own files: see
+   *  `sideFilesFolderForProject` and `boardLogRootForProject`. */
   localCwdForProject(projectId: string): string | undefined {
     return this.index?.entries.find((e) => e.id === projectId && e.cwd)?.cwd
+  }
+
+  /**
+   * The folder whose `.nodeterm/` may hold this project's side files (canvas images), or undefined
+   * — the caller's app-data fallback. A folder-data-ref has a cwd and still answers undefined: the
+   * whole point of keeping its canvas in app data is that nothing is written into the folder
+   * (issue #1145).
+   */
+  sideFilesFolderForProject(projectId: string): string | undefined {
+    const e = this.index?.entries.find((x) => x.id === projectId)
+    return e ? folderFileCwd(e) : undefined
+  }
+
+  /**
+   * Where a project's whiteboards live (core/whiteboards.ts), without the app folder every location
+   * falls back to. A folder ref writes `<cwd>/.nodeterm/whiteboards/` and reads, after it, what it
+   * drew while its canvas was kept in app data. A folder-data-ref writes the same layout under its
+   * app-data root and only READS its folder, where the boards drawn before the move still are
+   * (issue #1145: nothing is written into the folder). Not the canvas images' answer
+   * (`sideFilesFolderForProject`): the app's shared image folder is keyed by file name, while a board
+   * is keyed by node id, which two folders holding the same committed canvas share — in one shared
+   * folder, two such projects in app data would read and overwrite each other's boards. SSH and
+   * cwd-less projects answer `{}`: the app folder alone.
+   */
+  whiteboardLocationForProject(projectId: string): Omit<WhiteboardLocation, 'userDataDir'> {
+    const e = this.index?.entries.find((x) => x.id === projectId)
+    if (!e || e.ssh) return {}
+    const appData = isInlineProjectFileId(e.id) ? appDataProjectRoot(e.id) : undefined
+    if (isFolderDataRef(e)) return appData ? { projectCwd: appData, createRoot: true, readOnlyRoot: e.cwd } : {}
+    const cwd = folderFileCwd(e)
+    if (!cwd) return {}
+    return appData ? { projectCwd: cwd, readOnlyRoot: appData } : { projectCwd: cwd }
+  }
+
+  /**
+   * The root a project's board log lives under (`<root>/.nodeterm/board-log.jsonl`), or undefined
+   * when it has none (ssh — routed separately — and cwd-less canvases). A folder ref's is its
+   * folder, beside project.json; a folder-data-ref's is a per-project directory in userData, so the
+   * log — and the cookie trace that reads it — keeps working without touching the folder.
+   */
+  boardLogRootForProject(projectId: string): string | undefined {
+    const e = this.index?.entries.find((x) => x.id === projectId)
+    return e ? settingsRootFor(e) : undefined
   }
 
   /** Minimal per-project target info for the setup/archive runner (project-setup-runner-local.ts's
@@ -1789,20 +2340,24 @@ export class WorkspaceStore {
    * cwds portable (`./sub`), and this resolves them against the project root exactly as
    * `fileToProject` / `persistedCanvases` do. For callers that hand the cwd to a resolver keyed on
    * the absolute path (the phone Chat verbs' transcript read). `getNode` keeps the stored form so
-   * its existing callers are unchanged.
+   * its existing callers are unchanged. An SSH project's node comes back ROUTED (its host, its
+   * remote cwd — `routeSshProjectNode`, issue #1186), since its cache holds the neutral shared form.
    */
   getNodeResolved(nodeId: string): CanvasNodeState | undefined {
     const hit = this.findNode(nodeId)
     if (!hit) return undefined
+    if (hit.ssh) return routeSshProjectNode(hit.node, hit.ssh)
     return hit.root ? resolveNodes([hit.node], hit.root)[0] : hit.node
   }
 
-  private findNode(nodeId: string): { node: CanvasNodeState; root?: string } | undefined {
+  private findNode(
+    nodeId: string
+  ): { node: CanvasNodeState; root?: string; ssh?: Project['ssh'] } | undefined {
     for (const e of this.index?.entries ?? []) {
       let nodes: CanvasNodeState[] | undefined
       if (e.project) nodes = e.project.nodes
       else if (e.cache) nodes = e.cache.nodes
-      else if (e.cwd) {
+      else if (folderFileCwd(e) && e.cwd) {
         const raw = this.lastWritten.get(projectFilePath(e.cwd))
         if (raw) {
           try {
@@ -1814,9 +2369,34 @@ export class WorkspaceStore {
       }
       const node = nodes?.find((n) => n.id === nodeId)
       // Only a local ref's nodes come off the shared file in portable form.
-      if (node) return { node, root: !e.project && !e.cache && e.cwd ? e.cwd : undefined }
+      if (node)
+        return {
+          node,
+          root: !e.project && !e.cache && folderFileCwd(e) ? e.cwd : undefined,
+          ...(!e.project && e.cache && e.ssh ? { ssh: e.ssh } : {})
+        }
     }
     return undefined
+  }
+
+  /**
+   * Every project that holds this node id, with the node as THAT project recorded it and the
+   * project's SSH server when it is an SSH project — the relay host's attach decides where a
+   * phone-opened session runs from this (core `relay-attach-plan.ts`), never from the phone's words.
+   * All of them, never the first: node ids travel in git-shared project files, so the same canvas
+   * opened in a local folder and over SSH holds the same ids. Local-ref cwds come back resolved.
+   */
+  relayNodePlacements(
+    nodeId: string
+  ): Array<{ projectId: string; projectServer?: SshConnection; node: CanvasNodeState }> {
+    const out: Array<{ projectId: string; projectServer?: SshConnection; node: CanvasNodeState }> = []
+    for (const c of this.persistedCanvases()) {
+      const node = c.nodes.find((n) => n.id === nodeId)
+      if (!node) continue
+      const server = this.index?.entries.find((e) => e.id === c.id)?.ssh?.server
+      out.push({ projectId: c.id, ...(server ? { projectServer: server } : {}), node })
+    }
+    return out
   }
 
   /**
@@ -1874,7 +2454,7 @@ export class WorkspaceStore {
         e.cache,
         e.cache?.nodes,
         e.cwd,
-        e.cwd ? this.lastWritten.get(projectFilePath(e.cwd)) : undefined
+        folderFileCwd(e) && e.cwd ? this.lastWritten.get(projectFilePath(e.cwd)) : undefined
       )
     }
     return out
@@ -1891,6 +2471,8 @@ export class WorkspaceStore {
    * the entry by its identity TTL alone. Same three-entry-kind scan as `findNode`.
    * Consequence: ONE permanently unavailable local ref or one never-cached SSH project turns
    * existence pruning off for EVERY project, leaving only the 30-day identity TTL.
+   * An index rebuilt from nothing is an answer here: a wrongly pruned identity costs one hook event
+   * to restore.
    * Parses through `parsedLastWritten`, so a mirror flush re-parses no unchanged project.json.
    */
   knownNodeIds(): Set<string> | undefined {
@@ -1900,7 +2482,7 @@ export class WorkspaceStore {
       let nodes: CanvasNodeState[] | undefined
       if (e.project) nodes = e.project.nodes
       else if (e.cache) nodes = e.cache.nodes
-      else if (e.cwd) {
+      else if (folderFileCwd(e) && e.cwd) {
         try {
           nodes = this.parsedLastWritten(projectFilePath(e.cwd))?.nodes
         } catch {
@@ -1950,11 +2532,13 @@ export class WorkspaceStore {
       } else if (e.cache) {
         out.push({
           id: e.id,
-          nodes: e.cache.nodes,
+          // Routed exactly as `fileToProject` routes them (issue #1186): the cache is the shared
+          // file's neutral form, and callers decide where a node runs from what this returns.
+          nodes: routeSshProjectNodes(e.cache.nodes, e.ssh),
           bridges: sanitizeLinks(e.cache.bridges),
           ropes: sanitizeLinks(e.cache.ropes)
         })
-      } else if (e.cwd) {
+      } else if (folderFileCwd(e) && e.cwd) {
         const raw = this.lastWritten.get(projectFilePath(e.cwd))
         if (!raw) continue
         try {
@@ -1975,6 +2559,22 @@ export class WorkspaceStore {
       }
     }
     return out
+  }
+
+  /**
+   * Does THIS machine hold an undelivered launch (`pendingLaunch`) for `nodeId` in `projectId`?
+   * Read from the entry's machine-local exec overlay (`localExec`, where every ref kind keeps it),
+   * with the entry's own node copy as a fallback. Same id semantics as `persistedCanvases`. Agent
+   * messaging asks it to tell a node that has not STARTED yet from one whose pane is unproven.
+   */
+  heldLaunch(projectId: string, nodeId: string): boolean {
+    for (const e of this.index?.entries ?? []) {
+      if ((e.project ? e.project.id : e.id) !== projectId) continue
+      if (e.localExec?.[nodeId]?.pendingLaunch) return true
+      const nodes = e.project?.nodes ?? e.cache?.nodes ?? []
+      return nodes.some((n) => n.id === nodeId && !!n.pendingLaunch)
+    }
+    return false
   }
 
   /**
@@ -2024,7 +2624,7 @@ export class WorkspaceStore {
       if (e.id !== projectId) continue
       const ack = e.capabilityAck ? { capabilityAck: e.capabilityAck } : {}
       if (e.cache) return { ...readProjectCapabilities(e.cache), ...ack }
-      if (e.cwd) {
+      if (folderFileCwd(e) && e.cwd) {
         const raw = this.lastWritten.get(projectFilePath(e.cwd))
         if (!raw) return { ...ack } // file never read this run: no flag known, so nothing grants
         try {
@@ -2043,7 +2643,7 @@ export class WorkspaceStore {
       let nodes: CanvasNodeState[] | undefined
       if (e.project) nodes = e.project.nodes
       else if (e.cache) nodes = e.cache.nodes
-      else if (e.cwd) {
+      else if (folderFileCwd(e) && e.cwd) {
         const raw = this.lastWritten.get(projectFilePath(e.cwd))
         if (raw) {
           try {
@@ -2122,7 +2722,12 @@ export class WorkspaceStore {
     now: Date,
     accountColor?: string
   ): Promise<boolean> {
-    const e = this.index?.entries.find((x) => x.id === projectId && x.cwd)
+    const data = this.index?.entries.find((x) => x.id === projectId && isFolderDataRef(x))
+    if (data) {
+      return (await this.transformDataFile(data, (raw) => appendProjectNode(raw, input, now, accountColor)))
+        ?.written ?? false
+    }
+    const e = this.index?.entries.find((x) => x.id === projectId && folderFileCwd(x))
     if (!e?.cwd) return false
     const file = projectFilePath(e.cwd)
     let raw: string
@@ -2151,6 +2756,7 @@ export class WorkspaceStore {
           cwd: e.cwd,
           closed: e.closed,
           closedAt: e.closedAt,
+          handedOffTo: e.handedOffTo,
           viewport: e.viewport,
           defaultAccountId: e.defaultAccountId,
           breadcrumbs: e.breadcrumbs,
@@ -2184,7 +2790,14 @@ export class WorkspaceStore {
     for (const e of this.index?.entries ?? []) {
       // Local ref projects only, like appendRemoteNode: an ssh ref's file lives on another
       // machine (and a relay `pty.attach` only ever reaches THIS machine's tmux anyway).
-      if (!e.cwd || e.ssh) continue
+      if (isFolderDataRef(e)) {
+        if (!e.project?.nodes.some((n) => n.id === nodeId)) continue
+        const done = await this.transformDataFile(e, (raw) => removeProjectNode(raw, nodeId, now))
+        if (done?.written) return true
+        if (!done) return false
+        continue
+      }
+      if (!folderFileCwd(e) || !e.cwd || e.ssh) continue
       const file = projectFilePath(e.cwd)
       let raw: string
       try {
@@ -2210,6 +2823,7 @@ export class WorkspaceStore {
             cwd: e.cwd,
             closed: e.closed,
             closedAt: e.closedAt,
+            handedOffTo: e.handedOffTo,
             viewport: e.viewport,
             defaultAccountId: e.defaultAccountId,
             breadcrumbs: e.breadcrumbs,
@@ -2359,6 +2973,10 @@ export class WorkspaceStore {
     if (!e) return null
 
     if (e.ssh && e.cache) {
+      // Handed to a hosted team: the server core is the only writer of this file now. Refused
+      // BEFORE the transform, so the local cache never diverges and the renderer is never told
+      // about a change that will not land.
+      if (e.handedOffTo) return null
       const updated = transform(serializeProjectFile(e.cache))
       if (updated === null) return { file: e.cache, written: false }
       let parsed: ProjectFileV1
@@ -2382,7 +3000,8 @@ export class WorkspaceStore {
       return { file: parsed, written: true }
     }
 
-    if (!e.cwd) return null
+    if (isFolderDataRef(e)) return this.transformDataFile(e, transform)
+    if (!folderFileCwd(e) || !e.cwd) return null
     const file = projectFilePath(e.cwd)
     let raw: string
     try {
@@ -2419,6 +3038,56 @@ export class WorkspaceStore {
     return { file: parsed, written: true }
   }
 
+  /**
+   * The phone writers' leg for a FOLDER-DATA-REF (issue #1145): the same read-transform-write the
+   * folder leg does on `<cwd>/.nodeterm/project.json`, on the project's data file instead — so a
+   * session registered or ended from the phone, or a board move, lands in app data and never
+   * recreates the folder file. Three differences, each because this file is the inline kind:
+   *  - the write goes through `writeDataFile`, under its rev rule (a second instance may share it);
+   *  - node cwds are absolute here, so a portable one the transform produced (the append copies a
+   *    sibling's, or defaults to '.') is resolved against the project's folder before it lands;
+   *  - the index `project` cache is put in step, since the sync readers consult it first.
+   * Null when the entry is not this kind or the file could not be written.
+   */
+  private async transformDataFile(
+    e: IndexEntryV3,
+    transform: (raw: string) => string | null
+  ): Promise<{ file: ProjectFileV1; written: boolean } | null> {
+    if (!isFolderDataRef(e) || !e.cwd || !isInlineProjectFileId(e.id)) return null
+    const read = await this.readDataFile(e.id, false)
+    if (!read) return null
+    const updated = transform(read.raw)
+    if (updated === null) return { file: read.file, written: false }
+    let parsed: ProjectFileV1
+    try {
+      parsed = JSON.parse(updated) as ProjectFileV1
+    } catch {
+      return { file: read.file, written: false }
+    }
+    const candidate = { ...parsed, nodes: resolveNodes(parsed.nodes, e.cwd) }
+    const landed = await this.writeDataFile(e.id, candidate)
+    if (landed !== 'written' && landed !== 'unchanged') return null
+    const file = this.parsedLastWritten(inlineFilePath(e.id)) ?? candidate
+    const project = fileToProject(file, {
+      id: e.id,
+      closed: e.closed,
+      closedAt: e.closedAt,
+      handedOffTo: e.handedOffTo,
+      viewport: e.viewport,
+      defaultAccountId: e.defaultAccountId,
+      breadcrumbs: e.breadcrumbs,
+      closedSessions: e.closedSessions,
+      layoutViewports: e.layoutViewports,
+      capabilityAck: e.capabilityAck,
+      localExec: e.localExec
+    })
+    e.project = project
+    // The data file is the record and wins at load, so a cache write that fails costs nothing lasting.
+    await this.writeIndexNow().catch(() => {})
+    platform().broadcast(IPC.workspaceExternalChange, { ...project, cwd: e.cwd, storeInAppData: true })
+    return { file, written: true }
+  }
+
   /** Tell the renderer about a project file THIS store just rewrote outside of `save()`. Shared by
    *  the kanban verbs; the same payload `appendRemoteNode`/`removeRemoteNode` build by hand. */
   private announceProjectFile(e: IndexEntryV3, file: ProjectFileV1): void {
@@ -2431,6 +3100,7 @@ export class WorkspaceStore {
           ssh: e.ssh,
           closed: e.closed,
           closedAt: e.closedAt,
+          handedOffTo: e.handedOffTo,
           viewport: e.viewport,
           defaultAccountId: e.defaultAccountId,
           breadcrumbs: e.breadcrumbs,
@@ -2451,6 +3121,9 @@ export class WorkspaceStore {
    * session — the canvas node is gone on both machines while the tmux session keeps running.
    */
   private async mirrorSshCache(e: IndexEntryV3): Promise<void> {
+    // Handed to a hosted team: the server core is the only writer now. Together with
+    // `reconcileSsh`'s guard this covers every `remoteIO.write`, whatever the caller checked.
+    if (e.handedOffTo) return
     if (!e.ssh || !e.cache || !this.remoteIO) return
     const rescued = await this.rescueRemoteNodes(e)
     // AFTER the rescue: it replaces e.cache with the merged copy, which is what must land.
@@ -2498,7 +3171,7 @@ export class WorkspaceStore {
     }
     this.revs.set(e.id, e.cache.rev)
     return fileToProject(e.cache, {
-      id: e.id, ssh: e.ssh, closed: e.closed, closedAt: e.closedAt,
+      id: e.id, ssh: e.ssh, closed: e.closed, closedAt: e.closedAt, handedOffTo: e.handedOffTo,
       viewport: e.viewport, defaultAccountId: e.defaultAccountId, breadcrumbs: e.breadcrumbs,
       closedSessions: e.closedSessions, layoutViewports: e.layoutViewports,
       capabilityAck: e.capabilityAck, localExec: e.localExec
@@ -2577,6 +3250,7 @@ export class WorkspaceStore {
    * Returns the adopted project (for the caller to surface) or null when our cache stood/pushed.
    */
   private async reconcileSsh(e: IndexEntryV3, pushIfStanding = true): Promise<Project | null> {
+    if (e.handedOffTo) return null // handed to a hosted team: the server core is the only writer now
     if (!e.ssh || !this.remoteIO) return null
     const res = await this.remoteIO.read(e.id, e.ssh)
     if (res.status === 'error') {
@@ -2646,7 +3320,7 @@ export class WorkspaceStore {
       if (owed) this.unmirrored.add(e.id)
       else this.unmirrored.delete(e.id) // pure adopt: the server copy IS the truth now — nothing owed
       return fileToProject(adopted, {
-        id: e.id, ssh: e.ssh, closed: e.closed, closedAt: e.closedAt,
+        id: e.id, ssh: e.ssh, closed: e.closed, closedAt: e.closedAt, handedOffTo: e.handedOffTo,
         viewport: e.viewport, defaultAccountId: e.defaultAccountId, breadcrumbs: e.breadcrumbs,
         closedSessions: e.closedSessions, layoutViewports: e.layoutViewports,
         capabilityAck: e.capabilityAck, localExec: e.localExec
@@ -2662,7 +3336,7 @@ export class WorkspaceStore {
         this.revs.set(e.id, e.cache.rev)
         this.unmirrored.add(e.id) // the merged set must land on the server
         merged = fileToProject(e.cache, {
-          id: e.id, ssh: e.ssh, closed: e.closed, closedAt: e.closedAt,
+          id: e.id, ssh: e.ssh, closed: e.closed, closedAt: e.closedAt, handedOffTo: e.handedOffTo,
           viewport: e.viewport, defaultAccountId: e.defaultAccountId, breadcrumbs: e.breadcrumbs,
           closedSessions: e.closedSessions, layoutViewports: e.layoutViewports,
           capabilityAck: e.capabilityAck, localExec: e.localExec
@@ -2702,18 +3376,28 @@ function nodesMissingFrom(base: CanvasNodeState[], from: CanvasNodeState[]): Can
 }
 
 /** A labeled grey placeholder for a ref whose file can't be read right now. */
-function unavailableProject(e: { id: string; name: string; color: string; closed?: boolean; closedAt?: number; cwd?: string; ssh?: Project['ssh'] }): Project {
+function unavailableProject(e: {
+  id: string; name: string; color: string; closed?: boolean; closedAt?: number
+  handedOffTo?: HandedOffTo; cwd?: string; ssh?: Project['ssh']
+}): Project {
   return {
     id: e.id, name: e.name, color: e.color,
     viewport: { x: 0, y: 0, zoom: 1 }, nodes: [],
     ...(e.cwd ? { cwd: e.cwd } : {}), ...(e.ssh ? { ssh: e.ssh } : {}),
     ...(e.closed ? { closed: true } : {}),
     ...(e.closedAt ? { closedAt: e.closedAt } : {}),
+    // The placeholder is what the renderer saves back for this entry, so the guard must ride it:
+    // an unreachable handed-off project must stay handed off.
+    ...(e.handedOffTo ? { handedOffTo: e.handedOffTo } : {}),
     unavailable: true
   }
 }
 
-/** Normalize legacy on-disk shapes (v1 single canvas, v2 projects) into a v2-shaped workspace. */
+const isObjectEntry = (e: unknown): boolean => typeof e === 'object' && e !== null && !Array.isArray(e)
+
+/** Normalize legacy on-disk shapes (v1 single canvas, v2 projects) into a v2-shaped workspace.
+ *  Anything else answers `EMPTY_WORKSPACE` itself (by identity: `loadInner` reads that as "no index
+ *  this build recognises"). */
 function migrateLegacy(parsed: unknown): Workspace {
   const ws = parsed as Partial<Workspace> & Partial<WorkspaceV1>
   if (ws?.version === 2 && Array.isArray(ws.projects)) {

@@ -30,6 +30,7 @@ const row = (over: Partial<SessionMemoryRow> & { nodeId: string }): SessionMemor
   childrenMb: 0,
   childCount: 0,
   totalMb: 0,
+  largestMb: over.totalMb ?? 0,
   command: 'bash',
   ...over
 })
@@ -46,7 +47,16 @@ const row = (over: Partial<SessionMemoryRow> & { nodeId: string }): SessionMemor
  *   - `ghost` has no node anywhere — the actual orphan.
  */
 const ROWS: SessionMemoryRow[] = [
-  row({ nodeId: 't1', selfMb: 600, childrenMb: 300, childCount: 2, totalMb: 900, command: 'claude' }),
+  row({
+    nodeId: 't1',
+    selfMb: 600,
+    childrenMb: 300,
+    childCount: 2,
+    totalMb: 900,
+    largestMb: 600,
+    largestName: 'claude',
+    command: 'claude'
+  }),
   row({ nodeId: 't3', selfMb: 500, totalMb: 500, command: 'codex' }),
   row({ nodeId: 't2', selfMb: 120, totalMb: 120, command: 'bash' }),
   row({ nodeId: 'ghost', selfMb: 40, totalMb: 40, command: 'zsh' })
@@ -77,6 +87,8 @@ function mount(over: Partial<ReturnType<typeof useSessionMemory.getState>> = {})
     rows: ROWS,
     loadedScope: '',
     loading: false,
+    host: undefined,
+    app: undefined,
     refreshFull,
     startHostPoll,
     stopHostPoll,
@@ -124,6 +136,15 @@ afterEach(() => {
 })
 
 describe('SessionMemoryPanel', () => {
+  it('owns the wheel, so a plain wheel scrolls its list instead of zooming the canvas', () => {
+    // The panel is mounted inside `.flow-wrap`, whose capture-phase wheel listener (Canvas.tsx)
+    // zooms every plain wheel when Settings → "Scroll wheel zooms" is on, unless the target sits
+    // under `.nowheel`. Without the class, the row list could not be scrolled at all.
+    mount()
+    expect(host.querySelector('.sessmem-panel')?.closest('.nowheel')).not.toBeNull()
+    expect(host.querySelector('.sessmem-panel__rows')?.closest('.nowheel')).not.toBeNull()
+  })
+
   it('renders every row in the order core sorted them', () => {
     mount()
     // No re-sort here: core already sorted by total descending, and a second sort would let the
@@ -156,6 +177,38 @@ describe('SessionMemoryPanel', () => {
     mount()
     // 900 + 500 + 120 + 40 = 1560 MB. Summing `selfMb` instead would print 1.2 GB.
     expect(host.querySelector('.sessmem-panel__total')?.textContent).toBe('1.5 GB')
+  })
+
+  describe("the Windows session host's own cost", () => {
+    const HOST = { pid: 900, selfMb: 300, consoleMb: 40, consoleCount: 4, totalMb: 340 }
+    const line = (): Element | null => host.querySelector('.sessmem-host')
+
+    it('renders a non-killable line, adds to the total, and is not a session', () => {
+      mount({ host: HOST })
+      expect(line()?.textContent).toContain('nodeterm session host (4 consoles)')
+      expect(line()?.querySelector('button')).toBeNull()
+      // 1560 + 340 = 1900 MB.
+      expect(host.querySelector('.sessmem-panel__total')?.textContent).toBe('1.9 GB')
+      expect(host.querySelector('.sessmem-panel__count')?.textContent).toBe('4 sessions')
+      expect(rowsOf()).toHaveLength(4)
+    })
+
+    it('shows beside "no sessions" too — an idle host still costs memory', () => {
+      mount({ rows: [], host: { ...HOST, consoleCount: 1 } })
+      expect(text()).toContain('No sessions are running here.')
+      expect(line()?.textContent).toContain('(1 console)')
+    })
+
+    it('never renders unmeasured: absent, failed, or not yet measured', () => {
+      mount()
+      expect(line()).toBeNull()
+      act(() => root.unmount())
+      mount({ ok: false, host: HOST })
+      expect(line()).toBeNull()
+      act(() => root.unmount())
+      mount({ loadedScope: null, host: HOST })
+      expect(line()).toBeNull()
+    })
   })
 
   it("resolves a CLOSED project's session to its real title", () => {
@@ -213,13 +266,15 @@ describe('SessionMemoryPanel', () => {
     expect(onGoToNode).not.toHaveBeenCalled()
   })
 
-  it('names the extra processes as CHILD processes, not as MCP servers', () => {
+  it('splits a row into its largest process and the rest, so the two add up to the row', () => {
     mount()
-    // `childCount` counts every descendant of the pane — the agent CLI itself plus whatever it
-    // spawned — because `pane_pid` is the pane's SHELL. Calling them MCP servers would miscount
-    // (claude + 2 MCP servers reads as 3) and mislabel a plain `npm run dev`.
+    // The row's own number is the whole tree. The line under it used to print `childrenMb`, which
+    // is that same tree minus a few MB of shell, so "claude 1.7 GB" sat on top of "+14 child
+    // processes 1.7 GB" and read as two separate sizes (field report, 2026-11-04).
     const kids = rowsOf()[0].querySelector('.sessmem-row__kids')?.textContent ?? ''
-    expect(kids).toContain('2 child processes')
+    expect(kids).toContain('claude')
+    expect(kids).toContain('600.0 MB')
+    expect(kids).toContain('2 other processes')
     expect(kids).toContain('300.0 MB')
     expect(text()).not.toContain('MCP')
     // Only the row that has children gets the sub-line.
@@ -446,6 +501,124 @@ describe('SessionMemoryPanel', () => {
       mount()
       expect(pauseOf(0)).not.toBeNull()
       expect(pauseOf(1)).toBeNull()
+    })
+  })
+
+  describe('"nodeterm itself"', () => {
+    const APP = {
+      ok: true,
+      groups: [
+        { kind: 'gpu' as const, count: 1, mb: 1600, cpuSeconds: 3725 },
+        { kind: 'renderer' as const, count: 2, mb: 340 },
+        { kind: 'main' as const, count: 1 }
+      ]
+    }
+    const appBlock = (): HTMLElement | null => host.querySelector('.sessmem-app')
+
+    it('lists the app groups below the rows, OUT of the session total', () => {
+      mount({ app: { ...APP, totalMb: 2000 } })
+      const t = appBlock()?.textContent ?? ''
+      expect(t).toContain('nodeterm itself')
+      expect(t).toContain('GPU')
+      expect(t).toContain('1.6 GB')
+      expect(t).toContain('CPU 1h 02m')
+      expect(t).toContain('Renderers ×2')
+      // The main process was not measured: said so, never "0 B".
+      expect(t).toContain('not measured')
+      expect(t).not.toMatch(/\b0 B\b/)
+      // The header is still the sessions' 1.5 GB, not 1.5 + 2.0.
+      expect(host.querySelector('.sessmem-panel__total')?.textContent).toBe('1.5 GB')
+    })
+
+    it('a partial group set prints no app total rather than an understated one', () => {
+      mount({ app: APP })
+      expect(appBlock()?.querySelector('.sessmem-host__mb')?.textContent).toBe('—')
+    })
+
+    it('ok:false says it could not measure — never a zero', () => {
+      mount({ app: { ok: false, groups: [] } })
+      expect(appBlock()?.textContent).toMatch(/could not measure nodeterm/i)
+      expect(appBlock()?.textContent).not.toMatch(/\d/)
+    })
+
+    it('absent (Server Edition) draws nothing', () => {
+      mount()
+      expect(appBlock()).toBeNull()
+    })
+
+    it('never appears on an SSH scope, even with a stale group in the store', () => {
+      useProjects.setState({
+        projects: [project({ id: 'ssh1', name: 'Box', ssh: { server: { host: 'box', user: 'enes', port: 22 } as never, remoteCwd: '/srv' } })],
+        activeProjectId: 'ssh1'
+      })
+      mount({ loadedScope: 'enes@box', app: { ...APP, totalMb: 2000 } })
+      expect(appBlock()).toBeNull()
+    })
+
+    it('waits for this scope\'s answer like every other figure', () => {
+      mount({ loadedScope: null, app: { ...APP, totalMb: 2000 } })
+      expect(appBlock()).toBeNull()
+    })
+  })
+
+  it('says "1 other process" in the singular', () => {
+    mount({ rows: [row({ nodeId: 't1', childCount: 1, totalMb: 300, largestMb: 296, largestName: 'claude' })] })
+    expect(rowsOf()[0].querySelector('.sessmem-row__kids')?.textContent).toContain('1 other process ')
+  })
+
+  it('falls back to a generic label when the process table carried no name', () => {
+    mount({ rows: [row({ nodeId: 't1', childCount: 3, totalMb: 300, largestMb: 200 })] })
+    expect(rowsOf()[0].querySelector('.sessmem-row__kids')?.textContent).toContain('Largest process')
+  })
+
+  it('titles the row total as the whole tree, not the command printed beside it', () => {
+    mount()
+    expect(rowsOf()[0].querySelector('.sessmem-row__mb')?.getAttribute('title')).toContain('whole session')
+  })
+
+  it.each([
+    ['footprint', 'Activity Monitor'],
+    ['rss', 'resident memory'],
+    ['working-set', 'Task Manager']
+  ] as const)('names the measure the rows are in: %s', (metric, phrase) => {
+    mount({ metric })
+    expect(host.querySelector('.sessmem-panel__attrib')?.textContent).toContain(phrase)
+  })
+
+  it('claims no measure when the report named none', () => {
+    mount({ metric: undefined })
+    expect(host.querySelector('.sessmem-panel__attrib')?.textContent).not.toContain('process tree')
+  })
+
+  describe('when the numbers were measured', () => {
+    const when = (): string | null | undefined =>
+      host.querySelector('.sessmem-panel__when')?.textContent
+
+    it('says how old they are', () => {
+      mount({ measuredAt: Date.now() - 5 * 60_000 })
+      expect(when()).toBe('Measured 5m ago')
+    })
+
+    it('keeps counting while the panel stays open: nothing re-measures on its own', () => {
+      vi.useFakeTimers()
+      try {
+        mount({ measuredAt: Date.now() })
+        expect(when()).toBe('Measured just now')
+        act(() => vi.advanceTimersByTime(3 * 60_000))
+        expect(when()).toBe('Measured 3m ago')
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('says a new reading is on its way while the old rows are still on screen', () => {
+      mount({ measuredAt: Date.now() - 5 * 60_000, loading: true })
+      expect(when()).toBe('Measuring…')
+    })
+
+    it('stays silent before anything was measured', () => {
+      mount({ ok: false, rows: [], measuredAt: null })
+      expect(when()).toBeFalsy()
     })
   })
 })

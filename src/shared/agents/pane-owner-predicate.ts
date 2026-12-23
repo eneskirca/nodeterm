@@ -68,7 +68,12 @@ export const AGENT_BINARIES: Record<string, readonly string[]> = {
   gemini: ['gemini'],
   opencode: ['opencode'],
   grok: ['grok'],
-  antigravity: ['agy']
+  // `agy-bin` (issue #1373): on Linux `agy` is commonly a shell wrapper that ends in
+  // `exec …/agy-bin "$@"`, so after the exec the foreground group holds `agy-bin` and no `agy` at
+  // all. Reported from the field, not measured here — the name is Antigravity's own and collides
+  // with nothing a plain terminal runs, so admitting it widens the predicate by that one binary.
+  antigravity: ['agy', 'agy-bin'],
+  cursor: ['cursor-agent']
 }
 
 /**
@@ -219,7 +224,7 @@ export function binariesFor(
  *
  * The old gate asked a persisted field what the pane SHOULD be running. `agentId` is durable and
  * outlives the CLI, so a plain terminal whose claude exited weeks ago still read as an agent — and
- * `isShellCommand` is a SEVEN-NAME allowlist (zsh/bash/sh/fish/dash/ksh/tcsh), so `nu`, `pwsh`,
+ * `isShellCommand` was then a SEVEN-NAME allowlist (zsh/bash/sh/fish/dash/ksh/tcsh), so `nu`, `pwsh`,
  * `xonsh`, `ssh` and `python` all fell through its negation and were admitted as agents. Text
  * delivered to any of those EXECUTES, because sendText appends Enter.
  *

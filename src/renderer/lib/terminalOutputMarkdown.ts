@@ -1,5 +1,6 @@
 import { Marked } from 'marked'
 import DOMPurify from 'dompurify'
+import { stripTerminalControls } from './terminalControls'
 
 /**
  * Render a terminal's captured output (the ⌘M "markdown of output" view) to sanitized HTML.
@@ -46,10 +47,15 @@ const terminalMarked = new Marked({
   }
 })
 
-/** Strip trailing whitespace (and a CRLF capture's `\r` — explicit, though JS's /m `$` and marked's
- *  own CRLF normalization already cover it) from every line, then capture-pane's blank-line pad. */
+// The escape-sequence rule lives in a leaf module (the quote builder uses it without marked and
+// DOMPurify); re-exported here so this module's callers are unchanged.
+export { stripTerminalControls }
+
+/** Strip control sequences, then trailing whitespace (and a CRLF capture's `\r` — explicit, though
+ *  JS's /m `$` and marked's own CRLF normalization already cover it) from every line, then
+ *  capture-pane's blank-line pad. */
 function trimCapture(text: string): string {
-  return text.replace(/[ \t\r]+$/gm, '').replace(/\s+$/, '')
+  return stripTerminalControls(text).replace(/[ \t\r]+$/gm, '').replace(/\s+$/, '')
 }
 
 export function renderTerminalOutput(text: string): string {

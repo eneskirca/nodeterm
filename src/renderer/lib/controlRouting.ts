@@ -34,6 +34,7 @@ import {
   type StatusById
 } from './pendingLaunch'
 import { projectTravel } from './presenceTravel'
+import { geometryText, storedNodeGeometry, type NodeGeometry } from './nodeGeometry'
 import {
   projectCapabilityGrantedFor,
   type CapabilityAckMap
@@ -56,6 +57,14 @@ export interface StoredNode {
   agentId?: string
   /** The GitHub issue the session was started on — hostile until `formatIssueRef` says otherwise. */
   issueRef?: unknown
+  /** Persisted geometry (`CanvasNodeState`): an off-screen project's rows derive their place and
+   *  size from these (`storedNodeGeometry`). */
+  position?: { x: number; y: number }
+  size?: { width: number; height: number }
+  parentId?: string
+  collapsed?: boolean
+  /** Precomputed by the LIVE canvas (`liveNodeGeometry` — measured sizes); wins over the fields above. */
+  geometry?: NodeGeometry
 }
 
 /**
@@ -200,6 +209,15 @@ export function storedNodeListing(
   handovers: HandoverById = {}
 ) {
   const live = new Set(nodes.map((n) => n.id))
+  // Every row carries its geometry (issue #1288), so a script needs no flag to read it; the TEXT form
+  // shows it only behind `list --geometry on`. A row of the live canvas arrives with it measured; a
+  // stored row's is derived here from the persisted fields, parent chain included.
+  const placed = nodes.filter(
+    (n): n is StoredNode & { position: { x: number; y: number }; size: { width: number; height: number } } =>
+      !!n.position && !!n.size
+  )
+  const geometryOf = (n: StoredNode): NodeGeometry | undefined =>
+    n.geometry ?? (n.position && n.size ? storedNodeGeometry({ ...n, position: n.position, size: n.size }, placed) : undefined)
   const titleOf = (id: string): string => {
     const t = nodes.find((n) => n.id === id)?.title
     return t ? `${id} "${t}"` : id
@@ -219,8 +237,10 @@ export function storedNodeListing(
     const successFacts = (d: string) =>
       successDepFacts(d, statuses, live, outcomes, handovers)
     const successState = successHold ? successWaitStatus(successHold, successFacts, now) : undefined
+    // Every agent row names its state: an unlabelled row used to mean idle, waiting on a person, or
+    // not an agent at all, so an orchestrator read a station stuck on a permission prompt as finished.
     const launchState = controlLaunchState(!!n.pendingLaunch, deliveries[n.id] ?? ((n.pendingLaunch as { manualOnly?: boolean } | undefined)?.manualOnly ? { kind: 'failed', attempts: 1, at: 0 } : undefined), status, prExpired, successState) ??
-      (n.agentId && !status?.state ? 'unconfirmed' as const : undefined)
+      (n.agentId ? agentRowState(status?.state) : undefined)
     // A session started on an issue is told so on its OWN row, so `list` is enough for an agent to
     // learn it is bound (and which card to move). Only a reference `formatIssueRef` vouches for.
     const issue = formatIssueRef(n.issueRef)
@@ -250,8 +270,10 @@ export function storedNodeListing(
           handovers
         )
       : []
+    const geometry = geometryOf(n)
     return {
       id: n.id, kind: n.kind ?? 'terminal', title: n.title ?? '',
+      ...(geometry ?? {}),
       ...(issue ? { issue } : {}),
       ...(status?.lastTurnError ? { lastTurnErrored: true } : {}),
       ...(status?.lastTurnInterrupted && !status.lastTurnError ? { lastTurnInterrupted: true } : {}),
@@ -275,7 +297,16 @@ export function storedNodeListing(
   })
 }
 
+/** An agent row with no launch or drop to report: its live state, in the canvas badge's words. */
+function agentRowState(state: string | undefined): 'idle' | 'needs-you' | 'unconfirmed' {
+  if (state === 'done') return 'idle'
+  if (state === 'waiting' || state === 'blocked') return 'needs-you'
+  return 'unconfirmed'
+}
+
 const launchLabels = {
+  idle: 'IDLE',
+  'needs-you': 'NEEDS YOU',
   queued: 'QUEUED',
   failed: 'LAUNCH FAILED',
   stalled: 'QUEUED (terminal not ready)',
@@ -290,8 +321,24 @@ const launchLabels = {
   'blocked-failure': 'BLOCKED BY FAILURE (will not start on its own; run it with `run`)'
 } as const
 
-export function controlListingText(rows: ReturnType<typeof storedNodeListing>): string {
+/** The `--geometry on` suffix of one row (`storedNodeListing` spreads the geometry flat), or '' for a
+ *  row that has none. */
+function rowGeometryText(n: ReturnType<typeof storedNodeListing>[number]): string {
+  const g = n as Partial<NodeGeometry>
+  if (typeof g.x !== 'number' || typeof g.y !== 'number' || typeof g.width !== 'number' || typeof g.height !== 'number') {
+    return ''
+  }
+  return geometryText({ x: g.x, y: g.y, width: g.width, height: g.height, parent: g.parent ?? null, collapsed: g.collapsed, expandedHeight: g.expandedHeight })
+}
+
+/** `list`'s text answer. `geometry` (`list --geometry on`) adds each node's place and size; off by
+ *  default so the line an agent reads most stays short. */
+export function controlListingText(
+  rows: ReturnType<typeof storedNodeListing>,
+  opts: { geometry?: boolean } = {}
+): string {
   return rows.map((n) => `${n.id} [${n.kind}] ${n.title}` +
+    (opts.geometry ? rowGeometryText(n) : '') +
     (n.issue ? ` — issue ${n.issue}` : '') +
     (n.launchState ? ` — ${launchLabels[n.launchState]}` : '') +
     (n.prWait ? ` — waits on ${n.prWait}` : '') +

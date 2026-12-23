@@ -1,4 +1,5 @@
 import { subagentReplay } from '../core/subagent-replay'
+import { registerAgentStatusSnapshotIpc } from '../core/agent-status-snapshot'
 import fs from 'fs'
 import { readAgentSessionName } from '../core/agent-session-name'
 import { startSessionNameSweep, displayNodeTitle } from '../core/session-name-sweep'
@@ -10,7 +11,7 @@ import { ServerPlatform } from './platform-server'
 import { Auth } from './auth'
 import { createHttpHandler } from './http'
 import { attachWsServer } from './ws'
-import { describeTrustedNets } from './proxy-trust'
+import { authBootMessages } from './auth-boot-messages'
 import type { ServerConfig } from './config'
 
 import { initPlatform } from '../core/platform'
@@ -50,8 +51,9 @@ import { installLogSink } from '../core/log-sink'
 import { registerLogHandlers } from '../core/log-handlers'
 import os from 'os'
 import { hookServer } from '../core/agents/hook-server'
+import { wireClaudePaneOrigin } from '../core/agents/claude-pane-origin'
 import { serverEditionControlHandler } from './control-unsupported'
-import { initServerCanvasControl, type ServerCanvasControl } from './canvas-control'
+import { initServerCanvasControl, serverCanvasShimPath, type ServerCanvasControl } from './canvas-control'
 import { registerStationNoticeIpc } from '../core/agents/station-notice'
 import { registerStationOutcomeIpc } from '../core/station-outcome-store'
 import { registerStationHandoverIpc } from '../core/station-handover'
@@ -66,14 +68,21 @@ import {
 } from '../core/agents/pending-approvals'
 import { answerHeldPermission } from '../core/agents/permission-decision'
 import type { AnswerPermissionPayload } from '../shared/agents/permission-answer'
-import { installManagedAgentHooks } from '../core/agents/hooks'
-import { installHooksIntoLocalAccounts } from '../core/claude-accounts-service'
+import {
+  createIntegrationLifecycle,
+  detectExistingIntegrations,
+  registerIntegrationLifecycle,
+  resolveIntegrationConsentAtBoot
+} from '../core/agent-integrations'
+import { registerIntegrationIpc } from '../core/agent-integrations-ipc'
+import { contextLinkShimPath } from '../core/context-link'
 import {
   initAgentStatusMirror,
   flush as flushAgentStatusMirror,
   recordAgentEvent,
   ackDone,
   setMirrorSettingsProvider,
+  mirrorClaudeSessionIdFlag,
   setMirrorLiveNodesProvider,
   setMirrorServerProvider,
   onInboxActionable,
@@ -85,7 +94,8 @@ import {
   setNodeHibernated,
   seedNodeIdentities,
   sessionNameSweepEntries,
-  nodeSessionName
+  nodeSessionName,
+  nodesForAgentSession
 } from '../core/agent-status-mirror'
 import { mirrorCustomAgents } from '../core/mirror-custom-agents'
 import { createPushNotify, createLiveUpdatePush } from '../core/push-notify'
@@ -97,7 +107,9 @@ import { createMemoryPressureMonitor } from '../core/memory-pressure'
 import { createPtyPressureMonitor } from '../core/pty-pressure'
 import { claudeCliCaps, type ClaudeCliCaps } from '../core/claude-cli'
 import { codexCliCaps } from '../core/codex-cli'
+import { codexIdentityCaps } from '../core/codex-identity-caps'
 import type { CodexCliCaps } from '../shared/types'
+import { UNKNOWN_CODEX_CLI_CAPS } from '../shared/types'
 import { claudeConfigDirFor, registerClaudeAccountsSource } from '../core/claude-config-dir'
 import { presenceHub } from '../core/presence/hub'
 import { initCanvasSync, publishCanvasMutation, setReflectedListener } from '../core/canvas-sync'
@@ -117,6 +129,12 @@ import { isPremium, getStoredEntitlement } from '../core/license'
 import { getDeviceId } from '../core/device-id'
 import { createHostedService } from '../core/relay/hosted-service'
 import { startTeamAdmin } from '../core/relay/team-admin'
+import { runResume } from '../core/relay/team-resume'
+import { launchHeadless } from '../core/headless-launch'
+import { HEADLESS_COLS, HEADLESS_ROWS, localNodePtyOptions } from '../shared/node-pty-options'
+import { assembleResumeCommand } from '../shared/agents/launch'
+import { gatePermissionMode, type AgentId, type BuiltinAgentId } from '../shared/agents/config'
+import { removeRetiredLiveLinkData } from '../core/retired-data-cleanup'
 
 // Same env-override + default as src/core/check.ts / license.ts / src/main/telemetry.ts — each
 // shell derives it locally rather than sharing an import (src/server must not import src/main).
@@ -205,15 +223,13 @@ export async function startServer(
 
   const auth = new Auth(config.dataDir)
   if (config.passwordSeed && !auth.isConfigured()) auth.setPassword(config.passwordSeed)
-  if (config.trustProxy) {
-    // Loud on purpose: this line is the operator's one chance to notice a trust
-    // misconfiguration (wrong header name, or nets wider than the proxy's own subnet).
-    console.log(
-      `⚠️  Proxy header trust ENABLED: requests from [${describeTrustedNets(config.trustProxy.nets)}] ` +
-        `carrying a non-empty "${config.trustProxy.header}" header are authenticated WITHOUT a ` +
-        `password. Ensure ONLY your SSO reverse proxy can reach this server from those networks, ` +
-        `and that it strips/overwrites this header on client requests.`
-    )
+  // Loud on purpose: these lines are the operator's one chance to notice a sign-in
+  // misconfiguration (header trust refused for want of a secret, nets wider than the proxy's own
+  // subnet, a short seeded password). See auth-boot-messages.ts.
+  {
+    const { errors, notices } = authBootMessages(config)
+    for (const line of errors) console.error(line)
+    for (const line of notices) console.log(line)
   }
   if (!config.headless && !auth.isConfigured()) {
     // No password set yet: print the one-time setup URL so the operator can bootstrap.
@@ -247,6 +263,20 @@ export async function startServer(
     }
   } catch (error) {
     console.warn('[model-gateway] could not migrate the legacy API key to secret storage', error)
+  }
+  // Agent-integration consent (issue #744): grandfather an install from before this feature (our own
+  // hook scripts are on disk) as enabled, before any browser can load settings. Decided once per
+  // install: a first boot without evidence is marked fresh and never grandfathered later (#1149).
+  if (config.installHooks !== false) {
+    try {
+      const grandfathered = resolveIntegrationConsentAtBoot(
+        settingsStore.get(),
+        detectExistingIntegrations(config.dataDir)
+      )
+      if (grandfathered) await settingsStore.save(grandfathered)
+    } catch (error) {
+      console.warn('[integrations] could not record the grandfathered consent', error)
+    }
   }
   settingsStore.registerIpc()
   // Gateway discovery/credential IPC. NO env snapshot on the server: every registered handler
@@ -336,7 +366,8 @@ export async function startServer(
     getSettings: () => settingsStore.get(),
     onSettingsChange: (cb) => settingsStore.onChange(cb),
     downloadTickets,
-    localProjectCwd: (projectId: string) => workspaceStore.localCwdForProject(projectId)
+    localProjectCwd: (projectId: string) => workspaceStore.sideFilesFolderForProject(projectId),
+    whiteboardLocation: (projectId: string) => workspaceStore.whiteboardLocationForProject(projectId)
   })
   // Project setup/archive runner — same construction as src/main/index.ts, and the SAME
   // `registerProjectSetupHandlers` trust boundary (project-setup-handlers.ts): it derives rootPath/
@@ -374,6 +405,10 @@ export async function startServer(
   // on the desktop it would also reach relay peers. A headless server with nobody attached simply
   // gets no answer, the prompt expires, and the shared value stays unused: fail closed on the
   // grant, fail open on the spawn.
+  // A node owned by an SSH project is never spawned on THIS machine (issue #1186). This shell has
+  // no SSH-project manager, so such a node cannot run anywhere here — refusing is the honest answer,
+  // the same one the desktop gives while that project's ControlMaster is down.
+  ptyManager.setSshProjectCheck((projectId) => workspaceStore.sshProjectIds().includes(projectId))
   ptyManager.setProjectSpawnOverrides(
     makeProjectSpawnOverrides({
       readSettings: (projectId) => workspaceStore.readProjectSettings(projectId),
@@ -400,7 +435,7 @@ export async function startServer(
   // an SSH-ref project answers `{ entries: [], unsupported: true }` (v1: no remote board log here).
   const boardLog = registerBoardLogHandlers(platform, {
     route: (projectId: string): BoardLogRoute => {
-      const cwd = workspaceStore.localCwdForProject(projectId)
+      const cwd = workspaceStore.boardLogRootForProject(projectId)
       return cwd ? { kind: 'local', cwd } : { kind: 'unsupported' }
     }
   })
@@ -484,6 +519,9 @@ export async function startServer(
     return {
       claudePermissionMode: s.claudePermissionMode,
       autoSupported: localClaudeCaps?.autoPermissionMode === true,
+      // A phone starting a Claude session here may then mint `--session-id` and register the node
+      // with it (MirrorSettings.claudeSessionIdFlag). Unprobed / older CLI ⇒ absent ⇒ bare command.
+      ...mirrorClaudeSessionIdFlag(localClaudeCaps?.sessionIdFlag),
       ...(localCodexCaps?.approvalValues
         ? { codexApprovalValues: localCodexCaps.approvalValues }
         : {}), // unprobed ⇒ absent ⇒ the reader uses the baseline vocabulary
@@ -515,8 +553,27 @@ export async function startServer(
   // rather than an unknown channel when canvas control is off.
   registerStationOutcomeIpc(platform, () => canvasControl?.stationOutcomes ?? null)
   registerStationHandoverIpc(platform, () => canvasControl?.stationHandovers ?? null)
-  const { contextTail, geminiContextTail, codexContextTail } = wireAgentStatus(platform, {
+  const {
+    contextTail,
+    geminiContextTail,
+    codexContextTail,
+    cursorContextTail,
+    antigravityContextTail
+  } = wireAgentStatus(platform, {
     onEvent: (event) => canvasControl?.onAgentEvent(event)
+  })
+  // Cursor NEEDS YOU, same seam as the desktop (core/agents/cursor-approval.ts).
+  hookServer.setPaneReader((nodeId) => ptyManager.captureSession(nodeId))
+  // Which claude may speak for a node (#1112, #1153): the pane tty from THIS shell's PtyManager.
+  // Same call as the desktop's (hook-verified-parity.test.ts).
+  wireClaudePaneOrigin({
+    hooks: hookServer,
+    paneOwner: (nodeId) => ptyManager.paneOwner(nodeId),
+    // No SSH-project manager here: such a node's pane is on another machine, never readable.
+    cannotRead: (nodeId) => !!workspaceStore.sshProjectIdForNode(nodeId),
+    on: (channel, cb) => platform.on(channel, cb),
+    destroyChannel: IPC.ptyDestroy,
+    recycleChannel: IPC.ptyRecycle
   })
   // The ⌘M chat view + the find-bar's transcript index. Registered HERE rather than with the rest
   // of the handlers because the hook-fed path authority is the tail created just above. No remote
@@ -550,6 +607,10 @@ export async function startServer(
           return codexContextTail
         case 'gemini':
           return geminiContextTail
+        case 'cursor':
+          return cursorContextTail
+        case 'antigravity':
+          return antigravityContextTail
         default:
           return undefined
       }
@@ -588,6 +649,8 @@ export async function startServer(
   // inbox event(s) + re-sends an 'end' live-update so the paired phone dismisses its lingering DONE
   // Live Activity. Fire-and-forget; no-op with no unresolved done.
   platform.handle(IPC.agentSubagentSnapshot, () => subagentReplay.snapshot())
+  // The host's per-node agent states off the mirror, for a relay tab that joins late (parity with desktop).
+  registerAgentStatusSnapshotIpc(platform)
   platform.handle(IPC.agentAckDone, (nodeId: string) => {
     ackDone(nodeId)
   })
@@ -665,21 +728,23 @@ export async function startServer(
     mobilePushEnabled: () => settingsStore.get().mobilePushEnabled !== false,
     mobileLiveActivities: () => settingsStore.get().mobileLiveActivities !== false
   })
-  // `installHooks: false` (tests) skips the merge into the user's real ~/.claude et al —
-  // the hook it would write points into `dataDir`, which a test then deletes.
-  if (config.installHooks !== false) {
-    try {
-      // Fail-open: installManagedAgentHooks is itself best-effort, but a throw must never block boot.
-      installManagedAgentHooks()
-    } catch (e) {
-      console.warn('[nodeterm-server] managed hook install failed', e)
-    }
-    // Managed Claude accounts each carry their OWN settings.json (Claude Code resolves it relative
-    // to CLAUDE_CONFIG_DIR), so the hook has to be re-installed there as well or a managed account
-    // reports no agent status at all. Canvas-control adds its skill in its own opt-in initializer;
-    // this baseline hook pass stays unchanged when the feature flag is off.
-    installHooksIntoLocalAccounts(settingsStore.get().claudeAccounts ?? [])
-  }
+  // Agent-integration consent (issue #744) — the same lifecycle the desktop boots: hooks + skills
+  // only for the agents the user enabled, a declined one cleaned up, nothing for an undecided one.
+  // `installHooks: false` (tests) is a hard veto that outranks every choice: the hook it would write
+  // points into `dataDir`, which a test then deletes.
+  const integrations = createIntegrationLifecycle({
+    settings: () => settingsStore.get(),
+    userDataDir: () => config.dataDir,
+    shims: () => ({
+      canvas: config.canvasControl === true ? serverCanvasShimPath() : undefined,
+      context: contextLinkShimPath()
+    }),
+    veto: config.installHooks === false
+  })
+  registerIntegrationLifecycle(integrations)
+  integrations.reconcile()
+  settingsStore.onChange((s) => integrations.onSettingsChanged(s))
+  registerIntegrationIpc(integrations)
   const hookStartupWarning = await hookServer.startForApp()
   if (hookStartupWarning) console.error('[nodeterm-server]', hookStartupWarning)
   // Safe default and rollback path. The opt-in runtime replaces this handler only after its
@@ -704,6 +769,8 @@ export async function startServer(
     await armServerNodeIdentity(hookServer, () => workspaceStore.persistedCanvases())
   } catch (error) {
     console.warn('[node-identity] no secret — hook identity unavailable, running legacy', error)
+    // Issue #1088: a verified-only refusal must be able to say the cause is this instance.
+    hookServer.setNodeIdentityUnavailable(error)
   }
 
   // The Server Edition has the same local app-server, signed node tokens, and persistent canvas
@@ -722,8 +789,7 @@ export async function startServer(
   // src/server/context-link.ts.
   const contextLink = initServerContextLink({
     ptyManager,
-    canvases: () => workspaceStore.persistedCanvases(),
-    installAgentIntegrations: config.installHooks !== false
+    canvases: () => workspaceStore.persistedCanvases()
   })
   // A governed project's outside edit goes to the canvas authority, which publishes the difference
   // as canvas ops and then the persisted project on `workspace:server-change` (its non-content
@@ -735,16 +801,15 @@ export async function startServer(
       (project) => platform.broadcast(IPC.workspaceServerChange, project)
     )
   })
-  // Every load()/save() is a canvas change as far as links are concerned: a browser drawing a
-  // bridge edge reaches us as the workspace save it triggers. It also refreshes the local-ref
-  // watcher set, so projects added or removed while the server runs get the same hand-edit path.
+  // Every load()/save() refreshes the local-ref watcher set, so projects added or removed while the
+  // server runs get the same hand-edit path.
   workspaceStore.onPersist = () => {
     workspaceWatcher.sync()
     contextLink.refresh()
     refreshNodeTokens()
   }
   // Nothing has read the workspace index yet — the desktop gets its first load from the renderer,
-  // and this shell may never have one. Read it once so links are live before any browser connects.
+  // and this shell may never have one. Read it once, before any browser connects.
   // Read-only: boot must not sideline a conflict-marked project.json (that stays a renderer/probe
   // decision). The onPersist above turns this load into the initial refresh.
   await workspaceStore.load({ sideline: false }).catch((e) => {
@@ -767,7 +832,6 @@ export async function startServer(
           snapshot: (projectId) => github.service.controlSnapshot(projectId),
           dispatch: (projectId) => boardDispatchReports.forProject(projectId)
         },
-        installAgentIntegrations: config.installHooks !== false,
         // The durable orchestration facts follow hook-endpoint ownership, like the request ledger.
         ownsDurableState: hookStartupWarning === null
       })
@@ -797,8 +861,10 @@ export async function startServer(
 
   // Session budget (docs/SERVER.md): reap long-idle DETACHED nt- tmux sessions under memory
   // pressure (10%-of-RAM watermark) or past a count cap, on BOTH the local socket and the
-  // SSH-remote socket (`nodeterm-rmt`) — a host serving SSH projects accumulates sessions there,
-  // and this standing process is the natural owner of reaping them (field report: 95 sessions /
+  // legacy SSH-remote socket (`nodeterm-rmt`, where pre-unification builds' SSH projects left
+  // sessions — today an SSH project spawns on `node-terminal` too) — a host that served SSH
+  // projects accumulates sessions there, and this standing process is the natural owner of reaping
+  // them (field report: 95 sessions /
   // 34 GB idle claude). Attached sessions are never touched; a reaped node cold-restores on next
   // open. Kill switch + tuning via NODETERM_SESSION_* env (core/session-budget.ts).
   // `shadowed` subtracts our own control-mode shadows from tmux's attached flag: a shadow is a real
@@ -810,7 +876,9 @@ export async function startServer(
   // hostMemReader). Kept identical to the desktop shell so the two cannot drift.
   const sessionReaper = createSessionReaper({
     tmuxBin: () => ptyManager.getTmuxBin(),
-    shadowed: (socket) => ptyManager.shadowedTmuxSessions(socket)
+    shadowed: (socket) => ptyManager.shadowedTmuxSessions(socket),
+    // No tmux (Windows): the session host's sessions are reaped under the same budget rules.
+    sessionHost: () => ptyManager.sessionHostReaperBackend()
   })
   sessionReaper.start()
   // Memory pressure (core/memory-pressure.ts): only the reaper leg on this shell. A CRITICAL
@@ -878,6 +946,8 @@ export async function startServer(
     tmuxBin: () => ptyManager.getTmuxBin(),
     // Zellij-backed sessions are not in the tmux sweep; the panel says how many it did not measure.
     unmeasuredSessions: () => ptyManager.zellijSessionCount(),
+    // Windows (no tmux): the session host's sessions; undefined where it is not the backend.
+    sessionHost: () => ptyManager.sessionHostListing(),
     remote: {
       isRemoteProject: sshScopePredicate({ sshProjectIds: () => workspaceStore.sshProjectIds() })
     }
@@ -942,6 +1012,9 @@ export async function startServer(
     // stop a stream the viewer already joined). One map lookup.
     nodeOfSession: (sessionId) => ptyManager.nodeOfSession(sessionId),
     projectCwd: (projectId) => workspaceStore.localCwdForProject(projectId),
+    // A `context:update` names an agent session, not a node: the mirror attributes it, so a
+    // non-editor receives a meter only for a session of a shared project.
+    nodesOfAgentSession: (sessionId) => nodesForAgentSession(sessionId),
     // A share or unshare: the authority adopts what joined and writes + releases what left, then every
     // client hears the new governed set (a client alone on a newly shared canvas must start publishing).
     // RESIDUAL, the share-time window (docs/hosted-team-relay.md): an edit a client made just before
@@ -966,7 +1039,59 @@ export async function startServer(
   // unix socket, or Windows, disables administration — it must not take the rest of the Server
   // Edition down with it.
   let otherServerHere = false
-  const teamAdmin = await startTeamAdmin(config.dataDir, hosted).catch((err: unknown) => {
+  // One set for the whole process: the nodes a `team resume` is launching right now (runResume).
+  const resumesInFlight = new Set<string>()
+  const teamAdmin = await startTeamAdmin(config.dataDir, hosted, {
+    // `team bootstrap`: adopt the folder into THIS core's workspace (saved before it is shared, so
+    // the canvas authority can read it). The server runs as the SSH login user, so its home is the
+    // one an SSH project's `~` cwds meant.
+    adoptFolder: (cwd) => workspaceStore.adoptFolder(cwd, { home: os.homedir() }),
+    // `team resume`: restart a handed-over agent on THIS core (its hook env reports to this core,
+    // so every teammate sees its status). Same launch primitive and the same release rule as the
+    // desktop's headless start: persistent tmux required, the synthetic client released after.
+    resume: (req) =>
+      runResume(
+        {
+          inFlight: resumesInFlight,
+          loadProject: async (id) => (await workspaceStore.load({ sideline: false })).projects.find((p) => p.id === id) ?? null,
+          sessionVerdict: (nodeId) => ptyManager.sessionVerdict(nodeId),
+          command: async (entry, node) => {
+            const settings = settingsStore.get()
+            const permissionMode =
+              entry.permissionMode && entry.agentId === 'claude'
+                ? gatePermissionMode(entry.permissionMode, (await claudeCliCaps().catch(() => null))?.autoPermissionMode === true)
+                : entry.permissionMode
+            const codexCaps = entry.agentId === 'codex' ? await codexCliCaps().catch(() => UNKNOWN_CODEX_CLI_CAPS) : UNKNOWN_CODEX_CLI_CAPS
+            const sharedIdentity = entry.agentId === 'codex' ? await codexIdentityCaps().then((c) => c.shared).catch(() => false) : false
+            return assembleResumeCommand(
+              {
+                agentId: entry.agentId as AgentId,
+                sessionId: entry.sessionId,
+                permissionMode,
+                model: node.agentModel,
+                launchCmdOverride: settings.agentLaunchCommands?.[entry.agentId as BuiltinAgentId],
+                sharedIdentity,
+                approvalCaps: { codexApprovalValues: codexCaps.approvalValues, codexNoDaemon: codexCaps.noDaemon ?? null }
+              },
+              process.env
+            ).command
+          },
+          launch: (project, node, command) =>
+            launchHeadless(
+              {
+                persistentSpawnAvailable: () => ptyManager.persistentSpawnAvailable(),
+                createHeadless: (o) => ptyManager.createHeadless(o),
+                paneCommand: (k) => ptyManager.paneCommand(k),
+                writeHeadless: (k, d) => ptyManager.writeHeadless(k, d),
+                onOutput: (k, cb) => ptyManager.onOutput(k, cb),
+                releaseHeadless: (k) => ptyManager.releaseHeadless(k)
+              },
+              { ptyOptions: localNodePtyOptions(project, node, { cols: HEADLESS_COLS, rows: HEADLESS_ROWS }), command, release: true, requirePersistent: true }
+            )
+        },
+        req
+      )
+  }).catch((err: unknown) => {
     if ((err as { code?: unknown } | null)?.code === 'E_ADMIN_SOCKET_BUSY') otherServerHere = true
     console.error(`[hosted-team] team admin socket disabled: ${err instanceof Error ? err.message : String(err)}`)
     return { close: async (): Promise<void> => {} }
@@ -1011,6 +1136,10 @@ export async function startServer(
     // needs its baseline before the watcher can hand one over.
     authority.sharedChanged()
   }
+
+  // Live links were retired (2026-11): remove an old store's files from the data dir once per boot
+  // (they almost certainly never existed here). Never throws.
+  void removeRetiredLiveLinkData(config.dataDir)
 
   // Headless notification host: every core service above (incl. the loopback hook server, which
   // is its own listener and MUST run) is booted, but we bind NO public HTTP/WS listener — no
@@ -1059,6 +1188,7 @@ export async function startServer(
       auth,
       rendererDir: config.rendererDir,
       trustProxy: config.trustProxy,
+      publicOrigin: config.publicOrigin,
       downloadTickets
     })
   )
@@ -1068,7 +1198,8 @@ export async function startServer(
     platform,
     auth,
     onClientGone: dropUiClient,
-    trustProxy: config.trustProxy
+    trustProxy: config.trustProxy,
+    publicOrigin: config.publicOrigin
   })
 
   await new Promise<void>((resolve, reject) => {

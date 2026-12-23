@@ -92,6 +92,11 @@ describe('registry invariants', () => {
         darwin: ['Cmd+Shift+L'], other: ['Cmd+Shift+L'], allowInTerminal: true },
       { id: 'app.reopenLastClosed', title: 'Reopen last closed', group: 'General', scope: 'app',
         darwin: ['Cmd+Shift+T'], other: ['Cmd+Shift+T'], allowInTerminal: true },
+      { id: 'project.next', title: 'Next project tab', group: 'General', scope: 'app',
+        darwin: ['Ctrl+Tab'], other: ['Ctrl+Tab'], allowInTerminal: true, allowWhileTyping: true },
+      { id: 'project.prev', title: 'Previous project tab', group: 'General', scope: 'app',
+        darwin: ['Ctrl+Shift+Tab'], other: ['Ctrl+Shift+Tab'], allowInTerminal: true,
+        allowWhileTyping: true },
       { id: 'canvas.undo', title: 'Undo', group: 'Canvas', scope: 'canvas',
         darwin: ['Cmd+Z'], other: ['Cmd+Z'] },
       { id: 'canvas.redo', title: 'Redo', group: 'Canvas', scope: 'canvas',
@@ -106,7 +111,11 @@ describe('registry invariants', () => {
         darwin: [], other: [] },
       { id: 'canvas.tidy', title: 'Tidy canvas', group: 'Canvas', scope: 'canvas',
         darwin: ['Cmd+Shift+A'], other: ['Cmd+Shift+A'] },
+      { id: 'canvas.tidyLineage', title: 'Arrange by lineage', group: 'Canvas', scope: 'canvas',
+        darwin: [], other: [] },
       { id: 'canvas.groupSelection', title: 'Group selection', group: 'Canvas', scope: 'canvas',
+        darwin: [], other: [] },
+      { id: 'canvas.toggleLock', title: 'Toggle canvas lock', group: 'Canvas', scope: 'canvas',
         darwin: [], other: [] },
       { id: 'node.newTerminal', title: 'New terminal node', group: 'Nodes', scope: 'canvas',
         darwin: ['Cmd+T'], other: ['Cmd+T'] },
@@ -127,6 +136,8 @@ describe('registry invariants', () => {
         scope: 'canvas', darwin: [], other: [] },
       { id: 'node.newAgent.antigravity', title: 'New Antigravity node', group: 'Nodes',
         scope: 'canvas', darwin: [], other: [] },
+      { id: 'node.newAgent.cursor', title: 'New Cursor node', group: 'Nodes', scope: 'canvas',
+        darwin: [], other: [] },
       { id: 'node.newSticky', title: 'New sticky note', group: 'Nodes', scope: 'canvas',
         darwin: [], other: [] },
       { id: 'node.newBrowser', title: 'New browser node', group: 'Nodes', scope: 'canvas',
@@ -134,6 +145,8 @@ describe('registry invariants', () => {
       { id: 'node.newWebView', title: 'New web view node', group: 'Nodes', scope: 'canvas',
         darwin: [], other: [] },
       { id: 'node.newDino', title: 'New dino node', group: 'Nodes', scope: 'canvas',
+        darwin: [], other: [] },
+      { id: 'node.newWhiteboard', title: 'New whiteboard', group: 'Nodes', scope: 'canvas',
         darwin: [], other: [] },
       { id: 'node.newFile', title: 'New file…', group: 'Nodes', scope: 'canvas',
         darwin: [], other: [] },
@@ -145,6 +158,9 @@ describe('registry invariants', () => {
         darwin: ['Cmd+ArrowUp'], other: ['Ctrl+Shift+ArrowUp'], allowInTerminal: true },
       { id: 'node.focusDown', title: 'Focus node below', group: 'Nodes', scope: 'canvas',
         darwin: ['Cmd+ArrowDown'], other: ['Ctrl+Shift+ArrowDown'], allowInTerminal: true },
+      // Pool only: no default chord on either platform.
+      { id: 'node.nextNeedingYou', title: 'Go to next agent needing you', group: 'Nodes',
+        scope: 'canvas', darwin: [], other: [], allowInTerminal: true },
       { id: 'node.maximize', title: 'Maximize / restore node', group: 'Nodes', scope: 'canvas',
         darwin: ['Cmd+Shift+Enter'], other: ['Cmd+Shift+Enter'], allowInTerminal: true },
       { id: 'node.zoneLeft', title: 'Snap node to left half', group: 'Nodes', scope: 'canvas',
@@ -155,6 +171,20 @@ describe('registry invariants', () => {
         darwin: ['Ctrl+Alt+ArrowUp'], other: [], allowInTerminal: true },
       { id: 'node.zoneDown', title: 'Snap node to bottom half', group: 'Nodes', scope: 'canvas',
         darwin: ['Ctrl+Alt+ArrowDown'], other: [], allowInTerminal: true },
+      { id: 'node.zoneLeftThird', title: 'Snap node to left third', group: 'Nodes',
+        scope: 'canvas', darwin: [], other: [], allowInTerminal: true },
+      { id: 'node.zoneCenterThird', title: 'Snap node to center third', group: 'Nodes',
+        scope: 'canvas', darwin: [], other: [], allowInTerminal: true },
+      { id: 'node.zoneRightThird', title: 'Snap node to right third', group: 'Nodes',
+        scope: 'canvas', darwin: [], other: [], allowInTerminal: true },
+      { id: 'node.zoneTopLeft', title: 'Snap node to top left quarter', group: 'Nodes',
+        scope: 'canvas', darwin: [], other: [], allowInTerminal: true },
+      { id: 'node.zoneTopRight', title: 'Snap node to top right quarter', group: 'Nodes',
+        scope: 'canvas', darwin: [], other: [], allowInTerminal: true },
+      { id: 'node.zoneBottomLeft', title: 'Snap node to bottom left quarter', group: 'Nodes',
+        scope: 'canvas', darwin: [], other: [], allowInTerminal: true },
+      { id: 'node.zoneBottomRight', title: 'Snap node to bottom right quarter', group: 'Nodes',
+        scope: 'canvas', darwin: [], other: [], allowInTerminal: true },
       { id: 'node.close', title: 'Close node / window', group: 'Nodes', scope: 'app',
         darwin: ['Cmd+W'], other: ['Cmd+W'], allowInTerminal: true, allowWhileTyping: true },
       { id: 'node.toggleMarkdown', title: 'Toggle markdown view', group: 'Nodes', scope: 'app',
@@ -208,6 +238,11 @@ describe('registry invariants', () => {
   // Every command this PR added ships with NO default chord — the pool grows, the out-of-box
   // key map does not. A default sneaking in here would shadow an existing binding or steal a
   // key from the terminal for a user who never asked for the command.
+  it('ships "New whiteboard" unbound on both platforms', () => {
+    const d = COMMANDS_BY_ID.get('node.newWhiteboard')
+    expect(d?.defaultBindings).toEqual({ darwin: [], other: [] })
+  })
+
   it('ships the new create commands unbound on both platforms', () => {
     const added: readonly string[] = [
       ...BUILTIN_AGENT_IDS.map((a) => `node.newAgent.${a}`),
@@ -217,7 +252,7 @@ describe('registry invariants', () => {
       'node.newDino',
       'node.newFile'
     ]
-    expect(added).toHaveLength(12)
+    expect(added).toHaveLength(13)
     for (const id of added) {
       const d = COMMANDS_BY_ID.get(id as CommandId)
       expect(d, id).toBeDefined()
@@ -508,6 +543,22 @@ const ctx = (
 })
 
 describe('resolveCommandForKeyEvent', () => {
+  it('resolves Ctrl+Tab / Ctrl+Shift+Tab to the project-tab cycle from any focus, on both platforms', () => {
+    for (const isMac of [true, false]) {
+      for (const c of [ctx(), ctx({ terminal: true }), ctx({ typing: true }), ctx({ kanbanOpen: true })]) {
+        expect(resolveCommandForKeyEvent(ev({ ctrlKey: true, key: 'Tab' }), c, {}, isMac))
+          .toBe('project.next')
+        expect(resolveCommandForKeyEvent(ev({ ctrlKey: true, shiftKey: true, key: 'Tab' }), c, {}, isMac))
+          .toBe('project.prev')
+      }
+    }
+    // A bare Tab stays focus traversal, and terminal-first hands the chord back to the pane.
+    expect(resolveCommandForKeyEvent(ev({ key: 'Tab' }), ctx(), {}, true)).toBeNull()
+    expect(resolveCommandForKeyEvent(
+      ev({ ctrlKey: true, key: 'Tab' }), ctx({ terminal: true, terminalFirst: true }), {}, true
+    )).toBeNull()
+  })
+
   it('matches a default app chord', () => {
     expect(resolveCommandForKeyEvent(ev({ metaKey: true, key: 'k' }), ctx(), {}, true))
       .toBe('app.commandPalette')

@@ -27,12 +27,15 @@
 //
 // Electron-free (src/core): all exec/mem/clock access is behind injectable seams (template:
 // ack-sweep.ts), so both shells boot it and tests drive it without touching tmux.
+//
+// Windows has no tmux: there the same budget runs over the session host's own listing
+// (`SessionReaperOpts.sessionHost`) — same plan, same rules, a generation-checked kill.
 
 import os from 'os'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { TMUX_SOCKET } from './tmux-naming'
-import { RMT_TMUX_SOCKET } from './remote-ssh/control-master'
+import { LEGACY_RMT_TMUX_SOCKET } from './remote-ssh/control-master'
 import { readMemInfo, type MemInfo } from './session-memory'
 
 const runAsync = promisify(execFile)
@@ -405,19 +408,39 @@ export function parseSessionList(stdout: string): SessionInfo[] {
  * critical one sweeps the reaper: we would cull sessions on a machine macOS says is fine. That is
  * the same class of mistake as the bug this started with, reached from the other direction.
  *
- * Follow-up (unchanged in shape, sharper in target): give this leg macOS's REAL pressure signal —
- * `kern.memorystatus_vm_pressure_level`, or the `memory_pressure` tool — rather than a byte count.
+ * That follow-up is now a SEPARATE leg, not this one: memory-pressure.ts reads macOS's real signal,
+ * `kern.memorystatus_vm_pressure_level`, through its own reader and its own callback, and fires the
+ * renderer's reclaim levers on escalations only. It deliberately does not come back through here:
+ * `planReap` shares this reader, so a kernel level fed in as a MemInfo would hand the reaper a new
+ * cull trigger. Keep this `null` on darwin.
  */
 export function hostMemReader(platform: NodeJS.Platform = process.platform): () => MemInfo | null {
   return platform === 'darwin' ? (): null => null : readMemInfo
 }
 
+/**
+ * The Windows session host (or any machine with no tmux, where PtyManager runs sessions under it)
+ * as a reaper backend — the same two questions the tmux leg asks with `list-windows` and
+ * `kill-session`. `PtyManager.sessionHostReaperBackend()` supplies it.
+ *
+ * `list()` answers with SessionInfo rows whose `clients` is the host's SUBSCRIBER count and whose
+ * `outputSec` is the host's last-output stamp (its `window_activity`); `null` is a failed or
+ * undescribable listing (an older host that names sessions without describing them), and yields NO
+ * candidates — never "everything is detached". `kill(name)` ends exactly the generation the most
+ * recent `list()` observed, and resolves true only when the host acknowledged the kill.
+ */
+export interface SessionHostReaperBackend {
+  list(): Promise<SessionInfo[] | null>
+  kill(name: string): Promise<boolean>
+}
+
 export interface SessionReaperOpts {
   /** Lazy tmux binary resolver (PtyManager resolves after init; null = tmux unavailable → no-op). */
   tmuxBin: () => string | null
-  /** tmux sockets to sweep. Default: the local socket + the SSH-remote socket — a host that serves
-   *  SSH projects accumulates sessions on `nodeterm-rmt`, and its own nodeterm-server (this
-   *  process) is the natural owner of reaping them; the desktops that spawned them may be gone. */
+  /** tmux sockets to sweep. Default: the one socket every nodeterm uses on this host (local AND
+   *  SSH projects since the 2026-11 unification) + the legacy SSH-remote socket, where a host that
+   *  served SSH projects to older builds still holds sessions nobody will re-attach; its own
+   *  nodeterm-server (this process) is the natural owner of reaping them. */
   sockets?: string[]
   /**
    * The tmux sessions THIS process holds a control-mode client on, per socket — a per-session
@@ -441,9 +464,19 @@ export interface SessionReaperOpts {
    * it is attached to, so nothing here ever owes a subtraction of two.
    *
    * Per SOCKET, not per name: `nt-<node>` is only unique within a socket, and a genuinely attached
-   * session of the same name on `nodeterm-rmt` must keep its exemption.
+   * session of the same name on the legacy `nodeterm-rmt` must keep its exemption.
    */
   shadowed?: (socket: string) => Iterable<string>
+  /**
+   * The session-host leg, consulted ONLY when `tmuxBin()` is null — which is exactly when
+   * PtyManager runs persistent sessions under the session host (Windows). Lazy, like `tmuxBin`:
+   * PtyManager decides after init whether the host is this machine's backend, and answers
+   * `undefined` when it is not. The tmux leg never reads it, so a tmux machine's sweep is unchanged.
+   *
+   * No `shadowed`-style subtraction is owed here: the session host has no control-mode shadows —
+   * background writes (`sendKeys`) need no subscription — so every subscriber is a real viewer.
+   */
+  sessionHost?: () => SessionHostReaperBackend | undefined
   exec?: (bin: string, args: string[]) => Promise<string>
   readMem?: () => MemInfo | null
   env?: NodeJS.ProcessEnv
@@ -479,7 +512,7 @@ export const SESSION_SWEEP_INTERVAL_MS = 10 * 60_000
  * FRESH listing at kill time (a session that got attached between plan and kill is spared).
  */
 export function createSessionReaper(opts: SessionReaperOpts): SessionReaper {
-  const sockets = opts.sockets ?? [TMUX_SOCKET, RMT_TMUX_SOCKET]
+  const sockets = opts.sockets ?? [TMUX_SOCKET, LEGACY_RMT_TMUX_SOCKET]
   const exec =
     opts.exec ??
     (async (bin: string, args: string[]): Promise<string> => {
@@ -523,10 +556,57 @@ export function createSessionReaper(opts: SessionReaperOpts): SessionReaper {
     }
   }
 
+  const listHost = async (backend: SessionHostReaperBackend): Promise<SessionInfo[] | null> => {
+    try {
+      return await backend.list()
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * The session-host leg: the SAME `planReap` and the same kill-time re-verify as tmux, over the
+   * host's own listing. The re-verify is one notch stricter than the tmux leg's — a session that
+   * produced output between plan and kill is spared too, not only one that got a viewer — because
+   * the host's clock is cheap to re-read and a reaper that kills a session someone is using is far
+   * worse than one that waits a sweep.
+   */
+  const sweepSessionHost = async (sweepOpts?: SweepOptions): Promise<number> => {
+    const backend = opts.sessionHost?.()
+    if (!backend) return 0
+    const listed = await listHost(backend)
+    if (!listed) return 0
+    const now = nowSec()
+    const plan = planReap(listed, readMem(), now, cfg, sweepOpts?.pressure !== undefined)
+    if (plan.length === 0) return 0
+    const fresh = await listHost(backend)
+    if (!fresh) return 0
+    const reapable = new Map(
+      fresh
+        .filter((s) => s.clients === 0 && now - s.outputSec >= cfg.graceSec)
+        .map((s) => [s.name, s])
+    )
+    let killed = 0
+    for (const name of plan) {
+      const row = reapable.get(name)
+      if (!row) continue
+      try {
+        if (!(await backend.kill(name))) continue
+        killed++
+        log(
+          `[session-budget] reaped detached session ${name} — no pane output for ${((now - row.outputSec) / 3600).toFixed(1)}h (session host)`
+        )
+      } catch {
+        // A vanished-in-between session or a kill failure changes nothing; next sweep re-plans.
+      }
+    }
+    return killed
+  }
+
   const sweep = async (sweepOpts?: SweepOptions): Promise<number> => {
     if (cfg.disabled) return 0
     const bin = opts.tmuxBin()
-    if (!bin) return 0
+    if (!bin) return sweepSessionHost(sweepOpts)
 
     const bySocket = new Map<string, SessionInfo[]>()
     for (const s of sockets) {

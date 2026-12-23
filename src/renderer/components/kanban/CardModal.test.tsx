@@ -8,14 +8,28 @@ import { useAgentStatus } from '../../state/agentStatus'
 import { CardModal } from './CardModal'
 import type { KanbanSession } from './KanbanView'
 
-vi.mock('../../session/session', () => ({
-  useSession: () => ({
-    api: {
-      pty: { generateName: vi.fn(async () => ({ ok: true, message: 'AI Name' })) },
-      shell: { openExternal: vi.fn(async () => {}) }
-    }
-  })
-}))
+vi.mock('../../session/session', async () => {
+  // The agent-status reads now resolve a store per project / per session (bug D, covered in
+  // session/agent-status-lookup.test.tsx). Here every one answers the default store, as before.
+  const { defaultAgentStatus } = await import('../../state/agentStatus')
+  return {
+    useSession: () => ({
+      api: {
+        pty: {
+          generateName: vi.fn(async () => ({ ok: true, message: 'AI Name' })),
+          putChatDraft: vi.fn(async () => ({ put: false, reason: 'empty' })),
+          takeChatDraft: vi.fn(async () => ({ taken: false, reason: 'empty' }))
+        },
+        shell: { openExternal: vi.fn(async () => {}) }
+      }
+    }),
+    agentStatusForProject: () => defaultAgentStatus,
+    useSessionRegistryVersion: () => 0,
+    useSessionStores: () => ({ agentStatus: defaultAgentStatus }),
+    // The modal's subagent list is gated off for a relay / team tab; none of these cards is one.
+    isRemoteProjectId: () => false
+  }
+})
 
 // Stub non-terminal/non-browser child panels so CardModal tests run in isolation without store/context dependencies
 vi.mock('./BoardLogPanel', () => ({
@@ -37,7 +51,17 @@ const termMock = vi.hoisted(() => ({ mounts: 0, unmounts: 0 }))
 vi.mock('./ModalTerminal', async () => {
   const { useEffect } = await import('react')
   return {
-    ModalTerminal: ({ nodeId, covered }: { nodeId: string; covered?: boolean }) => {
+    ModalTerminal: ({
+      nodeId,
+      covered,
+      projectId,
+      onOpenFile
+    }: {
+      nodeId: string
+      covered?: boolean
+      projectId?: string
+      onOpenFile?: (file: { path: string; projectId: string; ssh: boolean }) => void
+    }) => {
       useEffect(() => {
         termMock.mounts++
         return () => {
@@ -45,13 +69,35 @@ vi.mock('./ModalTerminal', async () => {
         }
       }, [])
       return (
-        <div className="kanban-modal__term" data-node-id={nodeId} data-covered={String(!!covered)} tabIndex={0}>
+        <div
+          className="kanban-modal__term"
+          data-node-id={nodeId}
+          data-project-id={projectId}
+          data-covered={String(!!covered)}
+          tabIndex={0}
+        >
           Terminal Mock
+          <button
+            className="modal-terminal-file-link"
+            onClick={() => onOpenFile?.({ path: '/project/docs/plan.md', projectId: 'p1', ssh: false })}
+          >
+            Open file
+          </button>
         </div>
       )
     }
   }
 })
+
+vi.mock('./LocalFilePreviewModal', () => ({
+  LocalFilePreviewModal: ({ file, onClose }: { file: { path: string }; onClose: () => void }) => (
+    <div className="local-file-preview-mock" data-path={file.path}>
+      <button className="local-file-preview-close" onClick={onClose}>
+        Close preview
+      </button>
+    </div>
+  )
+}))
 
 // The two ⌘M faces, stubbed to record the props they are handed.
 vi.mock('../../nodes/TerminalMarkdownView', () => ({
@@ -120,6 +166,55 @@ describe('CardModal', () => {
     document.body.innerHTML = ''
   })
 
+  it('opens a terminal file link in an overlay without leaving the Kanban card', () => {
+    const session: KanbanSession = {
+      id: 'node-term-preview',
+      title: 'Preview docs',
+      color: '#0a84ff',
+      kind: 'terminal',
+      spawn: { cwd: '/project' }
+    }
+    const onClose = vi.fn()
+    const onOpenCanvas = vi.fn()
+    const root = createRoot(host)
+
+    act(() =>
+      root.render(
+        <CardModal
+          projectId="p1"
+          session={session}
+          columnTitle="To Do"
+          board={board}
+          onChangeBoard={vi.fn()}
+          onClose={onClose}
+          onOpenCanvas={onOpenCanvas}
+          onRename={vi.fn()}
+          onEditSticky={vi.fn()}
+          onSetIcon={vi.fn()}
+          onBrowserNav={vi.fn()}
+        />
+      )
+    )
+
+    // File links resolve against the CARD's project, which the modal hands to its live viewer.
+    expect(document.body.querySelector<HTMLElement>('.kanban-modal__term')?.dataset.projectId).toBe('p1')
+    act(() => {
+      document.body.querySelector<HTMLButtonElement>('.modal-terminal-file-link')!.click()
+    })
+    const preview = document.body.querySelector<HTMLElement>('.local-file-preview-mock')
+    expect(preview?.dataset.path).toBe('/project/docs/plan.md')
+    expect(onClose).not.toHaveBeenCalled()
+    expect(onOpenCanvas).not.toHaveBeenCalled()
+
+    act(() => {
+      document.body.querySelector<HTMLButtonElement>('.local-file-preview-close')!.click()
+    })
+    expect(document.body.querySelector('.local-file-preview-mock')).toBeNull()
+    expect(document.body.querySelector('.kanban-modal')).toBeTruthy()
+
+    act(() => root.unmount())
+  })
+
   // #291 review: the header slot decided smiley-vs-icon on the RAW stored value, while
   // NodeIconView normalizes — so an invalid stored icon drew an empty, un-muted slot.
   it('shows the smiley "Set icon" slot for an icon that fails validation', () => {
@@ -128,6 +223,7 @@ describe('CardModal', () => {
       act(() =>
         root.render(
           <CardModal
+            projectId="p1"
             session={{ id: 'n1', title: 'db', color: '#fff', kind: 'sticky', text: '', spawn: {}, icon: value as never }}
             columnTitle="To Do"
             board={board}
@@ -159,6 +255,55 @@ describe('CardModal', () => {
     expect(good.querySelector('.node-icon svg')).toBeTruthy()
   })
 
+  it.each([
+    { projectName: 'Example project', projectColor: '#32d74b', columnTitle: 'In Progress' },
+    { projectName: 'A very long project name with <literal> characters', projectColor: undefined, columnTitle: null },
+    { projectName: undefined, projectColor: undefined, columnTitle: 'To Do' }
+  ])('shows the owning project in the header: $projectName', ({ projectName, projectColor, columnTitle }) => {
+    const root = createRoot(host)
+    const session: KanbanSession = {
+      id: 'header-note', title: 'Review generated documentation', color: '#ffd60a',
+      kind: 'sticky', text: 'Review generated documentation', spawn: {}
+    }
+    act(() => root.render(
+      <CardModal
+        projectId="p1"
+        session={session}
+        projectName={projectName}
+        projectColor={projectColor}
+        columnTitle={columnTitle}
+        board={board}
+        onChangeBoard={vi.fn()}
+        onClose={vi.fn()}
+        onOpenCanvas={vi.fn()}
+        onRename={vi.fn()}
+        onEditSticky={vi.fn()}
+        onSetIcon={vi.fn()}
+        onBrowserNav={vi.fn()}
+      />
+    ))
+
+    const identity = document.body.querySelector<HTMLElement>('.kanban-modal__identity')!
+    expect(identity.querySelector<HTMLElement>('.kanban-modal__title')!.title).toBe(session.title)
+    const column = identity.querySelector<HTMLElement>('.kanban-modal__column')!
+    expect(column.textContent).toBe(columnTitle ?? 'Ungrouped')
+    expect(column.title).toBe(columnTitle ?? 'Ungrouped')
+    const project = identity.querySelector<HTMLElement>('.kanban-modal__project')
+    if (projectName) {
+      expect(project!.textContent).toBe(projectName)
+      expect(project!.title).toBe(projectName)
+      expect(project!.getAttribute('aria-label')).toBe(`Project: ${projectName}`)
+      expect(project!.previousElementSibling?.textContent).toBe(session.title)
+      expect(project!.nextElementSibling).toBe(column)
+      const dot = project!.querySelector<HTMLElement>('.kanban-modal__project-dot')!
+      expect(dot.style.background).toBe(projectColor ? 'rgb(50, 215, 75)' : 'currentcolor')
+      expect(dot.getAttribute('aria-hidden')).toBe('true')
+    } else {
+      expect(project).toBeNull()
+    }
+    act(() => root.unmount())
+  })
+
   it('writes through raw textarea value on sticky note edit (including whitespace and newlines)', () => {
     const session: KanbanSession = {
       id: 'node-sticky-1',
@@ -175,7 +320,7 @@ describe('CardModal', () => {
 
     act(() =>
       root.render(
-        <CardModal
+        <CardModal projectId="p1"
           session={session}
           columnTitle="To Do"
           board={board}
@@ -256,7 +401,7 @@ describe('CardModal', () => {
     const root = createRoot(host)
     act(() =>
       root.render(
-        <CardModal
+        <CardModal projectId="p1"
           session={session}
           columnTitle="To Do"
           board={board}
@@ -298,7 +443,7 @@ describe('CardModal', () => {
     const onClose = vi.fn()
     act(() =>
       root.render(
-        <CardModal session={session} columnTitle="To Do" board={board} onChangeBoard={vi.fn()}
+        <CardModal projectId="p1" session={session} columnTitle="To Do" board={board} onChangeBoard={vi.fn()}
           onClose={onClose} onOpenCanvas={vi.fn()} onRename={vi.fn()} onEditSticky={vi.fn()}
           onSetIcon={vi.fn()} onBrowserNav={vi.fn()} onOpenIssue={onOpenIssue} />
       )
@@ -318,7 +463,7 @@ describe('CardModal', () => {
       const root = createRoot(host)
       act(() =>
         root.render(
-          <CardModal session={{ id: 'n', title: 'T', color: '#fff', kind: 'terminal', issueRef, spawn: {} } as KanbanSession}
+          <CardModal projectId="p1" session={{ id: 'n', title: 'T', color: '#fff', kind: 'terminal', issueRef, spawn: {} } as KanbanSession}
             columnTitle={null} board={board} onChangeBoard={vi.fn()} onClose={vi.fn()}
             onOpenCanvas={vi.fn()} onRename={vi.fn()} onEditSticky={vi.fn()} onSetIcon={vi.fn()}
             onBrowserNav={vi.fn()} onOpenIssue={vi.fn()} />
@@ -344,7 +489,7 @@ describe('CardModal', () => {
 
     act(() =>
       root.render(
-        <CardModal
+        <CardModal projectId="p1"
           session={session}
           columnTitle="To Do"
           board={board}
@@ -420,7 +565,7 @@ describe('CardModal', () => {
 
     act(() =>
       root.render(
-        <CardModal
+        <CardModal projectId="p1"
           session={session}
           columnTitle="To Do"
           board={board}
@@ -474,7 +619,7 @@ describe('CardModal', () => {
 
     act(() =>
       root.render(
-        <CardModal
+        <CardModal projectId="p1"
           session={session}
           columnTitle="To Do"
           board={board}
@@ -514,7 +659,7 @@ describe('CardModal', () => {
     const onClose = vi.fn()
     act(() =>
       root.render(
-        <CardModal
+        <CardModal projectId="p1"
           session={session}
           columnTitle="To Do"
           board={board}
@@ -565,7 +710,7 @@ describe('CardModal', () => {
 
     act(() =>
       root.render(
-        <CardModal
+        <CardModal projectId="p1"
           session={session}
           columnTitle="To Do"
           board={board}
@@ -619,7 +764,7 @@ describe('CardModal', () => {
 
     act(() =>
       root.render(
-        <CardModal
+        <CardModal projectId="p1"
           session={session}
           columnTitle="To Do"
           board={board}
@@ -668,7 +813,7 @@ describe('CardModal', () => {
     const render = (root: ReturnType<typeof createRoot>, session: KanbanSession) =>
       act(() =>
         root.render(
-          <CardModal
+          <CardModal projectId="p1"
             session={session}
             columnTitle="To Do"
             board={board}
