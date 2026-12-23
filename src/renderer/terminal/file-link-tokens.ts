@@ -71,6 +71,8 @@ const LEADING_PROSE = new Set(["'", '"', '`', '<'])
 const EXT_END_RE = /[^./\\]\.[\p{L}][\p{L}\p{N}_+-]{0,11}$/u
 /** At most this many single spaces inside one spaced path — bounds the look-ahead per run. */
 const MAX_SPACED_WORDS = 8
+/** A command-line option (`-v`, `--from`): ends a spaced path. A lone `-` or `-1` stays a name. */
+const OPTION_WORD_RE = /^--?\p{L}/u
 
 // ── bare filenames ─────────────────────────────────────────────────────────────────────────────
 /** Well-known project files without an extension. A bare word must be one of these or have a
@@ -296,10 +298,13 @@ function spacedTokens(lineText: string, runs: Run[], d: Dialect): FileToken[] {
       const fileEnd = endsWithFileName(w.replace(/[.,;:!?)\]]+$/, ''))
       const lineEnd = runs[j].end >= lastInk
       const suffixed = !!suffixAt(lineText, runs[j].end)
+      // An option word (`--from`) may still END a path (`/Users/me/My Folder -old`), but nothing
+      // after it continues one: `/gsd-autonomous --from 5 --to 5` is a command, not a folder.
+      const option = OPTION_WORD_RE.test(w) && !hasSep && !fileEnd
       // A candidate ends at a word that carries a separator (`… Docs/a.md`), completes a file
       // name (`… final report.pdf`), or ends the line (`/Users/me/My Folder`).
       if (hasSep || fileEnd || lineEnd) best = j
-      if (fileEnd || suffixed) break
+      if (fileEnd || suffixed || option) break
     }
     if (best < 0) continue
     const tok = toToken(lineText, runs[i].start, runs[best].end, d, true)
