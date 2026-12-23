@@ -831,7 +831,8 @@ anything else. Board-level fields survive every transform — `pullLinks` is one
 
 - **Never write `chmod <mode> -- <file>` into a remote command.** macOS (BSD) chmod stops parsing
   options at the mode, so the `--` becomes a file operand and the command fails there while passing
-  on Linux. To test it on Linux, put a `POSIXLY_CORRECT=1` wrapper around GNU chmod first on PATH.
+  on Linux. To test it on Linux, put `installBsdChmod` (`src/main/bsd-chmod.test-stand-in.ts`)
+  first on PATH; a `POSIXLY_CORRECT=1` wrapper does nothing on Ubuntu 26.04.
 
 - **A write ack is a claim about a WRITE, never about what the remote now holds.** Do not retire
   state that records "the server still needs to be told X" just because the write returned true.

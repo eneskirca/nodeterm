@@ -10988,7 +10988,8 @@ directory", exit 1) and the `&&` chain never publishes. `mkdir -p --`, `mv -f --
 fine (their `--` comes before any operand). That spelling shipped from v0.3.3 (fbc65ad8) for the
 hook endpoint and node tokens, so `setup()` returned null on every macOS SSH host — no status
 hooks, canvas control or context link there. The real-shell tests put a non-permuting chmod
-(`POSIXLY_CORRECT=1` GNU chmod) first on PATH for every mode-bearing caller.
+(`installBsdChmod`, `src/main/bsd-chmod.test-stand-in.ts`) first on PATH for every mode-bearing
+caller. A `POSIXLY_CORRECT=1` wrapper is not enough: Ubuntu 26.04's uutils chmod ignores it.
 **Canvas control and context link install as ONE chain** (`RemoteHooks.installAgentTools`): they
 merge different blocks into the same AGENTS.md / GEMINI.md, and the transaction lets only one of two
 racing writers publish a snapshot — fired side by side they lost 16–19 of 48 blocks over 8 fresh
