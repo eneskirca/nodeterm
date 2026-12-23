@@ -126,6 +126,8 @@ describe('ShortcutsSection rows', () => {
     const fitAll = row('canvas.fitAll')
     expect(fitAll.querySelectorAll('kbd')).toHaveLength(0)
     expect(fitAll.textContent).toContain('—')
+    // Unassigned here, yet Shift+1 fits the view: the note says so, and where it does not (#1399).
+    expect(fitAll.textContent).toContain('only while the canvas has focus')
     expect(button('canvas.fitAll', 'Record shortcut for Fit all nodes in view')).toBeTruthy()
     // Nothing to add to, disable, or reset yet.
     expect(button('canvas.fitAll', 'Add a shortcut to Fit all nodes in view')).toBeNull()
