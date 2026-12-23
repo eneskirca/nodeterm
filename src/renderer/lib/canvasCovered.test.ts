@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import {
   CANVAS_COVERED_ATTR,
   canvasCoveredDepth,
+  coveredByBoard,
   markCanvasCovered,
   resetCanvasCoveredForTest,
   type CoveredRoot
@@ -74,6 +75,27 @@ describe('markCanvasCovered', () => {
   })
 })
 
+describe('coveredByBoard', () => {
+  /** An element `inFlow` of React Flow (or not), in a document whose root says `covered` (or not). */
+  function el(covered: boolean, inFlow: boolean) {
+    return {
+      ownerDocument: {
+        documentElement: { getAttribute: (n: string) => (covered && n === CANVAS_COVERED_ATTR ? 'covered' : null) }
+      },
+      closest: (sel: string) => (inFlow && sel === '.react-flow' ? {} : null)
+    }
+  }
+
+  it('is true only for part of the canvas while a board covers it', () => {
+    expect(coveredByBoard(el(true, true))).toBe(true)
+    expect(coveredByBoard(el(false, true))).toBe(false)
+  })
+
+  it('is false outside the canvas: the card modal, a focus-mode node lifted above the board', () => {
+    expect(coveredByBoard(el(true, false))).toBe(false)
+  })
+})
+
 /**
  * Source-level pin, in the shape of `hook-verified-parity.test.ts`. Both board views cover the
  * canvas and BOTH must claim it; wiring one leaves the other silently without the gate, and the
@@ -101,6 +123,20 @@ describe('the covered attribute is wired to the stylesheet', () => {
     expect(css).toMatch(
       /:root\[data-nt-canvas='covered'\]\s+\.react-flow\s*\{\s*--nt-anim-state:\s*paused/
     )
+  })
+
+  it('pauses the sessions sidebar too: pinned, it sits UNDER the board and kept animating', () => {
+    // MEASURED (Server Edition, headless Chrome, pinned sidebar fully covered by the board, 20
+    // working agents): its spinners alone held GPU 4.5 % + renderer 5.7 %, ~0 % with them paused.
+    expect(css).toMatch(
+      /:root\[data-nt-canvas='covered'\]\s+\.sessions-sidebar\s*\{\s*--nt-anim-state:\s*paused/
+    )
+    // Every animation in it reads the variable, so the inherited override is the whole gate.
+    for (const sel of ['.ss-dot--working', '.ss-group__sig-spin', '.ss-check--unread', '.ss-bell']) {
+      const i = css.indexOf(sel + ' {')
+      expect(i, sel).toBeGreaterThanOrEqual(0)
+      expect(css.slice(i, css.indexOf('}', i)), sel).toContain('animation-play-state: var(--nt-anim-state)')
+    }
   })
 
   it.each(['unread', 'working', 'attention'])(

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { IconReload } from '../components/icons'
 import { Tooltip } from '../components/Tooltip'
 import { Spinner } from '../components/Spinner'
+import { useMarkdownFontZoom } from '../terminal/useMarkdownFontZoom'
 
 /**
  * The ⌘M "output" face of a terminal: its captured scrollback rendered as readable markdown.
@@ -30,6 +31,8 @@ export interface TerminalMarkdownViewProps {
   capture: (nodeId: string) => Promise<string>
   /** Right-hand bar text, e.g. "⌘M to exit" (the caller knows its own exit chord). */
   hint: string
+  /** The node's own font size (`data.terminalFontSize`): scales the Markdown, ⌘+ / ⌘− step it. */
+  terminalFontSize?: number
 }
 
 type ViewState =
@@ -41,7 +44,8 @@ type ViewState =
   | { kind: 'error'; stage: 'capture' | 'render' }
   | { kind: 'ready'; html: string; kept: number; dropped: number }
 
-export function TerminalMarkdownView({ nodeId, capture, hint }: TerminalMarkdownViewProps) {
+export function TerminalMarkdownView({ nodeId, capture, hint, terminalFontSize }: TerminalMarkdownViewProps) {
+  const fontZoom = useMarkdownFontZoom(nodeId, terminalFontSize)
   const [view, setView] = useState<ViewState>({ kind: 'loading' })
   const [capturing, setCapturing] = useState(true)
   const contentRef = useRef<HTMLDivElement | null>(null)
@@ -102,7 +106,12 @@ export function TerminalMarkdownView({ nodeId, capture, hint }: TerminalMarkdown
   }, [view])
 
   return (
-    <div className="term-md nodrag nowheel">
+    <div
+      className="term-md nodrag nowheel"
+      style={fontZoom.style}
+      onKeyDown={(e) => void fontZoom.onKeyDown(e)}
+      {...fontZoom.zoomAttr}
+    >
       <div className="term-md__bar">
         <span className="term-md__title">
           Markdown

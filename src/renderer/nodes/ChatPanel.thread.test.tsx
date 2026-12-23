@@ -24,7 +24,7 @@ const { session, reads } = vi.hoisted(() => {
           return { messages: reads.messages, found: true, olderCursor: null, unmatchedResults: [] }
         }
       },
-      pty: { sendText: vi.fn(async () => true as const), sendChatPrompt: vi.fn(async () => true as const) }
+      pty: { sendText: vi.fn(async () => true as const), sendChatPrompt: vi.fn(async () => true as const), paneOwner: async () => ({ panePid: 1, tty: '/dev/ttys001', command: 'claude', argv: ['claude'], pids: [2] }) }
     }
   }
   return { session, reads }
@@ -180,6 +180,32 @@ describe('⌘M thread look', () => {
     ])
     expect(host.querySelector('.term-chat__tool-group')).toBeNull()
     expect(host.querySelectorAll('.term-chat__tool')).toHaveLength(2)
+  })
+
+  it("a subagent's thread folds by the SUBAGENT's state, never its parent's", async () => {
+    // A subagent card's panel names its PARENT node; the parent here is idle (`done`, the
+    // beforeEach), while the subagent still runs: its last run of tool calls stays open chips.
+    const run: ChatMessage[] = [
+      { role: 'user', task: true, parts: [{ kind: 'text', text: 'find it' }], key: 0 },
+      { role: 'assistant', parts: [{ kind: 'tool', name: 'Bash', arg: 'a' }], key: 10 },
+      { role: 'assistant', parts: [{ kind: 'tool', name: 'Read', arg: 'b' }], key: 20 }
+    ]
+    reads.messages = run
+    await act(async () => {
+      root.render(<ChatPanel nodeId={NODE} sessionId="s1" agentId="claude" subagent={{ agentId: 'a089017271138740d', working: true }} />)
+    })
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0))
+    })
+    expect(host.querySelector('.term-chat__tool-group')).toBeNull()
+    expect(host.querySelectorAll('.term-chat__tool')).toHaveLength(2)
+
+    // The subagent finished while its parent is busy on another turn: the run folds.
+    useAgentStatus.setState((st) => ({ byId: { ...st.byId, [NODE]: { state: 'working' } as (typeof st.byId)[string] } }))
+    await act(async () => {
+      root.render(<ChatPanel nodeId={NODE} sessionId="s1" agentId="claude" subagent={{ agentId: 'a089017271138740d', working: false }} />)
+    })
+    expect(host.querySelector('.term-chat__tool-group')).not.toBeNull()
   })
 
   it('a prompt queued mid-turn does not fold the live run it lands after', async () => {
@@ -456,5 +482,30 @@ describe('⌘M todo-list card', () => {
     expect(names).toEqual(['Bash', 'TodoWrite', 'Bash'])
     expect(groups[0].querySelector('.term-chat__tool-card')).toBeNull()
     expect(host.querySelectorAll('.term-chat__tool-card')).toHaveLength(1)
+  })
+})
+
+describe('⌘M teammate messages', () => {
+  it("draws a teammate's messages as the TUI does: a status line and a folded row, never a bubble", async () => {
+    await mount([
+      { role: 'user', parts: [{ kind: 'text', text: 'q' }], key: 0 },
+      {
+        role: 'assistant',
+        parts: [
+          { kind: 'teammate', from: 'pc-02', color: 'green', idle: { reason: 'available', result: 'All green.\nDetails.' } },
+          { kind: 'teammate', from: 'pc-02', color: 'green', text: 'one' },
+          { kind: 'teammate', from: 'pc-02', color: 'green', text: 'two' }
+        ],
+        key: 10
+      }
+    ])
+
+    const rows = [...host.querySelectorAll('.term-chat__teammate')]
+    expect(rows).toHaveLength(2)
+    expect(rows[0].querySelector('summary')?.textContent).toBe('✓Teammate @pc-02 finishedAll green.')
+    expect(rows[1].querySelector('summary')?.textContent).toBe('›2 messages from @pc-02')
+    expect(rows[1].textContent).toContain('one')
+    expect(host.querySelector('.term-chat__teammate')?.closest('.term-chat__bubble')).toBeNull()
+    expect(host.querySelectorAll('.term-chat__bubble')).toHaveLength(1)
   })
 })

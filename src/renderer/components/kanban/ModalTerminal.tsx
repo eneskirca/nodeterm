@@ -23,7 +23,7 @@ import { useProjects } from '../../state/projects'
 import { isRemoteProjectId, useSession, useSessionStores } from '../../session/session'
 import { relayStatusGates } from '../../terminal/relay-status-gates'
 import { REMOTE_PROJECT_SPAWN_REFUSAL, spawnBelongsElsewhere, useOwningProjectId } from '../../session/owning-project'
-import { isHostedReadOnly } from '../../state/hostedTeams'
+import { isHostedReadOnly, useHostedReadOnly } from '../../state/hostedTeams'
 import { useSettings } from '../../state/settings'
 import { isMacPlatform, isWindowsPlatform } from '@shared/platform-utils'
 import {
@@ -41,6 +41,7 @@ import {
   pasteHasText,
   pastedFiles
 } from '../../terminal/file-drop'
+import { startUploadNote, uploadingLabel, useUploadNotes } from '../../state/uploadNotes'
 import { guardMiddleClickPaste } from '../../terminal/middle-click'
 import { attachCopyOnSelect } from '../../terminal/copy-on-select'
 import {
@@ -59,7 +60,7 @@ import { fileLinkDialect } from '../../terminal/file-link-dialect'
 import { hostPlatformFor } from '../../terminal/host-platform'
 import { sshFs } from '../../terminal/ssh-fs'
 import { cardFileLinkRoute } from '../../lib/cardFileLinks'
-import { projectSessionSource } from '../LiveLinkChip'
+import { projectSessionSource } from '../../lib/projectSessionSource'
 import type { LocalFileTarget } from './LocalFilePreviewModal'
 import type { FsApi } from '@shared/types'
 import { urlLinkMenuItems } from '../../terminal/link-menu'
@@ -68,6 +69,8 @@ import { parseOsc52 } from '../../terminal/osc52'
 import { createOsc52Notice, dispatchOsc52Toast, handleOsc52Write } from '../../terminal/osc52-policy'
 import { activateUnicode11 } from '../../terminal/unicode-width'
 import { useCopyFeedback } from '../../terminal/useCopyFeedback'
+import { useTerminalQuote } from '../../terminal/useTerminalQuote'
+import { QuotePill } from '../../terminal/QuotePill'
 import { pasteWithImageReceipt } from '../../terminal/image-paste-confirm'
 import { usePasteReceipt } from '../../terminal/usePasteReceipt'
 import { agentProcessInPane } from '../../terminal/live-work'
@@ -76,6 +79,7 @@ import {
   cursorPlacementSeq,
   seedPaint,
   stripTrailingNewline,
+  terminalKey,
   terminalKeyAction,
   toXtermText,
   applyLiveOptions,
@@ -241,7 +245,18 @@ export function ModalTerminal({
   const glassRef = useRef(glass)
   glassRef.current = glass
   const [dropping, setDropping] = useState(false)
-  const [uploading, setUploading] = useState(false)
+  // The SAME note the canvas node shows (state/uploadNotes.ts): keyed by the session-scoped
+  // terminal key, so an upload started on either view is visible on both and survives this modal
+  // closing mid-transfer.
+  const uploadKey = terminalKey(session.id, nodeId)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+  const uploadNote = useUploadNotes((s) => s.byKey[uploadKey])
   const pasteReceipt = usePasteReceipt()
   // Same copy feedback as the canvas node — a copy here is the same act as a copy there, including
   // the agent gate: a claude card stays silent because claude prints its own copy line.
@@ -249,6 +264,21 @@ export function ModalTerminal({
     hostRef,
     hasSelection: () => !!termRef.current?.hasSelection(),
     enabled: !reportsOwnCopy(spawn.agentId as AgentId | undefined)
+  })
+  // MIRROR TerminalNode: "Add to chat" for what was just copied out of an agent's terminal, quoted
+  // to the CARD's node. Not gated on `reportsOwnCopy` (Claude takes a quote too). The modal's own
+  // ⌘M view covers this viewer, so the funnel's `chatOpen` looks only inside the modal (the
+  // canvas node's ⌘M panel under the board is not what the person is looking at). The modal's ⌘M
+  // face laid over this viewer ends an offer made for the terminal.
+  const hostedReadOnly = useHostedReadOnly(session.id)
+  const quoteEnabled = !!(spawn.agentId ?? observedAgentId) && !hostedReadOnly
+  const quote = useTerminalQuote({
+    api,
+    nodeId,
+    agentId: spawn.agentId,
+    enabled: quoteEnabled,
+    covered: !!covered,
+    readStatus: () => agentStatusStore.getState().byId[nodeId]
   })
   // Right-click on a URL → the canvas node's link menu, URL rows only (file rows act on the active
   // project — see the link wiring in the lifecycle effect).
@@ -450,6 +480,14 @@ export function ModalTerminal({
         write: (text) => window.nodeTerminal.clipboard.writeText(text, { quiet: true })
       })
     )
+    // MIRROR TerminalNode: the same release offers "Add to chat" for a selection xterm owns. No
+    // registry here: this viewer never parks, and `quote.notify` keeps one identity for its life.
+    cleanups.push(
+      attachCopyOnSelect(term, {
+        enabled: () => true,
+        write: (text) => quote.notify(text)
+      })
+    )
 
     // MIRROR TerminalNode "WRITE-ONLY — `parseOsc52` returns null" — the OSC 52 clipboard-write path.
     // tmux's mouse is ON, so a drag-select in copy-mode emits OSC 52 to this client; this handler
@@ -462,7 +500,10 @@ export function ModalTerminal({
       if (text !== null) {
         handleOsc52Write(text, session.source, {
           write: (t) => window.nodeTerminal.clipboard.writeText(t),
-          notifyCopied: (t) => copy.notifyCopy(t),
+          notifyCopied: (t) => {
+            copy.notifyCopy(t)
+            quote.notify(t)
+          },
           shouldNotify: osc52Notice,
           toast: dispatchOsc52Toast
         })
@@ -572,6 +613,7 @@ export function ModalTerminal({
         accountId: spawn.accountId,
         sshRemote,
         requireRemote: spawn.sshRemoteTmux,
+        restoreScrollback: true,
         // Same local-login exemption as the canvas node (issue #1186).
         ...(isLocalOnSshCanvas(nodeId) ? { localOnSshCanvas: true } : {})
       }).catch((err: unknown): Error => (err instanceof Error ? err : new Error(String(err))))
@@ -642,7 +684,8 @@ export function ModalTerminal({
         replay: attachReplay({ parked: false, fresh: res.fresh, hasInitialCommand: false }),
         superseded: false,
         snapshot,
-        screen: res.screen
+        screen: res.screen,
+        coreSeeded: res.scrollbackSeeded
       })
       if (paint === 'snapshot') {
         if (snapshot) term.write(toXtermText(snapshot))
@@ -734,32 +777,37 @@ export function ModalTerminal({
       localDesktop: session.source === 'local' && !isBrowserRuntime(),
       viewerWindows: isWindowsPlatform()
     })
+    // MIRROR TerminalNode.insertFiles: raise at the DROP, so the window is focused while the
+    // upload runs — an unfocused window holds the spinner still (the idle animation gate).
+    if (opts.raiseWindow) window.nodeTerminal.focusWindow()
     let paths: string[]
     if (spawn.sshRemoteTmux) {
       // Uploads go over the master this card's PTY runs on — its scope, not the project's.
       const projectId = nodeUploadScope(spawn.ssh)
-      setUploading(true)
-      try {
-        paths = await droppedPaths(files, { sshRemoteTmux: true, projectId })
-      } finally {
-        setUploading(false)
-      }
+      const note = startUploadNote(uploadKey, uploadingLabel(files))
+      paths = await droppedPaths(files, { sshRemoteTmux: true, projectId }).catch(() => [])
+      if (paths.length) note.done()
+      else note.fail('Upload failed')
     } else if (needsWrite) {
-      setUploading(true)
-      try {
-        paths = await droppedPaths(files, { sshRemoteTmux: false, projectId: '', dialect })
-      } finally {
-        setUploading(false)
-      }
+      const note = startUploadNote(uploadKey, 'Saving pasted file…')
+      paths = await droppedPaths(files, { sshRemoteTmux: false, projectId: '', dialect }).catch(
+        () => []
+      )
+      if (paths.length) note.done()
+      else note.fail('Could not save the pasted file')
     } else {
       paths = await droppedPaths(files, { sshRemoteTmux: false, projectId: '', dialect })
     }
     if (!paths.length) return
-    // A drag-drop from another OS app doesn't bring our window forward (esp. macOS), so the
-    // drag-source keeps keyboard focus — the user's next keystrokes would land in the wrong app.
-    // Raise our window FIRST, then focus the terminal, so typing after the drop reaches it.
-    // A paste came from this window, which already has focus.
-    if (opts.raiseWindow) window.nodeTerminal.focusWindow()
+    if (!mountedRef.current) {
+      const text = paths.join(' ') + ' '
+      // The modal was closed while the upload ran, and its viewer (this xterm) went with it. The
+      // session itself is untouched, so the path still goes in — through tmux.
+      void api.pty.sendText(nodeId, text, { enter: false }).catch(() => {})
+      return
+    }
+    // (The window was already raised at the drop, above — otherwise the drag source would keep
+    // keyboard focus and the user's next keystrokes would land in the wrong app.)
     term.focus()
     // Same receipt as the canvas node (TerminalNode.insertFiles): attached only once the pane
     // shows it.
@@ -809,13 +857,26 @@ export function ModalTerminal({
       onDrop={onDrop}
       onPasteCapture={onPaste}
     >
-      {uploading && <div className="kanban-modal__upload">Uploading…</div>}
+      {uploadNote && (
+        <div className={`term-node__upload kanban-modal__upload${uploadNote.failed ? ' failed' : ''}`}>
+          {!uploadNote.failed && <span className="term-node__upload-spin" />}
+          {uploadNote.text}
+        </div>
+      )}
       {/* Same pill, same class, same corner as the canvas node — one session seen twice should
           not speak in two different voices. */}
       {copy.feedback && (
         <div className={`term-copy-pill term-copy-pill--${copy.feedback.kind}`}>
           {copy.feedback.label}
         </div>
+      )}
+      {quote.offer !== null && !covered && (
+        <QuotePill
+          text={quote.offer}
+          onAdd={quote.add}
+          onDismiss={quote.clear}
+          raised={!reportsOwnCopy(spawn.agentId as AgentId | undefined)}
+        />
       )}
       {pasteReceipt.receipt && (
         <div className={`term-paste-pill${pasteReceipt.receipt.ok ? '' : ' term-paste-pill--warn'}`}>

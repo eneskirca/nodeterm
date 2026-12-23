@@ -8,12 +8,18 @@
 // Never a blind paste: zsh's rc/ZLE setup FLUSHES the tty (#556) and a canonical-mode line is cut
 // at the tty's cap (#706). A tmux paste is not immune to either, which is why the desktop rule
 // "launches use the echo-verified writer, not sendText" now covers this path too.
-import { deliverCommand, type DeliveryIo, type DeliveryOutcome } from '../shared/command-delivery'
+import {
+  cleanEcho,
+  deliverCommand,
+  echoedIntact,
+  type DeliveryIo,
+  type DeliveryOutcome
+} from '../shared/command-delivery'
 import { isLaunchShell } from '../shared/agents/pane'
 import type { HeadlessLaunchRequest, HeadlessLaunchResult } from '../shared/headless-launch'
 import { trustsFreshShell } from '../shared/launch-trust'
 import { shellKillLineSequence } from '../shared/shell-kill-line'
-import type { PtyCreateOptions, PtyCreateResult } from '../shared/types'
+import type { PaneKeysResult, PtyCreateOptions, PtyCreateResult } from '../shared/types'
 
 /** Same numbers as TerminalNode's `whenShellSettled`: 200 ms of quiet after output = prompt is up;
  *  1500 ms of total silence = write anyway. */
@@ -23,6 +29,11 @@ export const SETTLE_CAP_MS = 1500
  *  than every SETTLE_QUIET_MS (a spinner, a chatty rc file) never goes quiet, and nothing else would
  *  end the wait. */
 export const SETTLE_MAX_MS = 5000
+/** How long a releasing launch waits for output after an Enter it wrote through the client (no
+ *  server path, or an unverified line). The client is killed on release, and a client killed in the
+ *  same tick as the Enter write can die before it passes that Enter on. Output after the Enter is
+ *  taken as the Enter having arrived; none within this bound fails the launch (it keeps Run now). */
+export const ENTER_FORWARD_MAX_MS = 1000
 
 export interface HeadlessLaunchDeps {
   persistentSpawnAvailable(): boolean
@@ -31,6 +42,11 @@ export interface HeadlessLaunchDeps {
   writeHeadless(persistKey: string, data: string): boolean
   onOutput(persistKey: string, cb: (chunk: string) => void): () => void
   releaseHeadless(persistKey: string): void
+  /** Types into the pane through the tmux SERVER and answers once tmux has the keys. A releasing
+   *  launch sends its final Enter this way, because a byte written to the client it is about to
+   *  kill is not yet the server's. Absent, or `unsupported-backend` (Zellij, the session host): the
+   *  Enter goes through the client and the client is kept until output follows it. */
+  sendPaneKeys?(persistKey: string, data: string): Promise<PaneKeysResult>
   /** Test seam; production uses SETTLE_QUIET_MS / SETTLE_CAP_MS / SETTLE_MAX_MS. */
   timing?: { quietMs: number; capMs: number; maxMs?: number }
 }
@@ -110,7 +126,7 @@ export async function launchHeadless(
       if (!isLaunchShell(pane)) return { outcome: 'failed', reason: 'no-shell', fresh }
     }
     const killLine = shellKillLineSequence(undefined, req.ptyOptions.shell)
-    const outcome = await deliver(deps, key, req.command, killLine, !fresh)
+    const outcome = await deliver(deps, key, req.command, killLine, !fresh, !!req.release)
     return outcome === 'submitted'
       ? { outcome: 'delivered', fresh }
       : { outcome: 'failed', reason: outcome, fresh }
@@ -165,23 +181,113 @@ function deliver(
   key: string,
   command: string,
   killLine: string,
-  clearFirst: boolean
+  clearFirst: boolean,
+  releasing: boolean
 ): Promise<DeliveryOutcome> {
   return new Promise((resolve) => {
+    // The caller kills the client right after this resolves. A byte written to that client in the
+    // same tick may never reach the tmux server, so a releasing launch does not trust the client
+    // with its final Enter: the server types it (`sendPaneKeys`, acknowledged), and where that is not
+    // available the client is kept until output follows the Enter, or ENTER_FORWARD_MAX_MS.
+    const viaServer = releasing && typeof deps.sendPaneKeys === 'function'
+    // Whether the shell echoed the line, read the delivery's way (both ends, per attempt). Only a
+    // VERIFIED line gets the server's Enter: `sendPaneKeys` first takes a pane out of copy mode,
+    // so on an unverified line (a pane in copy mode swallows the typing and echoes nothing) it
+    // would submit whatever draft sat at the prompt. An unverified line keeps the client's Enter.
+    let echoed = ''
+    let lineVerified = false
+    let enterHeld = false
+    let enterWritten = false
+    let outputAfterEnter = false
+    let enterForwarded: (() => void) | undefined
+    let stopWatching: (() => void) | undefined
+    try {
+      // Opened before anything is typed, so output caused by the Enter cannot slip past it. Only
+      // output after the Enter write counts: a repaint while the line is being verified does not.
+      stopWatching = releasing
+        ? deps.onOutput(key, (chunk) => {
+            if (!enterWritten && !enterHeld) {
+              echoed += cleanEcho(chunk)
+              if (echoedIntact(echoed, command)) lineVerified = true
+              return
+            }
+            if (!enterWritten) return
+            outputAfterEnter = true
+            enterForwarded?.()
+          })
+        : undefined
+    } catch {
+      // No tap: the delivery would open one too and fail the same way.
+      resolve('cancelled')
+      return
+    }
+    const writeClient = (data: string): void => {
+      if (data === '\r') enterWritten = true
+      // A refused write means client 0 no longer holds the session: end the delivery (cancelled)
+      // rather than keep typing into nothing.
+      if (!deps.writeHeadless(key, data)) throw new Error('headless write refused')
+    }
     const io: DeliveryIo = {
       write: (data) => {
-        // A refused write means client 0 no longer holds the session: end the delivery (cancelled)
-        // rather than keep typing into nothing.
-        if (!deps.writeHeadless(key, data)) throw new Error('headless write refused')
+        // The delivery's final Enter, held back for the server (only the submit writes a bare CR).
+        if (viaServer && data === '\r') {
+          enterHeld = true
+          return
+        }
+        // Each attempt types the line afresh after a kill-line: its echo is judged on its own.
+        if (data === command) {
+          echoed = ''
+          lineVerified = false
+        }
+        writeClient(data)
       },
       onData: (cb) => deps.onOutput(key, cb)
+    }
+    const finish = (outcome: DeliveryOutcome): void => {
+      stopWatching?.()
+      resolve(outcome)
+    }
+    // A client-written Enter counts once output follows it. Nothing within ENTER_FORWARD_MAX_MS is
+    // no confirmation at all, so the launch fails and keeps its Run now (which proves a shell
+    // owns the pane before it types anything) rather than reporting a start nobody saw.
+    const awaitForwarded = (): void => {
+      if (outputAfterEnter) return finish('submitted')
+      const timer = setTimeout(() => {
+        enterForwarded = undefined
+        finish('cancelled')
+      }, ENTER_FORWARD_MAX_MS)
+      enterForwarded = () => {
+        clearTimeout(timer)
+        enterForwarded = undefined
+        finish('submitted')
+      }
+    }
+    const enterThroughClient = (): void => {
+      try {
+        writeClient('\r')
+      } catch {
+        return finish('cancelled')
+      }
+      awaitForwarded()
+    }
+    const settled = (outcome: DeliveryOutcome): void => {
+      if (outcome !== 'submitted' || !releasing) return finish(outcome)
+      if (!enterHeld) return awaitForwarded()
+      if (!lineVerified) return enterThroughClient()
+      void (deps.sendPaneKeys as NonNullable<HeadlessLaunchDeps['sendPaneKeys']>)(key, '\r')
+        .catch((): PaneKeysResult => ({ ok: false, reason: 'failed' }))
+        .then((sent) => {
+          if (sent.ok) return finish('submitted')
+          if (sent.reason !== 'unsupported-backend') return finish('cancelled')
+          enterThroughClient()
+        })
     }
     try {
       // A live session may hold a half-typed line; start clean, as the manual Run now path does.
       if (clearFirst) io.write(killLine)
-      deliverCommand(io, command, resolve, { killLine })
+      deliverCommand(io, command, settled, { killLine })
     } catch {
-      resolve('cancelled')
+      finish('cancelled')
     }
   })
 }

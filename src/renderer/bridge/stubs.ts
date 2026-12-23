@@ -273,7 +273,8 @@ export function buildStubApi(): Omit<
     announcements: {
       fetch: () => Promise.resolve([]),
       // The Server Edition does not read the check feed, so there is never a popup to show.
-      popups: () => Promise.resolve([])
+      popups: () => Promise.resolve([]),
+      popupImage: () => Promise.resolve(null)
     },
     license: {
       upgrade: U('license.upgrade'),
@@ -733,25 +734,6 @@ export function buildStubApi(): Omit<
     stationHandover: {
       list: async () => [],
       onChanged: noopUnsub
-    },
-    // Live links are created on the machine that runs the terminal. The Server Edition overrides this
-    // with the real bridge (`buildWatchLinkApi`); a relay tab keeps it — the peer's terminals are not
-    // this machine's to publish (and every `watchLink:` channel is host-only on the peer anyway).
-    watchLink: {
-      create: async () => ({ ok: false, error: 'unsupported' }),
-      list: async () => [],
-      revoke: async () => {},
-      revokeAll: async () => 'unsupported' as const,
-      kick: async () => false,
-      sendChat: async () => null,
-      chatHistory: async () => [],
-      setControl: async () => false,
-      setPassword: async () => false,
-      allowControl: async () => false,
-      controlSupport: async () => 'unknown' as const,
-      onState: noopUnsub,
-      onChat: noopUnsub,
-      onNotice: noopUnsub
     },
     // Governs nothing by default. The Server Edition overrides it with the real bridge
     // (`buildCanvasAuthorityApi`); a relay tab answers from its own connection (relay-api.ts).

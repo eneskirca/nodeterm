@@ -10,8 +10,9 @@ import { linkedClaudeConfigDirFor } from './claude-config-dir'
 import { platform } from './platform'
 import { capText, toolBody } from './chat-tool-body'
 import { isRecord } from '../shared/is-record'
+import { CLAUDE_TOOL_INTERRUPT_MARKER, claudeInterruptMarkerOf } from '../shared/agents/claude-interrupt'
 import { ASK_USER_QUESTION_TOOL, readQuestions } from '../shared/agents/permission-answer'
-import { BASH_COMMAND_TOOL, CHAT_TOOL_ARG_MAX, COMMAND_OUTPUT_TOOL } from '../shared/chat-command'
+import { BASH_COMMAND_TOOL, BASH_OUTPUT_MAX, CHAT_TOOL_ARG_MAX, COMMAND_OUTPUT_TOOL } from '../shared/chat-command'
 import {
   AGENT_MESSAGE_TOOL,
   BACKGROUND_TASK_TOOL,
@@ -19,6 +20,7 @@ import {
   SYSTEM_TOOL,
   expandPastedContent
 } from '../shared/chat-system-records'
+import { teammateElementText, teammateElements, type TeammateElement } from './chat-teammate'
 
 // Transcript root for a managed account (its `projects` dir) or the system default
 // (`~/.claude/projects` when accountId is undefined — bit-for-bit the old behavior). Impure
@@ -117,6 +119,13 @@ function outputText(tags: Map<string, string>): string {
     .join('\n')
 }
 
+/** A command's output as its tool part's `result`. A `!` command's keeps its lines, capped at
+ *  BASH_OUTPUT_MAX (the chat view shows the first line under the command, all of it when opened); a
+ *  slash command's is summarized like a tool result. */
+function commandOutputResult(family: 'slash' | 'bash', text: string): string {
+  return family === 'bash' ? text.slice(0, BASH_OUTPUT_MAX) : summarizeResult(text)
+}
+
 /** A command's arg: trimmed, then capped like `toolArg` (the composer's `sentCommand` agrees). */
 const capArg = (v: string | undefined): string => (v ?? '').trim().slice(0, CHAT_TOOL_ARG_MAX)
 
@@ -154,11 +163,17 @@ export function queuedHumanPrompt(o: { type?: unknown; attachment?: unknown }): 
   if (a.type !== 'queued_command' || a.commandMode !== 'prompt' || a.isMeta === true) return null
   const origin = originKind(a.origin)
   if (a.origin != null && origin !== 'human') return null
+  return queuedPromptText(a.prompt)
+}
+
+/** A queued_command's `prompt` as text: a string as is; an array's `text` blocks (non-empty string
+ *  `text` only) joined by `\n`; anything else empty. Null when the text is blank. */
+function queuedPromptText(prompt: unknown): string | null {
   const text =
-    typeof a.prompt === 'string'
-      ? a.prompt
-      : Array.isArray(a.prompt)
-        ? a.prompt
+    typeof prompt === 'string'
+      ? prompt
+      : Array.isArray(prompt)
+        ? prompt
             .map((b: unknown) =>
               b && typeof b === 'object' && (b as { type?: unknown }).type === 'text' && typeof (b as { text?: unknown }).text === 'string'
                 ? (b as { text: string }).text
@@ -168,6 +183,117 @@ export function queuedHumanPrompt(o: { type?: unknown; attachment?: unknown }): 
             .join('\n')
         : ''
   return text.trim() === '' ? null : text
+}
+
+// ── A Claude subagent's own transcript (`ChatParseOptions.subagentFile`) ─────────────────────────
+// MEASURED on Claude Code 2.1.326 (the fixtures README, "Subagent files"): a person can message a
+// background subagent from the TUI, and the message is recorded ONLY in the subagent's file, in one
+// of two shapes. To a RUNNING subagent: an `attachment` record `{type:'queued_command', prompt,
+// source_uuid, origin:{kind:'human'}, isMeta:true}` — the same shape a peer or coordinator message
+// has in a MAIN transcript, which is why this reading is scoped to a subagent read. To a FINISHED
+// subagent (revived): a `type:'user'` record with `isMeta:true` and `origin:{kind:'human'}` whose
+// content is the CLI's wrapper around the words. Both wrapper strings are the CLI's own (`TQe` /
+// `QYe` in the 2.1.326 bundle), and so is the unwrap rule: both ends must match exactly.
+
+/** The CLI's wrapper around a person's message to a busy (or revived) agent: the head. */
+export const SUBAGENT_MESSAGE_HEAD = 'The user sent a new message while you were working:\n'
+/** The CLI's wrapper around a person's message: the tail. */
+export const SUBAGENT_MESSAGE_TAIL =
+  '\n\nThis is how Claude Code surfaces messages the user sends mid-turn \u2014 within the running turn, ' +
+  'often alongside the next tool result, rather than as a separate conversation turn. Address the message ' +
+  'above as you continue this turn.'
+
+const REMINDER_OPEN = '<system-reminder>'
+const REMINDER_CLOSE = '</system-reminder>'
+
+/**
+ * `text` without `<system-reminder>` markup, which is the harness's, never the person's: when the
+ * whole text is ONE reminder element its body is kept (the CLI renders a queued message that way);
+ * otherwise every complete element is removed with its body (an unclosed open tag is left as is).
+ * `indexOf` scans only, each moving forward: linear on any input.
+ */
+function withoutReminders(text: string): string {
+  const t = text.trim()
+  if (
+    t.startsWith(REMINDER_OPEN) &&
+    t.indexOf(REMINDER_OPEN, REMINDER_OPEN.length) < 0 &&
+    t.endsWith(REMINDER_CLOSE) &&
+    t.indexOf(REMINDER_CLOSE) === t.lastIndexOf(REMINDER_CLOSE)
+  ) {
+    let inner = t.slice(REMINDER_OPEN.length, t.length - REMINDER_CLOSE.length)
+    if (inner.startsWith('\n')) inner = inner.slice(1)
+    if (inner.endsWith('\n')) inner = inner.slice(0, -1)
+    return inner
+  }
+  let out = ''
+  let from = 0
+  for (;;) {
+    const open = text.indexOf(REMINDER_OPEN, from)
+    if (open < 0) break
+    const close = text.indexOf(REMINDER_CLOSE, open + REMINDER_OPEN.length)
+    if (close < 0) break
+    out += text.slice(from, open)
+    from = close + REMINDER_CLOSE.length
+  }
+  if (from === 0) return text
+  out += text.slice(from)
+  let start = 0
+  while (out.charCodeAt(start) === 0x0a) start++
+  return out.slice(start).trimEnd()
+}
+
+/**
+ * A person's message to a subagent as the person wrote it: reminder markup removed
+ * (`withoutReminders`), then the CLI's wrapper — the exact head AND tail, the CLI's own unwrap rule;
+ * when only the head matches (a CLI that changed its tail), the head alone. Text with no wrapper is
+ * returned as is.
+ */
+export function unwrapSubagentMessage(text: string): string {
+  const t = withoutReminders(text)
+  if (!t.startsWith(SUBAGENT_MESSAGE_HEAD)) return t
+  if (t.length >= SUBAGENT_MESSAGE_HEAD.length + SUBAGENT_MESSAGE_TAIL.length && t.endsWith(SUBAGENT_MESSAGE_TAIL)) {
+    return t.slice(SUBAGENT_MESSAGE_HEAD.length, t.length - SUBAGENT_MESSAGE_TAIL.length)
+  }
+  return t.slice(SUBAGENT_MESSAGE_HEAD.length)
+}
+
+/** The revived-subagent shape: a `user` record, `isMeta`, from a person. */
+function isSubagentPersonRecord(o: { type?: unknown; isMeta?: unknown; origin?: unknown }): boolean {
+  return o.type === 'user' && o.isMeta === true && originKind(o.origin) === 'human'
+}
+
+/** The running-subagent shape: a `queued_command` attachment from a person, as its prompt text. */
+function subagentQueuedPrompt(o: { type?: unknown; attachment?: unknown }): string | null {
+  if (o.type !== 'attachment' || !isRecord(o.attachment)) return null
+  const a = o.attachment
+  if (a.type !== 'queued_command' || originKind(a.origin) !== 'human') return null
+  return queuedPromptText(a.prompt)
+}
+
+/**
+ * The ids that name the MESSAGE a record carries — the CLI's own rule for a record's identity: its
+ * `uuid`, plus a queued attachment's `source_uuid` (the CLI sends the queued message to the model as
+ * a user message with that uuid) or a user record's `sentAsUuid`. Two records naming one id are one
+ * message, drawn once.
+ */
+function messageIds(o: { type?: unknown; uuid?: unknown; sentAsUuid?: unknown; attachment?: unknown }): string[] {
+  const ids: string[] = []
+  const add = (v: unknown): void => {
+    if (typeof v === 'string' && v) ids.push(v)
+  }
+  add(o.uuid)
+  if (o.type === 'attachment') add(isRecord(o.attachment) ? o.attachment.source_uuid : undefined)
+  else add(o.sentAsUuid)
+  return ids
+}
+
+/** A person's message content (a string, or an array's `text` blocks) unwrapped; other blocks as is. */
+function unwrapSubagentContent(content: unknown): unknown {
+  if (typeof content === 'string') return unwrapSubagentMessage(content)
+  if (!Array.isArray(content)) return content
+  return content.map((c: unknown) =>
+    isRecord(c) && c.type === 'text' && typeof c.text === 'string' ? { ...c, text: unwrapSubagentMessage(c.text) } : c
+  )
 }
 
 export function classifyLocalCommand(content: string): LocalCommandRecord | null {
@@ -197,6 +323,9 @@ export function classifyLocalCommand(content: string): LocalCommandRecord | null
 //                      `<agent-message from="…">` (a subagent hand-back) or `<cross-session-message
 //                      from="…" from-name="…" from-mode="…">` element + a fixed instruction trailer.
 //   auto-continuation / coordinator  (isMeta)  plain text.
+//   (no origin)        an agent team's teammate: "Another Claude session sent a message:\n" + one or
+//                      more `<teammate-message teammate_id="…">` elements + a fixed trailer, with no
+//                      `origin` / `promptSource` / `isMeta` at all (core/chat-teammate.ts).
 // Each renders as ONE assistant tool part — the #991 local-command pattern: no new role, part kind
 // or field, so a v1 decoder (the phone) reads it as an ordinary tool chip. A human paste
 // (`<pasted_content id="…">…</pasted_content id="…">` inside typed text) stays the user's bubble.
@@ -346,7 +475,36 @@ export function classifySystemRecord(
   }
   if (kind === 'peer') return peerMessage(content)
   if (kind === 'auto-continuation' || kind === 'coordinator') return fallback(SYSTEM_TOOL, content)
+  const team = teammateElements(rec, content)
+  if (team !== null) return teammateRecord(team)
   return null
+}
+
+/** A teammate record (core/chat-teammate.ts) as ONE `Agent message` part: `arg` names the sender(s),
+ *  `result` holds each element as text. The rich read draws `teammate` parts instead. */
+function teammateRecord(team: TeammateElement[]): SystemRecord {
+  const senders = [...new Set(team.map((el) => (el.unverified ? `${el.from} (unverified)` : el.from)))]
+  return {
+    name: AGENT_MESSAGE_TOOL,
+    arg: capArg(senders.join(', ')),
+    result: capResult(team.map(teammateElementText).join('\n\n'))
+  }
+}
+
+/** A teammate element as the `teammate` part the rich read draws. */
+function teammatePart(el: TeammateElement): Extract<ChatPart, { kind: 'teammate' }> {
+  return { kind: 'teammate', ...el }
+}
+
+/** What a tool call cancelled by an interrupt shows as its result (`ChatParseOptions.rich`). */
+export const INTERRUPTED_TOOL_RESULT = 'Interrupted'
+
+/** The result Claude Code writes for a tool call the user cancelled or refused. MEASURED on 2.1.285
+ *  (`__fixtures__/claude/interrupt-capture.json`): an `is_error` tool_result starting with this. */
+const TOOL_REJECTION_PREFIX = "The user doesn't want to proceed with this tool use."
+
+function isToolRejection(c: { is_error?: unknown; content?: unknown }): boolean {
+  return c.is_error === true && summarizeResult(c.content).startsWith(TOOL_REJECTION_PREFIX)
 }
 
 /** A system record's tool part (`result` only when non-empty). */
@@ -378,10 +536,33 @@ export interface ChatParseOptions {
    * default, like `thinking`: the golden fixtures and the phone's `chat.page` never set it.
    * Also: a `diff` on each `Edit` / `Write` tool part whose input reads (`toolDiff`), a
    * `Compaction` chip for each context compaction (`compactionPart`) in place of the long summary
-   * record the model continues from, which is skipped, and a checklist `body` on each `TodoWrite`
-   * tool part whose `todos` read (`toolBody`).
+   * record the model continues from, which is skipped, a checklist `body` on each `TodoWrite`
+   * tool part whose `todos` read (`toolBody`), and a `teammate` part for each message of an agent
+   * team's teammate (`teammateElements`) in place of the one `Agent message` chip.
    */
   rich?: boolean
+  /**
+   * The records are a Claude SUBAGENT's own transcript (`subagents/agent-<id>.jsonl`), not a main
+   * one. Honoured only together with `rich`, and set by core in exactly one place: the parser of a
+   * read that carries `subagent` (`readChatPage`). It adds three readings, and only these:
+   * - the file's first non-`isMeta` `user` record, when it is a sidechain record and the read holds
+   *   the file's first line (byte 0), is the subagent's TASK: a user message with `task: true`
+   *   (string content as one text part whatever it looks like — it is the prompt the parent wrote);
+   * - a `queued_command` attachment with `origin.kind: 'human'` is the person's message to the
+   *   running subagent: a user message with its `prompt`;
+   * - a `user` record with `isMeta: true` and `origin.kind: 'human'` is the person's message to the
+   *   finished subagent: a user message with the CLI's wrapper and reminder markup removed
+   *   (`unwrapSubagentMessage`).
+   * One bubble per message: records naming the same message (`messageIds`) are drawn once. In a
+   * MAIN transcript an `isMeta` queued attachment is a peer message, which is why none of this runs
+   * there.
+   *
+   * Precondition: the task reading trusts offset 0 to mean the file's first line. A paged read
+   * (`parseChatWindow`) carries real byte offsets; an UNPAGED caller (`parseChatMessages`, which
+   * hands every line offset 0) must therefore hand the WHOLE file from its start, never a tail.
+   * Core's only setter is a paged read.
+   */
+  subagentFile?: boolean
 }
 
 /**
@@ -589,6 +770,79 @@ export function lineTime(v: unknown): number | undefined {
   return Number.isFinite(t) ? t : undefined
 }
 
+/** The fields `abandonedPromptUuids` reads from a parsed record. */
+interface TreeFields {
+  type?: unknown
+  uuid?: unknown
+  parentUuid?: unknown
+  isSidechain?: unknown
+  isMeta?: unknown
+  message?: { content?: unknown }
+}
+
+/** A typed prompt: a non-blank string, or an array with a text part and no tool_result. */
+function isPromptContent(content: unknown): boolean {
+  if (typeof content === 'string') return content.trim() !== ''
+  if (!Array.isArray(content)) return false
+  let text = false
+  for (const c of content as Array<{ type?: unknown; text?: unknown }>) {
+    if (!c || typeof c !== 'object') continue
+    if (c.type === 'tool_result') return false
+    if (c.type === 'text' && typeof c.text === 'string' && c.text !== '') text = true
+  }
+  return text
+}
+
+function hasToolResult(content: unknown): boolean {
+  return Array.isArray(content) && content.some((c) => !!c && typeof c === 'object' && (c as { type?: unknown }).type === 'tool_result')
+}
+
+/**
+ * The uuids of prompts the model never received. A transcript is a TREE: each record names its
+ * `parentUuid`, and the model is sent the chain from the newest record back to the root. When a
+ * prompt's request is cancelled before anything answers it (Esc on a queued prompt, or Esc right
+ * after sending, which puts the text back in the input), claude leaves the prompt record in the
+ * file and attaches the next prompt to the SAME parent, so the cancelled one becomes a dead end.
+ * Measured over 133 transcripts (5,886 prompts): 6 such records, and in every one the model never
+ * saw the text (5 were re-sent after an edit, one was a raw `/compact` recorded twice).
+ *
+ * A prompt is abandoned when no record in these lines has it as its parent AND a later
+ * user/assistant record (not a sidechain, not a tool result) has the same parent. The tool-result
+ * exclusion is measured (1 of 9 matches over 306 transcripts, 2,899 prompts): a prompt typed
+ * during a pending tool call is a childless sibling of that call's result, and the request that
+ * follows carries the prompt text. Both checks see only the lines
+ * given, so on a paged read a sibling in a NEWER window is missed and the prompt is shown, as
+ * before. A prompt the model did answer is safe: claude writes its first child right after it
+ * (measured in the 10 prompts that have both a child and a later sibling), so any window holding
+ * the sibling holds the child too. Records without string `uuid` / `parentUuid` are never hidden.
+ */
+function abandonedPromptUuids(records: readonly TreeFields[]): Set<string> {
+  const hasChild = new Set<string>()
+  // Per parent, the index and uuid of each user/assistant record on the main thread.
+  const byParent = new Map<string, Array<{ i: number; uuid: unknown }>>()
+  records.forEach((o, i) => {
+    if (typeof o.parentUuid !== 'string') return
+    hasChild.add(o.parentUuid)
+    // A tool-result record is never the re-send that marks its sibling abandoned: a prompt typed
+    // while a tool call is pending shares that call's parent with the result (the interrupt marker
+    // and the answer hang off the RESULT), and the model receives both in one request.
+    if ((o.type === 'user' || o.type === 'assistant') && o.isSidechain !== true && !hasToolResult(o.message?.content)) {
+      const list = byParent.get(o.parentUuid) ?? []
+      list.push({ i, uuid: o.uuid })
+      byParent.set(o.parentUuid, list)
+    }
+  })
+  const out = new Set<string>()
+  records.forEach((o, i) => {
+    if (o.type !== 'user' || o.isSidechain === true || o.isMeta === true) return
+    if (typeof o.uuid !== 'string' || typeof o.parentUuid !== 'string') return
+    if (hasChild.has(o.uuid) || !isPromptContent(o.message?.content)) return
+    const later = (byParent.get(o.parentUuid) ?? []).some((s) => s.i > i && s.uuid !== o.uuid)
+    if (later) out.add(o.uuid)
+  })
+  return out
+}
+
 function parseChatRecords(
   records: Iterable<{ raw: string; offset: number }>,
   paged: boolean,
@@ -612,23 +866,53 @@ function parseChatRecords(
   // The stamp of the newest `user` record so far, hidden meta lines included: when the request a
   // thinking record answers was made, so its `ms` (see the type). Read only on the opt-in branch.
   let lastUserAt: number | undefined
+  // The tool part the LAST user/assistant record rejected (Claude's canned "doesn't want to proceed"
+  // result), for an interrupt marker right after it. Read only on the opt-in branch.
+  let rejectedTool: Extract<ChatPart, { kind: 'tool' }> | null = null
+  // A subagent file (see `ChatParseOptions.subagentFile`; only with `rich`).
+  const subagent = opts?.rich === true && opts.subagentFile === true
+  // Whether the read holds the file's first line: the task is the FILE's first user record, which a
+  // window that starts later cannot name. An unpaged read is handed whole lines (offset 0).
+  let atFileStart = false
+  // The task is still to come / the current record is it.
+  let taskPending = false
+  let taskRecord = false
+  // Ids of the person's messages already drawn (`messageIds`), for one bubble per message. A
+  // record's ids are recorded when its bubble is DRAWN (`push`), never before: a form that unwraps
+  // to nothing must not hide the other form of the same message.
+  const drawnIds = new Set<string>()
+  const alreadyDrawn = (o: Parameters<typeof messageIds>[0]): boolean => messageIds(o).some((id) => drawnIds.has(id))
+  // The current record when it carries a person's message: `push` records its ids.
+  let personRecord: Parameters<typeof messageIds>[0] | null = null
   const push = (m: ChatMessage, offset: number): void => {
     awaitingOutput = null
+    if (personRecord !== null && m.role === 'user') {
+      for (const id of messageIds(personRecord)) drawnIds.add(id)
+      personRecord = null
+    }
+    const base = taskRecord && m.role === 'user' ? { ...m, task: true as const } : m
     // `at` rides BOTH paths (additive): the time the line was written, for the thread's relative
     // timestamp. Absent when the line states none — never a made-up time.
-    const withAt = at === undefined ? m : { ...m, at }
+    const withAt = at === undefined ? base : { ...base, at }
     messages.push(paged ? { ...withAt, key: offset } : withAt)
   }
-  for (const { raw, offset } of records) {
-    if (!raw.trim()) continue
-    let o: Parameters<typeof isHiddenMetaRecord>[0] & {
+  type Rec = Parameters<typeof isHiddenMetaRecord>[0] &
+    TreeFields & {
       timestamp?: unknown
       effort?: unknown
       subtype?: unknown
       compactMetadata?: unknown
       isCompactSummary?: unknown
+      attachment?: unknown
+      sentAsUuid?: unknown
       message?: { content?: unknown; model?: unknown }
     }
+  // Parsed once, up front: whether a prompt was abandoned depends on records AFTER it.
+  const parsed: Array<{ o: Rec; offset: number }> = []
+  for (const { raw, offset } of records) {
+    if (offset === 0) atFileStart = true
+    if (!raw.trim()) continue
+    let o: Rec
     try {
       o = JSON.parse(raw)
     } catch {
@@ -637,11 +921,26 @@ function parseChatRecords(
     // `null` / a number / a string parse fine and would throw on the reads below, failing the whole
     // page over one line another program wrote. One bad line costs one line (the Swift port agrees).
     if (!o || typeof o !== 'object' || Array.isArray(o)) continue
+    parsed.push({ o, offset })
+  }
+  const abandoned = abandonedPromptUuids(parsed.map((p) => p.o))
+  taskPending = subagent && atFileStart
+  for (const { o, offset } of parsed) {
+    taskRecord = false
+    personRecord = null
+    // A prompt the model never received (see `abandonedPromptUuids`). Skipped before anything else,
+    // so it moves no clock and attaches to nothing.
+    if (typeof o.uuid === 'string' && abandoned.has(o.uuid)) continue
     // Before the meta check: a hidden user line is still a request the model answers.
     if (o.type === 'user') lastUserAt = lineTime(o.timestamp)
     if (isHiddenMetaRecord(o)) continue
+    // The first non-meta user record of a subagent file is its task (only a sidechain record is).
+    if (taskPending && o.type === 'user' && o.isMeta !== true) {
+      taskPending = false
+      taskRecord = o.isSidechain === true
+    }
     at = lineTime(o.timestamp)
-    const content = o.message?.content
+    let content = o.message?.content
     if (paged && o.type === 'assistant' && o.message?.model !== SYNTHETIC_MODEL) {
       model = metaString(o.message?.model)
       effort = metaString(o.effort)
@@ -654,6 +953,34 @@ function parseChatRecords(
       continue
     }
     if (opts?.rich && o.type === 'user' && o.isCompactSummary === true) continue
+    // Opt-in (see `ChatParseOptions.rich`): an interrupt marker is Claude's, not the user's words.
+    // A tool call it cancelled was answered just before with a canned rejection ("The user doesn't
+    // want to proceed with this tool use…"), which reads as the tool's output; it says Interrupted.
+    const interrupt = opts?.rich && o.type === 'user' ? claudeInterruptMarkerOf(content) : null
+    if (interrupt !== null) {
+      if (interrupt === CLAUDE_TOOL_INTERRUPT_MARKER && rejectedTool) rejectedTool.result = INTERRUPTED_TOOL_RESULT
+      rejectedTool = null
+      push({ role: 'assistant', parts: [{ kind: 'interrupt' }] }, offset)
+      continue
+    }
+    if (o.type === 'user' || o.type === 'assistant') rejectedTool = null
+    // A subagent's task: string content is the parent's prompt, drawn as one text part whatever it
+    // looks like (it is not a system record or a command). Array content takes the user branch.
+    if (taskRecord && typeof content === 'string') {
+      if (content.trim()) push({ role: 'user', parts: [{ kind: 'text', text: userTextOf(content, opts) }] }, offset)
+      continue
+    }
+    // The person's message to a finished subagent (see `ChatParseOptions.subagentFile`).
+    if (subagent && isSubagentPersonRecord(o)) {
+      if (alreadyDrawn(o)) continue
+      // Array content falls through to the user branch, whose push records the ids too.
+      personRecord = o
+      content = unwrapSubagentContent(content)
+      if (typeof content === 'string') {
+        if (content.trim()) push({ role: 'user', parts: [{ kind: 'text', text: userTextOf(content, opts) }] }, offset)
+        continue
+      }
+    }
     if (o.type === 'assistant' && Array.isArray(content)) {
       const parts: ChatPart[] = []
       for (const c of content as Array<{
@@ -707,6 +1034,7 @@ function parseChatRecords(
         tool_use_id?: string
         content?: unknown
         source?: unknown
+        is_error?: unknown
       }>) {
         if (!c || typeof c !== 'object') continue
         // A non-string `text` is passed through as before; only a string is a paste to expand.
@@ -720,6 +1048,7 @@ function parseChatRecords(
           const s = summarizeResult(c.content)
           if (tool) {
             if (s) tool.result = s
+            if (opts?.rich && isToolRejection(c)) rejectedTool = tool
           } else if (paged && s && typeof c.tool_use_id === 'string' && c.tool_use_id) {
             // Its tool_use is in an OLDER window (claude writes the call before its result, so it
             // can never be in a newer one). Carried so the renderer can attach it later.
@@ -731,6 +1060,13 @@ function parseChatRecords(
     } else if (o.type === 'user' && typeof content === 'string' && content.trim()) {
       // Not the user's words (a background task's completion, another session's message, an
       // auto-continuation): one assistant tool part, like a local command.
+      // Opt-in (see `ChatParseOptions.rich`): a teammate's messages are drawn as the TUI draws them;
+      // without it the record is one `Agent message` chip, like any other system record.
+      const team = opts?.rich ? teammateElements(o, content) : null
+      if (team !== null) {
+        push({ role: 'assistant', parts: team.map(teammatePart) }, offset)
+        continue
+      }
       const sys = classifySystemRecord(o, content)
       if (sys) {
         push({ role: 'assistant', parts: [systemPart(sys)] }, offset)
@@ -743,12 +1079,13 @@ function parseChatRecords(
         push({ role: 'assistant', parts: [part] }, offset)
         awaitingOutput = { family: cmd.family, part }
       } else if (cmd?.kind === 'output') {
-        const s = summarizeResult(cmd.text)
-        if (!s) continue
-        if (awaitingOutput && awaitingOutput.family === cmd.family) {
+        const s = commandOutputResult(cmd.family, cmd.text)
+        // A `!` command that printed nothing still gets its (empty) result, so the chat view can say
+        // so instead of looking unfinished. Any other empty output is skipped, as before.
+        if (awaitingOutput && awaitingOutput.family === cmd.family && (s !== '' || cmd.family === 'bash')) {
           awaitingOutput.part.result = s
           awaitingOutput = null
-        } else {
+        } else if (s !== '') {
           push({ role: 'assistant', parts: [{ kind: 'tool', name: COMMAND_OUTPUT_TOOL, arg: '', result: s }] }, offset)
         }
       } else {
@@ -756,9 +1093,13 @@ function parseChatRecords(
       }
     } else {
       // A prompt typed while a turn was running (see `queuedHumanPrompt`), in the place the model
-      // received it.
-      const queued = queuedHumanPrompt(o)
-      if (queued !== null) push({ role: 'user', parts: [{ kind: 'text', text: userTextOf(queued, opts) }] }, offset)
+      // received it. In a subagent file also the person's message to the running subagent
+      // (`subagentQueuedPrompt`), drawn once per message.
+      const queued = subagent ? (subagentQueuedPrompt(o) ?? queuedHumanPrompt(o)) : queuedHumanPrompt(o)
+      if (queued !== null && !(subagent && alreadyDrawn(o))) {
+        if (subagent) personRecord = o
+        push({ role: 'user', parts: [{ kind: 'text', text: userTextOf(queued, opts) }] }, offset)
+      }
     }
   }
   const out: ChatRecordsOut = { messages, unmatched }
