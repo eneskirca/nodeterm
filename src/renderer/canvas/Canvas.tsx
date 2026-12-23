@@ -806,6 +806,7 @@ import type {
 } from '@shared/types'
 import type { KanbanCreateChoice, KanbanSession } from '../components/kanban/KanbanView'
 import { assignNode, defaultKanban, labelsForCard, migrateProjectTags, resolveColumnRef } from '../lib/kanban'
+import { isWatchingNode } from '../lib/watchingNode'
 import { registerWorkspaceDirty } from '../state/workspaceDirty'
 import { snapNodeToGrid } from '../lib/nodeSizing'
 import { snapResizeChanges } from '../lib/resizeSnap'
@@ -17271,10 +17272,12 @@ export function Canvas() {
         // `opts.quiet` reaches this function BELOW this block on purpose (issue #708): it silences
         // the two INTERRUPTS (chime, OS notification) and never the unread record or its ack. See
         // `fanoutStillWorking` — a dot is a different fact from a chime.
-        const boardCovered = isGlobalKanbanOpen() || isKanbanOpen(useProjects.getState().activeProjectId)
-        const watching =
-          document.hasFocus() &&
-          (boardCovered ? kanbanModalNodeRef.current === e.nodeId : cs.activeId === e.nodeId)
+        const watching = isWatchingNode(e.nodeId, {
+          focused: document.hasFocus(),
+          boardCovered: isGlobalKanbanOpen() || isKanbanOpen(useProjects.getState().activeProjectId),
+          openCardId: kanbanModalNodeRef.current,
+          activeId: cs.activeId ?? null
+        })
         if (!watching) cs.markUnread(e.nodeId)
         // Watched it finish? Then it is already read. Nothing marks it unread in this branch, so
         // without an explicit ack there would never BE a read signal — and the notch capsule's
