@@ -8606,6 +8606,9 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
   the viewport and casts it to the team session — so it refuses while the kanban board is up and
   while focus is in a text surface (input/textarea/contenteditable/Monaco/xterm, where Shift+1 is
   just the `!` key), and on auto-repeat (both actions animate; a held chord would restart the tween).
+  From inside a terminal the direct key is a chord the user records for the registry command
+  `canvas.fitAll`: it ships unbound and is `allowInTerminal` for that reason (issue #1399), so it
+  fires under app-first and stays with the shell under terminal-first.
   Desktop ⌘0 does NOT arrive as a keydown: the default menu's `resetZoom` accelerator wins, so
   `main/index.ts` intercepts it in `before-input-event` and forwards `app:zoom-actual-size`, which
   re-asks the same refusals. Server Edition needs no intercept (no menu; Chrome/Firefox hand ⌘0 to

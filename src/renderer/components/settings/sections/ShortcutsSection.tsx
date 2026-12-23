@@ -83,6 +83,9 @@ const NOTES: Partial<Record<CommandId, string>> = {
   // which is not guessable from a chip.
   'speech.dictation':
     'With a key = toggle (press to start, press again to stop and insert); modifiers only = hold to talk (hold to record, release to stop and insert). The Dock mic uses the same shortcut. A keyed dictation chord is claimed before any other shortcut while the canvas has focus.',
+  // The row reads as unassigned while Shift+1 (a fixed gesture, not a registry binding) does fit.
+  'canvas.fitAll':
+    'Shift+1 also does this, but only while the canvas has focus: in a terminal it types “!”. A shortcut recorded here also works over a focused terminal, unless Terminal first is on.',
   'canvas.deleteSelection': 'Bare keys are allowed here; the typing guard keeps Backspace safe.',
   'terminal.copySelection': 'Applies to a selection xterm owns — a tmux drag copies through OSC 52.'
 }
