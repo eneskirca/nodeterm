@@ -4334,7 +4334,10 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
     `customTitle` (the `/rename` name) else the latest `ai-title`'s `aiTitle` (auto name). Exposed
     over `pty.readSessionName`. `TerminalNode` polls it (~4 s) **only once this node's own sessionId
     is known** and **while the title still auto-tracks** (`data.titleAuto`, default true on agent
-    nodes), and adopts it as the `title`. `term.onTitleChange` now feeds the `session` chip only.
+    nodes), and adopts it as the `title`. `term.onTitleChange` now feeds the `session` chip only,
+    through `sessionNameFromTitle` (`lib/sessionTitle.ts`): the CLI animates a spinner in its title
+    (`◐ name` / `◑ name` / `✳ name`), and an uncleaned frame is a new `session` value, so each one
+    rewrote the whole `nodeterm.agentStatus` table (loop items included).
     **A poll of an unchanged transcript reads no bytes**: the local read is gated on the resolved
     path's (size, mtime) (`titleCache`, bounded at 500, a failed tail read never cached), and the
     remote one (`main/remote-title-reader.ts`) on the remote context tail's `offsetFor` for the SAME

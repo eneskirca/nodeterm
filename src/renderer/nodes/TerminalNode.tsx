@@ -14,6 +14,7 @@ import { isLaunchShell } from '@shared/agents/pane'
 import { createLaunchWriter, deliverInitialLaunch, launchCommand, registerLaunchWriter } from '../terminal/launch-command'
 import { trustsFreshShell } from '@shared/launch-trust'
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { sessionNameFromTitle } from '../lib/sessionTitle'
 import { NODE_MIN_SIZES } from '../lib/nodeSizing'
 import {
   Handle,
@@ -3645,11 +3646,12 @@ export function TerminalNode({
     if (!parked && showStatus) {
       cleanups.push(
         term.onTitleChange((t) => {
-          const title = t.trim()
-          // Ignore path/prompt-like titles (e.g. "user@host: ~/dir") which aren't session names.
+          // Without the CLI's spinner frame, or every frame is a new name and a write of the whole
+          // persisted status table (see sessionNameFromTitle, which also drops path/prompt titles).
           // This feeds the `session` chip only; the node title is synced from the transcript's
           // authoritative session name instead (see the readSessionName effect below).
-          if (title && !/[/:~]/.test(title)) agentStatusStore.getState().setSession(id, title)
+          const name = sessionNameFromTitle(t)
+          if (name) agentStatusStore.getState().setSession(id, name)
         }).dispose
       )
     }
