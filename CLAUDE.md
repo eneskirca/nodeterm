@@ -7317,11 +7317,16 @@ about which machine they describe. Reading + parsing is `core/session-memory.ts`
 - **The reaper's COUNT cap covers only sessions this instance owns (2026-12); only memory or pty
   pressure may reap another nodeterm's.** The socket is shared, and a desktop's sessions on its SSH
   host all read "detached" when the laptop sleeps, queued stations silent the longest. Ownership is
-  `isForeignSession` (`session-budget.ts`): a session-env `SSH_CONNECTION` or
-  `NODETERM_HOOK_ENDPOINT` that is not ours; no evidence = ours. So keep `SSH_CONNECTION` in both
+  `ownershipFormat` (`session-budget.ts`): a session-env `SSH_CONNECTION` or
+  `NODETERM_HOOK_ENDPOINT` that is not ours; no evidence = ours. **tmux compares and prints only
+  `1`/`0`; never put an environment VALUE in the listing**: a newline in one forged a row and got an
+  ATTACHED session killed, and a C locale rewrote our own non-ASCII path. Keep `SSH_CONNECTION` in both
   confs' `update-environment`, keep the hook endpoint on every local `-e`, and keep the rule a core
   default (no shell wires it). Desktop and Server Edition alike; the Windows session host has no
-  owner column, so all of its sessions count; mobile needs no change.
+  owner column, so all of its sessions count; mobile needs no change. Two accepted limits: a server
+  started by hand from a desktop's SSH terminal shares its `SSH_CONNECTION`, so that desktop's plain
+  terminals count as ours (run it as a service); and SSH leftovers on `nodeterm-rmt` go only under
+  pressure.
 - **`ok:false` is not `ok:true` with no rows** — the rule the whole feature exists to honour, and
   every layer preserves it. A sweep fails (no tmux, unreadable process table, **no socket answered**,
   a missing or out-of-order marker in the SSH reply, a rejected call) ⇒ `ok:false` and no rows; the

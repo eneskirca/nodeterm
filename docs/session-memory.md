@@ -118,15 +118,22 @@ of a desktop's sessions on two days, the queued stations first (an idle shell is
 session there is). The cap now neither counts nor takes a session that belongs to another nodeterm;
 memory and pty pressure still reap any idle detached one.
 
-`isForeignSession` decides, from two values the existing `list-windows` already returns at no extra
+`ownershipFormat` decides, from two values the existing `list-windows` can already read at no extra
 cost (a tmux format falls through to the session environment): an `SSH_CONNECTION` that is not our
 own (tmux sets or clears it on every create and attach, so it covers SSH plain terminals, which
 carry no `-e`), or a `NODETERM_HOOK_ENDPOINT` that is not our own (a second instance on the same
-machine). No evidence means ours.
+machine). No evidence means ours. tmux itself makes the comparison and prints only `1` or `0`: the
+values are free text, so printing them let a newline forge a row (and an attached session be killed),
+a `|` hide its own session from the sweep, and a process without a UTF-8 locale misread its own
+non-ASCII path as somebody else's.
 
 - **Desktop**: unchanged for a single-user machine; it now also spares a local server's and a
   phone's sessions.
-- **Server Edition**: the same rule, from the same core default; neither shell wires anything.
+- **Server Edition**: the same rule, from the same core default; neither shell wires anything. A
+  server started by hand from a desktop's SSH terminal carries the same `SSH_CONNECTION` as that
+  desktop, so that desktop's plain terminals count as its own. Run the server as a service.
+- **Legacy `nodeterm-rmt` leftovers**: sessions that arrived over SSH and that nobody will re-attach
+  are no longer cleaned while memory is healthy, only under pressure.
 - **Mobile**: no change in the apps. A session last viewed by a phone over SSH is spared by the cap.
 - **Windows session host**: unchanged; its listing carries no owner, so every session is ours.
 - **macOS as an SSH host**: there is no memory term there, so only pty pressure reaps a foreign

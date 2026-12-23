@@ -21,7 +21,7 @@
 //     instance owns. The socket is shared: a desktop attached over SSH, and any second nodeterm on
 //     this machine, keep their sessions on it too, and for them "detached" can mean no more than a
 //     closed laptop lid. Those are reapable only under real memory or pty pressure. See
-//     `isForeignSession`.
+//     `ownershipFormat`.
 //
 // Killing a detached session is safe BECAUSE of the cold-restore contract: to the node, a reap is
 // indistinguishable from a machine reboot. On next open `tmux has-session` fails → fresh=true →
@@ -95,11 +95,7 @@ export interface SessionInfo {
    * and every read above — so it answers the question the grace window is actually asking.
    */
   outputSec: number
-  /** `SSH_CONNECTION` in the session's tmux environment; absent when the last client was local. */
-  sshConnection?: string
-  /** `NODETERM_HOOK_ENDPOINT` in the session's tmux environment: the instance that created it. */
-  hookEndpoint?: string
-  /** Another nodeterm's session (`isForeignSession`): the count cap neither counts nor takes it. */
+  /** Another nodeterm's session (`ownershipFormat`): the count cap neither counts nor takes it. */
   foreign?: boolean
 }
 
@@ -112,8 +108,9 @@ export interface InstanceIdentity {
 }
 
 /**
- * Does this session belong to ANOTHER nodeterm sharing the socket? True only on positive evidence;
- * a session that says nothing is ours, which is what keeps a single-user machine's cap unchanged.
+ * The tmux format that answers "is this session OURS?" with `1` or `0`. `0` only on positive
+ * evidence that it belongs to another nodeterm sharing the socket; a session that says nothing is
+ * ours, which is what keeps a single-user machine's cap unchanged.
  *
  *  - `SSH_CONNECTION` that is not our own: its last client came in over SSH, i.e. a desktop's SSH
  *    project or a phone. tmux's `update-environment` sets or CLEARS it on every create and attach
@@ -122,14 +119,26 @@ export interface InstanceIdentity {
  *  - a hook endpoint that is not our own: a second instance on this same machine, where no SSH is
  *    involved. Local sessions, plain terminals included, always carry their creator's.
  *
+ * **tmux does the comparison and prints only the verdict; never list the values themselves.** They
+ * are free text: a newline in one forged a whole row (an ATTACHED session was then killed as
+ * "0 clients"), a `|` made its own row unreadable, and without a UTF-8 locale tmux rewrites
+ * non-ASCII on output, so our own path stopped matching. The comparison is on raw bytes.
+ *
  * Blind spots, each in a known direction: an SSH plain terminal that this instance itself attaches
- * to becomes ours (it is on our canvas then); a session of ours last viewed over SSH is spared by
- * the cap until it is opened here again; and so is one created under an earlier SSH login of a
- * server that is started by hand. All of them stay reapable under pressure.
+ * to becomes ours (it is on our canvas then), and so do the plain terminals of a desktop from whose
+ * SSH terminal this process was started by hand (both carry one SSH_CONNECTION: run the server as a
+ * service); a session of ours last viewed over SSH is spared by the cap until it is opened here
+ * again; and so is one created under an earlier SSH login of a server that is started by hand. All
+ * of them stay reapable under pressure.
  */
-export function isForeignSession(s: SessionInfo, self: InstanceIdentity): boolean {
-  if (s.sshConnection && s.sshConnection !== self.sshConnection) return true
-  return !!s.hookEndpoint && self.hookEndpoint !== null && s.hookEndpoint !== self.hookEndpoint
+export function ownershipFormat(self: InstanceIdentity): string {
+  // `#`, `,` and `}` are the format's own syntax; `#` before each makes it literal.
+  const literal = (v: string): string => v.replace(/[#,}]/g, '#$&')
+  const emptyOr = (name: string, own: string): string =>
+    `#{||:#{==:#{${name}},},#{==:#{${name}},${literal(own)}}}`
+  const ssh = emptyOr('SSH_CONNECTION', self.sshConnection ?? '')
+  if (self.hookEndpoint === null) return ssh
+  return `#{&&:${ssh},${emptyOr('NODETERM_HOOK_ENDPOINT', self.hookEndpoint)}}`
 }
 
 export interface SessionBudgetConfig {
@@ -431,7 +440,7 @@ export function planReapWithReason(
 }
 
 /**
- * Parse `list-windows -a -F '<LIST_FMT>'` into one row PER SESSION.
+ * Parse `list-windows -a -F <listFmt()>` into one row PER SESSION.
  *
  * The listing is per WINDOW because `#{window_activity}` — the only stamp that tracks real pane
  * output — has no session-scope equivalent; `list-sessions` cannot answer the question this module
@@ -444,8 +453,11 @@ export function planReapWithReason(
  * window and one idle one whatever its window ORDER happened to be. Verified against a two-window
  * session whose windows carried distinct stamps.
  *
- * Two optional trailing columns carry the ownership evidence (`isForeignSession`); a row has either
- * the four base fields or all six, and any other count is a format we do not understand.
+ * An optional fifth column is the ownership verdict (`ownershipFormat`): `1` ours, `0` another
+ * nodeterm's. Any other value or field count is a format we do not understand.
+ *
+ * One line is one real window only because no column can carry free text: tmux escapes control
+ * characters in session names, and everything else here is a number. Keep it that way.
  *
  * Tolerant in the same direction as before — a malformed line is skipped, never thrown on — and
  * that tolerance is a safety property here: a session whose rows all fail to parse is absent from
@@ -455,7 +467,8 @@ export function parseSessionList(stdout: string): SessionInfo[] {
   const bySession = new Map<string, SessionInfo>()
   for (const line of stdout.split('\n')) {
     const parts = line.trim().split('|')
-    if (parts.length !== 4 && parts.length !== 6) continue
+    if (parts.length !== 4 && parts.length !== 5) continue
+    if (parts.length === 5 && parts[4] !== '0' && parts[4] !== '1') continue
     const attached = Number(parts[1])
     const activity = Number(parts[2])
     const output = Number(parts[3])
@@ -474,8 +487,7 @@ export function parseSessionList(stdout: string): SessionInfo[] {
       clients: Math.max(0, attached),
       activitySec: activity,
       outputSec: output,
-      ...(parts[4] ? { sshConnection: parts[4] } : {}),
-      ...(parts[5] ? { hookEndpoint: parts[5] } : {})
+      ...(parts[4] === '0' ? { foreign: true } : {})
     })
   }
   return [...bySession.values()]
@@ -537,7 +549,7 @@ export interface SessionReaperOpts {
    *  SSH projects since the 2026-11 unification) + the legacy SSH-remote socket, where a host that
    *  served SSH projects to older builds still holds sessions, some abandoned and some adopted by a
    *  desktop. Sweeping a socket is not owning what is on it: only memory or pty pressure lets this
-   *  process reap another instance's session, on either socket (`isForeignSession`). */
+   *  process reap another instance's session, on either socket (`ownershipFormat`). */
   sockets?: string[]
   /**
    * The tmux sessions THIS process holds a control-mode client on, per socket — a per-session
@@ -641,20 +653,18 @@ export function createSessionReaper(opts: SessionReaperOpts): SessionReaper {
 
   // `list-windows -a`, not `list-sessions`: `#{window_activity}` is the only stamp that tracks
   // real pane output, and it has no session-scope form. See parseSessionList.
-  // The last two are not tmux variables: a format falls through to the SESSION ENVIRONMENT, so the
-  // ownership evidence costs no extra command (measured in session-budget.realtmux.test.ts).
-  const LIST_FMT =
-    '#{session_name}|#{session_attached}|#{session_activity}|#{window_activity}|#{SSH_CONNECTION}|#{NODETERM_HOOK_ENDPOINT}'
+  // The ownership column reads the SESSION ENVIRONMENT, which a format falls through to, so it costs
+  // no extra command (measured in session-budget.realtmux.test.ts). Rebuilt per listing because the
+  // endpoint is only known once the platform is booted.
+  const listFmt = (): string =>
+    '#{session_name}|#{session_attached}|#{session_activity}|#{window_activity}|' +
+    ownershipFormat({ sshConnection: env.SSH_CONNECTION, hookEndpoint: ownHookEndpoint() })
 
   const listSocket = async (bin: string, socket: string): Promise<SessionInfo[] | null> => {
     try {
-      const self: InstanceIdentity = {
-        sshConnection: env.SSH_CONNECTION,
-        hookEndpoint: ownHookEndpoint()
-      }
       const listed = parseSessionList(
-        await exec(bin, ['-L', socket, 'list-windows', '-a', '-F', LIST_FMT])
-      ).map((s) => (isForeignSession(s, self) ? { ...s, foreign: true } : s))
+        await exec(bin, ['-L', socket, 'list-windows', '-a', '-F', listFmt()])
+      )
       // Our own shadows are subtracted from tmux's client COUNT here, at the one place every
       // listing comes through, so the plan and the kill-time re-verify can never disagree about it
       // (a shadow attached between the two would otherwise resurrect the exemption). Re-read each
