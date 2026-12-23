@@ -9,7 +9,7 @@ import { act, memo } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import type { CanvasNodeState, Project, ProjectKanban } from '@shared/types'
 
-const renders = vi.hoisted(() => ({ cards: 0 }))
+const renders = vi.hoisted(() => ({ cards: 0, columns: 0 }))
 vi.mock('../../session/session', async () => {
   const { defaultAgentStatus } = await import('../../state/agentStatus')
   const session = { id: 'local', source: 'local', api: { boardLog: { append: async () => true, list: async () => [] } } }
@@ -32,6 +32,17 @@ vi.mock('./SessionCard', async (original) => {
     ...actual,
     SessionCard: memo((props: object) => {
       renders.cards++
+      return Inner(props) as never
+    })
+  }
+})
+vi.mock('./KanbanColumn', async (original) => {
+  const actual = await original<{ KanbanColumn: { type: (props: object) => unknown } }>()
+  const Inner = actual.KanbanColumn.type
+  return {
+    ...actual,
+    KanbanColumn: memo((props: object) => {
+      renders.columns++
       return Inner(props) as never
     })
   }
@@ -130,11 +141,31 @@ describe('all-projects board: what a change re-renders', () => {
   })
 
   it('an autosave that replaces a project object, or a new lane order, re-renders no card for it', () => {
-    renders.cards = 0
+    renders.cards = renders.columns = 0
     replaceProject('a', () => ({}))
-    expect(renders.cards).toBe(0)
+    expect(renders).toEqual({ cards: 0, columns: 0 })
     setStatus({ 'c-0': { state: 'waiting', unread: false } }) // reorders; the changed card itself draws
     expect(lanes()[0]).toBe('3. c')
-    expect(renders.cards).toBe(1)
+    expect(renders).toEqual({ cards: 1, columns: 0 })
+  })
+
+  it('a project that never saved a board keeps one default board across renders', () => {
+    replaceProject('b', () => ({ kanban: undefined }))
+    renders.cards = renders.columns = 0
+    replaceProject('a', () => ({}))
+    expect(renders).toEqual({ cards: 0, columns: 0 })
+  })
+})
+
+describe('all-projects board: column layout', () => {
+  it('every open lane follows the layout toggle', () => {
+    act(() => useViewMode.getState().setKanbanLayout('vertical'))
+    const boards = document.querySelectorAll('.kanban-swimlane__board')
+    expect(boards.length).toBe(3)
+    expect([...boards].every((b) => b.classList.contains('kanban-board--vertical'))).toBe(true)
+    const button = [...document.querySelectorAll('button')].find((b) => b.textContent === 'Layout: Vertical')!
+    act(() => button.click())
+    expect(document.querySelector('.kanban-board--vertical')).toBeNull()
+    act(() => useViewMode.getState().setKanbanLayout('vertical'))
   })
 })

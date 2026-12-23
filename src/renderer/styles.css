@@ -13605,6 +13605,10 @@ button.pull-checks__name {
   flex: 0 0 auto;
   padding: 4px 8px 4px 0;
 }
+/* Under the cards the button lines up with them; in an empty column it sits at the row's end. */
+.kanban-board--vertical .kanban-col:not(.kanban-col--empty) > .kanban-col__footer {
+  padding: 0 10px 10px;
+}
 .kanban-board--vertical .kanban-col .kanban-col__new {
   width: auto;
   padding: 3px 8px;
