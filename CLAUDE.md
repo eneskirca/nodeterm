@@ -8837,6 +8837,12 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
   xterm had it, i.e. the OLD node. Selection follows the swap so leaving focus mode lands on the
   node the user was in. An edge with nowhere to go is a CLAIMED no-op in both modes — declining
   would hand ⌘→ to the terminal, which is not "nothing".
+- **Minimap in focus mode** (`canvas/FocusMinimap.tsx`) — the SAME `MinimapDock` + map, mounted on the
+  focus surface while the canvas one is unmounted. The pane is display:none there, so its camera means
+  nothing: `frameNodeId` puts the viewport rectangle on the focused node, and a click swaps to that
+  terminal through `swapFocusedNode` (the one swap ⌘+arrow uses). Opaque for 1.5 s after a landing,
+  faint at rest. Its two z-indexes are deliberate: above xterm's link layer (which takes the clicks
+  otherwise), below the ⌘M views at rest because the chat composer's controls share that corner.
 - **Command palette** (`CommandPalette.tsx`): ⌘/Ctrl+K; `Canvas.buildCommands` (create,
   switch project, jump to node by title/tag, open file…).
 - **Explorer** (`ExplorerPanel.tsx`, 🗂 / ⌘⇧E): lazy file tree of the active project `cwd`

@@ -16888,6 +16888,35 @@ button.pull-checks__name {
 .focus-exit:hover {
   opacity: 1;
 }
+/* The canvas minimap over the focused terminal (canvas/FocusMinimap.tsx): opaque while `is-recent`
+   (just landed on a node), faint at rest. A zero-size box on the corner, so the map and its
+   minimized button keep their own placement. At rest it sits above xterm's own layers (its link
+   layer is z 2 and would take the clicks) but under the ⌘M views (z 3 and 5), whose composer
+   controls share this corner; a landing lifts it over those too, until the fade is done. */
+.focus-minimap {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  z-index: 3;
+  opacity: 0.25;
+  transition: opacity 0.5s ease-out, z-index 0s 0.5s;
+}
+.focus-minimap.is-recent,
+.focus-minimap:hover,
+.focus-minimap:focus-within {
+  opacity: 1;
+  transition: opacity 0.12s ease-out;
+}
+.focus-minimap.is-recent {
+  z-index: 9;
+}
+/* Solid, with no blur in any appearance: glass must not fade (its blur breaks mid-fade). */
+.focus-minimap :is(.react-flow__minimap.minimap, .minimap-restore button),
+:root[data-nt-glass='on'] .focus-minimap :is(.react-flow__minimap.minimap, .minimap-restore button) {
+  background: var(--panel) !important;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
 /* The canvas itself goes display:none, not merely covered (review finding on #267): an
    IntersectionObserver does not model occlusion, so covered-but-displayed terminals kept
    reporting visible, kept their WebGL contexts, and a full budget then refused the one node
@@ -16912,6 +16941,7 @@ body.focus-mode .dock:hover {
 }
 @media (prefers-reduced-motion: reduce) {
   .focus-exit,
+  .focus-minimap,
   body.focus-mode .dock {
     transition: none;
   }
