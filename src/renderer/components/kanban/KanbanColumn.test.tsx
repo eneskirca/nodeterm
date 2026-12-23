@@ -50,6 +50,14 @@ describe('KanbanColumn lanes', () => {
     expect(emptyHost.querySelector('.kanban-col--empty')).not.toBeNull()
   })
 
+  it('is not empty while a lane still has something to draw, whatever its count says', () => {
+    // The vertical layout hides an empty column's card area, "Show more" included.
+    const more = render({ lanes: [{ sourceId: 'github', count: 0, cards: [], footer: <button>Show more issues</button> }] })
+    expect(more.querySelector('.kanban-col--empty')).toBeNull()
+    const stale = render({ lanes: [{ sourceId: 'github', count: 0, cards: [<article key="1" />] }] })
+    expect(stale.querySelector('.kanban-col--empty')).toBeNull()
+  })
+
   it('renders the new-session menu outside the column overflow container', async () => {
     const host = render({
       createOptions: [{ key: 'terminal', label: 'Terminal', choice: { kind: 'terminal' }, icon: <span /> }]

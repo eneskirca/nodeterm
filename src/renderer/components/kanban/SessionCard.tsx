@@ -81,6 +81,13 @@ interface SessionCardProps {
   onSelectClick?: (nodeId: string, mods: SelectMods) => boolean
 }
 
+/** Does this card's list place cards next to each other (a grid with two or more columns)? */
+function cardsSideBySide(card: HTMLElement): boolean {
+  if (!card.parentElement) return false
+  const style = getComputedStyle(card.parentElement)
+  return style.display === 'grid' && style.gridTemplateColumns.trim().split(/\s+/).length > 1
+}
+
 export const SessionCard = memo(function SessionCard({
   session, meta, labels = [], onOpen, onDragStart, onDragEnd, onDropAt, onContext, pulls,
   pullFreshness = 'fresh', onOpenIssue, team, onTravel, columnCategory, ports, onOpenPort, onRunQueued,
@@ -108,8 +115,14 @@ export const SessionCard = memo(function SessionCard({
   const [dragging, setDragging] = useState(false)
   // Which edge a drag is hovering over → shows the drop line (top = before, bottom = after).
   const [dropSide, setDropSide] = useState<'before' | 'after' | null>(null)
+  // The vertical layout lays cards out in a grid: with cards side by side, "before" is LEFT.
+  const [dropBeside, setDropBeside] = useState(false)
   const sideFor = (e: React.DragEvent): 'before' | 'after' => {
-    const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
+    const el = e.currentTarget as HTMLElement
+    const r = el.getBoundingClientRect()
+    const beside = cardsSideBySide(el)
+    if (beside !== dropBeside) setDropBeside(beside)
+    if (beside) return e.clientX < r.left + r.width / 2 ? 'before' : 'after'
     return e.clientY < r.top + r.height / 2 ? 'before' : 'after'
   }
   // The board is the canvas's other view of the same sessions and reads the same store, so the
@@ -135,7 +148,7 @@ export const SessionCard = memo(function SessionCard({
   return (
     <div
       className={`kanban-card kanban-card--session${dragging ? ' kanban-card--dragging' : ''}${
-        dropSide ? ` kanban-card--drop-${dropSide}` : ''
+        dropSide ? ` kanban-card--drop-${dropSide}${dropBeside ? ' kanban-card--drop-beside' : ''}` : ''
       }${selected ? ' kanban-card--selected' : ''}`}
       draggable
       // Focusable, and named for the board's keyboard (J/K/arrows walk these, Space opens one —

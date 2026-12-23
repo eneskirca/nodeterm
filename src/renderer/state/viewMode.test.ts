@@ -9,7 +9,9 @@ import {
   showAllProjectsBoard,
   showProjectBoard,
   toggleAllProjectsBoard,
-  toggleBoardView
+  toggleBoardView,
+  parseKanbanLayout,
+  KANBAN_LAYOUT_KEY
 } from './viewMode'
 import { useSettings } from './settings'
 
@@ -172,5 +174,14 @@ describe('kanbanLayout toggle (vertical vs horizontal)', () => {
     expect(useViewMode.getState().kanbanLayout).toBe('horizontal')
     useViewMode.getState().toggleKanbanLayout()
     expect(useViewMode.getState().kanbanLayout).toBe('vertical')
+  })
+  it('is saved per machine, and a value it does not know reads as the default', () => {
+    const saved = new Map<string, string>()
+    vi.stubGlobal('localStorage', { getItem: (k: string) => saved.get(k) ?? null, setItem: (k: string, v: string) => void saved.set(k, v) })
+    useViewMode.getState().setKanbanLayout('horizontal')
+    vi.unstubAllGlobals()
+    expect(saved.get(KANBAN_LAYOUT_KEY)).toBe('horizontal')
+    expect(parseKanbanLayout('horizontal')).toBe('horizontal')
+    for (const raw of [null, '', 'Horizontal', 'grid', '{}']) expect(parseKanbanLayout(raw)).toBe('vertical')
   })
 })

@@ -106,10 +106,13 @@ function readGlobalKanban(): boolean {
 function saveGlobalKanban(v: boolean): void {
   try { writeLocal(GLOBAL_KANBAN_KEY, v ? '1' : '0') } catch { /* ignore */ }
 }
+/** The stored layout; anything but the exact other value (absent, hand-edited, a newer build's)
+ *  reads as the default. Exported for tests. */
+export function parseKanbanLayout(raw: string | null): KanbanLayout {
+  return raw === 'horizontal' ? 'horizontal' : 'vertical'
+}
 function readKanbanLayout(): KanbanLayout {
-  try {
-    return readLocal(KANBAN_LAYOUT_KEY) === 'horizontal' ? 'horizontal' : 'vertical'
-  } catch { return 'vertical' }
+  try { return parseKanbanLayout(readLocal(KANBAN_LAYOUT_KEY)) } catch { return parseKanbanLayout(null) }
 }
 function saveKanbanLayout(v: KanbanLayout): void {
   try { writeLocal(KANBAN_LAYOUT_KEY, v) } catch { /* ignore */ }

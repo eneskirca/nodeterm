@@ -16666,6 +16666,22 @@ button.pull-checks__name {
 .kanban-card--drop-after::after {
   bottom: -5px;
 }
+/* Cards side by side (the vertical layout's grid): the line stands on the card's left/right edge. */
+.kanban-card--drop-beside::before,
+.kanban-card--drop-beside::after {
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  height: auto;
+}
+.kanban-card--drop-beside.kanban-card--drop-before::before {
+  left: -5px;
+  right: auto;
+}
+.kanban-card--drop-beside.kanban-card--drop-after::after {
+  left: auto;
+  right: -5px;
+}
 
 /* ---- one-shot mobile-launch announcement (MobileLaunchCard) ---- */
 .mlaunch__backdrop {
