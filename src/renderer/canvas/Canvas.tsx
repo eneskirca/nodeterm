@@ -7,6 +7,7 @@ import { codexApprovalCaps } from '../state/codexCli'
 import { TEXT_NOT_SUBMITTED } from '@shared/text-delivery'
 import { VisibleMiniMap } from './VisibleMiniMap'
 import { FocusMinimap } from './FocusMinimap'
+import { useFocusModeBody } from './useFocusModeBody'
 import { GlassFrostSync } from './GlassFrostSync'
 import { MinimapDock } from './MinimapDock'
 import { keepGlassBlurWhileMoving } from '../lib/glassContrast'
@@ -9989,8 +9990,9 @@ export function Canvas() {
   // display:none while focused (so the WebGL budget can reclaim covered holders), and fitView
   // math against a 0-sized pane is exactly the origin-jump bug.
   const focusReturnRef = useRef<string | null>(null)
+  // Before the effect below, which frames the canvas once this has un-hidden it.
+  useFocusModeBody(!!focusedId)
   useEffect(() => {
-    document.body.classList.toggle('focus-mode', !!focusedId)
     if (!focusedId && focusReturnRef.current) {
       const returnId = focusReturnRef.current
       focusReturnRef.current = null
@@ -10003,21 +10005,7 @@ export function Canvas() {
         })
       )
     }
-    return () => document.body.classList.remove('focus-mode')
   }, [focusedId, goToNode])
-  useEffect(() => {
-    if (!focusedId) return
-    // Proximity reveal instead of an invisible hover band: a band over the terminal's bottom
-    // edge would eat clicks on the very row a shell keeps its prompt on.
-    const onMove = (e: MouseEvent): void => {
-      document.body.classList.toggle('focus-reveal-bottom', window.innerHeight - e.clientY < 90)
-    }
-    window.addEventListener('mousemove', onMove)
-    return () => {
-      window.removeEventListener('mousemove', onMove)
-      document.body.classList.remove('focus-reveal-bottom')
-    }
-  }, [focusedId])
 
   const toggleFocusMode = useCallback(() => {
     const store = useFocusNode.getState()
