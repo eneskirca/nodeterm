@@ -3963,7 +3963,8 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   #1525; `core/agents/nested-agent-origin.ts`). The route decides the agent, so `/hook/codex` never
   reached the claude gate above: a Claude node's claude ran `codex exec` (a Codex review), codex
   inherited the pane's env, and its `codex.sh` posts turned the working Claude node into `done` with
-  codex's thread id for hours (reproduced on v0.5.3). The child also inherits the pane's
+  codex's thread id until claude's next event (reproduced on v0.5.3; one field session stayed that
+  way for hours, cause unknown). The child also inherits the pane's
   `NODETERM_AGENT_ID` — the one durable statement of the node's agent (`buildPtyEnv`,
   `remoteHookEnvArgs`; tmux keeps it across app restarts, unlike any in-memory map) — and every
   NON-claude managed script now posts it as `nodeterm_agent_id`. The hook server drops the event

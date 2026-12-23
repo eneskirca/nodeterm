@@ -6,8 +6,8 @@
  * agent starts inherits it. Field report on v0.5.3: a Claude node's claude ran `codex exec` (a
  * Codex code review), codex inherited the pane's env, and its managed hook (`codex.sh`) posted to
  * `/hook/codex` under the Claude node. The node's mirror entry went from `working` + the Claude
- * session id to `done` + the Codex thread id while claude was still working, and stayed wrong for
- * hours. The claude gate never saw it: the ROUTE decides the agent, and `/hook/codex` is codex.
+ * session id to `done` + the Codex thread id while claude was still working, until claude's next
+ * event (one field session stayed wrong for hours; why is unknown). The claude gate never saw it: the ROUTE decides the agent, and `/hook/codex` is codex.
  *
  * What the nested process inherits along with the node id is the pane's own agent label,
  * `NODETERM_AGENT_ID`, set at spawn by `hookServer.buildPtyEnv` (local) and `remoteHookEnvArgs`
