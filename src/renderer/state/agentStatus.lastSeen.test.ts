@@ -297,6 +297,45 @@ describe('the last KNOWN state is kept for the sidebar only (issue #1523)', () =
     expect(row.stateLabel).toBe('Unknown')
   })
 
+  it('through the real event path: a SessionStart keeps the hint, a SessionEnd drops it', async () => {
+    vi.useFakeTimers()
+    const storage = seeded({ r: { agentId: 'claude' } }, { r: { at: Date.now() - HOUR, state: 'done' } })
+    const run = await boot(storage)
+    const { applyAgentEvent } = await import('./applyAgentEvent')
+    const send = (sessionPhase: 'start' | 'end'): void =>
+      void applyAgentEvent(run.useAgentStatus, null, { nodeId: 'r', agentId: 'claude', kind: 'session', sessionPhase }, { observationRemote: false })
+    const kind = (): string | undefined =>
+      buildStatusList(
+        [
+          {
+            id: 'p',
+            name: 'P',
+            color: '#fff',
+            nodes: [{ id: 'r', kind: 'terminal' as const, title: 'r', color: '#fff', agentId: 'claude' as const }]
+          }
+        ],
+        null,
+        'p',
+        lookupFromMap(run.useAgentStatus.getState().byId),
+        ''
+      ).find((g) => g.rows.length > 0)?.kind
+    expect(kind()).toBe('idle')
+    send('start')
+    expect(kind()).toBe('idle')
+    send('end')
+    expect(kind()).toBe('unknown')
+    // `/clear`: the next start has nothing left to remember.
+    send('start')
+    expect(kind()).toBe('unknown')
+  })
+
+  it('the tooltip of a clock from this run names the last-known state too', async () => {
+    const { sessionStateAgeTitle } = await import('../lib/sessionList')
+    expect(sessionStateAgeTitle('seen 1h ago', 'seen', 'done')).toBe(
+      'Last hook event 1h ago. Last known state: Done. The current state is unknown until the agent reports one.'
+    )
+  })
+
   it('the restored tooltip names the last-known state in its own sentence, not glued to the event time', async () => {
     const { sessionStateAgeTitle } = await import('../lib/sessionList')
     const title = sessionStateAgeTitle('seen 1h ago', 'restored', 'done')
