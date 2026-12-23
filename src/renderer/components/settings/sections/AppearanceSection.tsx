@@ -569,7 +569,7 @@ export function AppearanceSection({ isActive }: { isActive: boolean }): React.JS
       <SearchableRow {...ROWS.reduceMotion}>
         <FieldRow
           label="Reduce Motion"
-          description="Limit interface motion in nodeterm or follow your system’s accessibility setting."
+          description="Limit motion in the nodeterm window or follow your system’s accessibility setting."
           control={
             <SystemPreferenceToggle
               kind="motion"

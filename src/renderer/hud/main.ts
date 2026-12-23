@@ -12,9 +12,6 @@ import { createCursorMarkSvg } from '../lib/cursorMark'
 import { buildIndicator, orderIndicatorAgents } from './indicator'
 import { HUD_ROW_CAP, overflowLabel, splitPanelRows } from './panel-rows'
 import { percentText } from '../lib/usageFormat'
-import { applyReducedMotion, REDUCED_MOTION_QUERY } from '../lib/reducedMotion'
-import { systemMediaQuery } from '../lib/systemMediaQuery'
-import { resolveSystemPreference, type SystemPreference } from '@shared/system-preference'
 import codexPet from '../assets/pet-codex.webp'
 
 // Local mirror of the preload's HUD contract (src/preload/hud.ts) — kept self-contained so this
@@ -46,7 +43,6 @@ interface HudPush {
   notchCenterX: number
   hoverExpand: boolean
   percentMode?: 'used' | 'remaining' | 'tokens'
-  reduceMotion: SystemPreference
   // Placement (main's pure `hudPlacement`, docs/notch-hud.md): the shape, and where the collapsed
   // capsule / expanded panel sit. The renderer draws EXACTLY these — it decides nothing itself.
   fused: boolean
@@ -502,22 +498,7 @@ function applyPlacement(push: HudPush): void {
   if (typeof push.panelWidth === 'number') rs.setProperty('--panel-width', `${push.panelWidth}px`)
 }
 
-const motionQuery = systemMediaQuery(REDUCED_MOTION_QUERY)
-let motionPreference: SystemPreference = 'system'
-function syncMotion(): void {
-  applyReducedMotion(document.documentElement, resolveSystemPreference(motionPreference, motionQuery?.matches ?? false))
-}
-motionQuery?.addEventListener('change', syncMotion)
-syncMotion()
-
-function setMotionPreference(next: SystemPreference): void {
-  if (next === motionPreference) return
-  motionPreference = next
-  syncMotion()
-}
-
 window.hud.onRows((push: HudPush) => {
-  setMotionPreference(push.reduceMotion)
   applyGeometry(push)
   render(push.rows ?? [])
 })

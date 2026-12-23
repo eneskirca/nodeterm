@@ -2604,8 +2604,7 @@ app.whenReady().then(async () => {
       align: s.notchAlign,
       offsetY: s.notchOffsetY,
       hoverExpand: s.notchHoverExpand,
-      percentMode: s.usagePercentMode,
-      reduceMotion: s.reduceMotion
+      percentMode: s.usagePercentMode
     }
   }
   const startNotchHud = (): void =>

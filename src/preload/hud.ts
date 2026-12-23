@@ -4,7 +4,6 @@
 
 import { contextBridge, ipcRenderer } from 'electron'
 import { IPC } from '../shared/ipc'
-import type { SystemPreference } from '../shared/system-preference'
 
 export interface HudSubagentRow {
   id: string
@@ -54,7 +53,6 @@ export interface HudPush {
   hoverExpand: boolean
   /** settings.usagePercentMode — how a row's context percentage renders ("42% used" / "58% left"). */
   percentMode: 'used' | 'remaining' | 'tokens'
-  reduceMotion: SystemPreference
 }
 
 export interface HudApi {
