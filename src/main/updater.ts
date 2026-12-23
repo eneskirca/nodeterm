@@ -30,7 +30,7 @@ import {
   nextDownloadRetryMs,
   type UpdateErrorOrigin
 } from '../shared/update-gate'
-import type { UpdateInstalling } from '../shared/types'
+import type { UpdateInfo, UpdateInstalling } from '../shared/types'
 import { getMainWindow, sendToMain } from './main-window'
 import { retainUntilDismissed } from './notifications'
 import { requestRendererFlush } from './renderer-flush'
@@ -189,6 +189,8 @@ export function initUpdater(hooks: UpdaterHooks = {}, deps: UpdaterDeps = {}): U
   let stagedNotes = ''
   let nativeReady = false
   let nativeFailed: string | null = null
+  // The version last announced as a manual download, for a renderer that loads after it.
+  let manualUpdate: UpdateInfo | null = null
   // A failed Squirrel.Mac staging run must be retried: with autoDownload off once staged (the
   // gate), nothing else would ever re-stage the same version in this process — the card would
   // say "ready" while every click failed, until a relaunch. Set by the native 'error' listener,
@@ -291,9 +293,10 @@ export function initUpdater(hooks: UpdaterHooks = {}, deps: UpdaterDeps = {}): U
   ipcMain.on(IPC.appRestartToUpdate, () => restartToUpdate())
   // A renderer that (re)loads after the one-time announcement — ⌘R, a window recreated after a
   // renderer crash — starts with an empty card, and the gate suppresses repeats (autoDownload is
-  // off once staged), so it would never hear about the staged update again. It asks on mount.
+  // off once staged), so it would never hear about the staged update again. It asks on mount. The
+  // same goes for a build that only announces (`manual: true`): the gate says that once too.
   ipcMain.handle(IPC.appGetStagedUpdate, () =>
-    stagedVersion === null ? null : { version: stagedVersion, notes: stagedNotes }
+    stagedVersion === null ? manualUpdate : { version: stagedVersion, notes: stagedNotes }
   )
   const handle: UpdaterHandle = { restartToUpdate, setAutoInstallUpdates: () => {} }
 
@@ -324,9 +327,17 @@ export function initUpdater(hooks: UpdaterHooks = {}, deps: UpdaterDeps = {}): U
   // A user who switched off "Download and install updates automatically" (issue #898) gets the
   // same card on any platform: the feed is still checked, nothing is downloaded or installed.
   let manualUpdates = !installsItself(delivery, hooks.autoInstallUpdates)
+  // electron-updater arms install-on-quit when a download ENDS, and only while the flag is on.
+  let quitInstallArmed = true
   const applyPolicy = (): void => {
-    autoUpdater.autoDownload = !manualUpdates
-    autoUpdater.autoInstallOnAppQuit = !manualUpdates
+    // Once something is staged autoDownload stays off whatever the setting says (see the gate).
+    autoUpdater.autoDownload = !manualUpdates && stagedVersion === null
+    // macOS keeps this ON for a self-install build even while the user has it off. There the flag
+    // means "hand the finished download to Squirrel.Mac", and `restartToUpdate` waits for exactly
+    // that hand-off: turning it off under a running download left "Restart to update" on Preparing…
+    // until it timed out. With the setting off nothing new is downloaded, so nothing new installs.
+    autoUpdater.autoInstallOnAppQuit =
+      !manualUpdates || (platform === 'darwin' && delivery === 'self-install')
   }
   applyPolicy()
 
@@ -349,7 +360,7 @@ export function initUpdater(hooks: UpdaterHooks = {}, deps: UpdaterDeps = {}): U
       restageNeeded = false
       downloading = true
       void autoUpdater.downloadUpdate().catch(() => undefined) // failures arrive as 'error'
-    } else if (d.download) {
+    } else if (d.download && !manualUpdates) {
       // Newer than what is staged. autoDownload is off once something is staged (a re-check must
       // not re-download and re-stage the same zip), so this one is fetched on purpose.
       downloading = true
@@ -357,7 +368,12 @@ export function initUpdater(hooks: UpdaterHooks = {}, deps: UpdaterDeps = {}): U
     } else if (!manualUpdates && autoUpdater.autoDownload) {
       downloading = true
     }
-    if (d.forward) send(IPC.appUpdateAvailable, toUpdateAvailablePayload(info, manualUpdates))
+    const payload = toUpdateAvailablePayload(info, manualUpdates)
+    manualUpdate = manualUpdates ? payload : null
+    // A manual update ends here: no download follows, so a later background failure is not the
+    // user's check failing.
+    if (manualUpdates) userFlow = false
+    if (d.forward) send(IPC.appUpdateAvailable, payload)
   })
 
   autoUpdater.on('download-progress', (p) => {
@@ -384,6 +400,7 @@ export function initUpdater(hooks: UpdaterHooks = {}, deps: UpdaterDeps = {}): U
       return
     }
     stagedVersion = info.version
+    quitInstallArmed = autoUpdater.autoInstallOnAppQuit
     // A new staging run starts now (MacUpdater hands the zip to Squirrel.Mac right after this
     // event); the native 'update-downloaded' marks it installable.
     nativeReady = false
@@ -418,6 +435,7 @@ export function initUpdater(hooks: UpdaterHooks = {}, deps: UpdaterDeps = {}): U
 
   autoUpdater.on('update-not-available', () => {
     recordCheck(true)
+    manualUpdate = null
     downloading = false
     userFlow = false
     send(IPC.appUpdateNotAvailable)
@@ -520,7 +538,14 @@ export function initUpdater(hooks: UpdaterHooks = {}, deps: UpdaterDeps = {}): U
     // MacUpdater hands it to Squirrel.Mac at once, and a staged update installs on the next quit.
     // Settings → Updates says so.
     manualUpdates = next
+    manualUpdate = null
     applyPolicy()
+    gate.reannounce()
+    // Downloaded while off: hand the cached file over again so install-on-quit is armed.
+    if (!manualUpdates && stagedVersion !== null && !quitInstallArmed) {
+      quitInstallArmed = true
+      restageNeeded = true
+    }
     // Switched back on: check now, so an update found while it was off downloads without waiting
     // up to six hours for the next automatic check.
     if (!manualUpdates) check()

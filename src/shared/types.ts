@@ -3042,8 +3042,9 @@ export interface UpdateInfo {
   version: string
   notes?: string
   /**
-   * The update cannot self-install and must be downloaded manually (Linux .deb/.rpm: no
-   * APPIMAGE env, so electron-updater's quitAndInstall would throw). The card shows a
+   * The update will not self-install and must be downloaded manually (Linux .deb/.rpm: no
+   * APPIMAGE env, so electron-updater's quitAndInstall would throw; or the user switched
+   * `Settings.autoInstallUpdates` off). The card shows a
    * download link instead of the download-progress/restart flow. Absent/false = self-installs.
    */
   manual?: boolean
@@ -3096,9 +3097,10 @@ export interface UpdateApi {
   onInstalling(listener: (s: UpdateInstalling) => void): () => void
   /**
    * The update main already staged this run (announced once), or null. A renderer that loads after
-   * that one-time `onDownloaded` — ⌘R, a window recreated after a crash — asks on mount.
+   * that one-time `onDownloaded` — ⌘R, a window recreated after a crash — asks on mount. With
+   * nothing staged it is the update announced as a manual download (`manual: true`), if any.
    */
-  getStaged(): Promise<{ version: string; notes: string } | null>
+  getStaged(): Promise<UpdateInfo | null>
   /** Trigger a manual update check. */
   check(): void
   /** The running app version. */

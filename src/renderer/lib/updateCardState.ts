@@ -28,9 +28,10 @@ export type CardStatus =
   | { kind: 'preparing'; version: string }
   | { kind: 'restarting'; version: string }
   | { kind: 'upToDate' }
-  // `manual`: the update this build can reach must be downloaded by hand (a .deb/.rpm install, or
-  // automatic install switched off, issue #898) — the card stays required and links the download.
-  | { kind: 'required'; minSupported: string | null; percent: number | null; manual?: boolean }
+  // `manualVersion`: this update must be downloaded by hand (a .deb/.rpm install, the check-only
+  // Windows beta, or automatic install switched off, issue #898) — the card stays required and
+  // links the download.
+  | { kind: 'required'; minSupported: string | null; percent: number | null; manualVersion?: string }
   | { kind: 'error'; message: string }
   // First launch of a new version: a one-time "Updated to vX" note.
   | { kind: 'updated'; version: string }
@@ -44,6 +45,9 @@ export interface CardState {
   userInitiated: boolean
   /** The version whose card the user closed; not resurrected by a background repeat. */
   dismissedVersion: string | null
+  /** The closed card was the manual Download card. The same version self-installing (the user
+   *  switched automatic updates back on) is a different message, so it is not silenced by it. */
+  dismissedManual: boolean
   /** Main acknowledged the restart click (sent `installing`). */
   installAck: boolean
 }
@@ -74,6 +78,7 @@ export const INITIAL_CARD_STATE: CardState = {
   quiet: false,
   userInitiated: false,
   dismissedVersion: null,
+  dismissedManual: false,
   installAck: false
 }
 
@@ -85,6 +90,11 @@ export function statusVersion(s: CardStatus): string | null {
 /** Staged or further along: only a newer staged version may replace these. */
 function isStaged(s: CardStatus): s is Extract<CardStatus, { kind: 'downloaded' | 'preparing' | 'restarting' }> {
   return s.kind === 'downloaded' || s.kind === 'preparing' || s.kind === 'restarting'
+}
+
+/** The user closed this version's card, and what it would say now is what it said then. */
+function isDismissed(state: CardState, version: string, manual: boolean): boolean {
+  return state.dismissedVersion === version && state.dismissedManual === manual
 }
 
 /** Whether the card renders at all. */
@@ -117,10 +127,10 @@ export function nextCardState(state: CardState, ev: CardEvent): CardState {
       if (s.kind === 'required') {
         // A mandatory update must not turn into the optional, dismissible Download card: it keeps
         // the mandatory card and offers the download there. A self-installing one shows progress.
-        if (ev.manual) return { ...state, status: { ...s, percent: null, manual: true }, minimized: false }
-        return { ...state, status: { ...s, percent: 0 } }
+        if (ev.manual) return { ...state, status: { ...s, percent: null, manualVersion: ev.version }, minimized: false }
+        return { ...state, status: { kind: 'required', minSupported: s.minSupported, percent: 0 } }
       }
-      if (!state.userInitiated && state.dismissedVersion === ev.version) return state
+      if (!state.userInitiated && isDismissed(state, ev.version, !!ev.manual)) return state
       if (ev.manual) {
         const repeat = s.kind === 'manual' && s.version === ev.version
         return {
@@ -152,7 +162,7 @@ export function nextCardState(state: CardState, ev: CardEvent): CardState {
           // A repeat (or the manual-check echo): no un-minimize unless the user asked.
           return state.userInitiated ? { ...state, minimized: false, userInitiated: false } : state
         }
-      } else if (!state.userInitiated && state.dismissedVersion === ev.version) {
+      } else if (!state.userInitiated && isDismissed(state, ev.version, false)) {
         return state
       }
       const notes = ev.notes || ((s.kind === 'available' || s.kind === 'manual') && s.version === ev.version ? s.notes : undefined)
@@ -220,18 +230,28 @@ export function nextCardState(state: CardState, ev: CardEvent): CardState {
     case 'policy': {
       const p = ev.policy
       if (p.mandatory) {
-        if (isStaged(s) || s.kind === 'manual') return state
+        if (isStaged(s)) return state
         if (s.kind === 'required') return { ...state, status: { ...s, minSupported: p.minSupported } }
         return {
           ...state,
-          status: { kind: 'required', minSupported: p.minSupported, percent: s.kind === 'available' ? s.percent : null },
+          status: {
+            kind: 'required',
+            minSupported: p.minSupported,
+            percent: s.kind === 'available' ? s.percent : null,
+            // The download link moves onto the mandatory card, whichever answer came first.
+            ...(s.kind === 'manual' ? { manualVersion: s.version } : {})
+          },
           minimized: false,
           quiet: false
         }
       }
       // A real answer (a minimum is known) that no longer requires the update clears the card —
       // a rolled-back minSupported. An empty/failed read (no minimum) is no evidence of anything.
-      if (s.kind === 'required' && p.minSupported !== null) return { ...state, status: { kind: 'idle' } }
+      if (s.kind === 'required' && p.minSupported !== null)
+        return {
+          ...state,
+          status: s.manualVersion ? { kind: 'manual', version: s.manualVersion } : { kind: 'idle' }
+        }
       return state
     }
 
@@ -244,7 +264,8 @@ export function nextCardState(state: CardState, ev: CardEvent): CardState {
         status: { kind: 'idle' },
         minimized: false,
         userInitiated: false,
-        dismissedVersion: statusVersion(s) ?? state.dismissedVersion
+        dismissedVersion: statusVersion(s) ?? state.dismissedVersion,
+        dismissedManual: statusVersion(s) === null ? state.dismissedManual : s.kind === 'manual'
       }
     }
 

@@ -15,7 +15,10 @@ const ROWS = {
     keywords: ['update', 'automatic', 'download', 'install', 'manual', 'change management']
   }
 }
-const ENTRIES = Object.values(ROWS)
+// The Server Edition has no updater (the host updates the server itself), so neither the row nor
+// search offers the switch there.
+const SHOW_AUTO_INSTALL = !isBrowserRuntime()
+const ENTRIES = Object.values(ROWS).filter((r) => SHOW_AUTO_INSTALL || r !== ROWS.autoInstall)
 
 export function UpdatesSection({ isActive }: { isActive: boolean }): React.JSX.Element {
   const [version, setVersion] = useState('')
@@ -38,8 +41,7 @@ export function UpdatesSection({ isActive }: { isActive: boolean }): React.JSX.E
           <p className="text-sm text-muted">Results appear in the update card at the bottom-right.</p>
         </div>
       </SearchableRow>
-      {/* The Server Edition has no updater: the host updates the server itself. */}
-      {!isBrowserRuntime() && (
+      {SHOW_AUTO_INSTALL && (
         <SearchableRow {...ROWS.autoInstall}>
           <FieldRow
             label="Download and install updates automatically"

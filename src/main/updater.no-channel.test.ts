@@ -408,12 +408,22 @@ describe('describeCheckFailure', () => {
 })
 
 describe('Settings → "Download and install updates automatically" off (issue #898)', () => {
-  it('macOS release with the setting off: checks, but neither downloads nor installs', () => {
-    setPlatform('darwin')
+  it('Windows / AppImage with the setting off: nothing is installed on quit either', () => {
+    setPlatform('win32')
     packageWith(undefined)
     initUpdater({ autoInstallUpdates: false })
     expect(autoUpdater.autoDownload).toBe(false)
     expect(autoUpdater.autoInstallOnAppQuit).toBe(false)
+  })
+
+  it('macOS release with the setting off: checks, but does not download', () => {
+    setPlatform('darwin')
+    packageWith(undefined)
+    initUpdater({ autoInstallUpdates: false })
+    expect(autoUpdater.autoDownload).toBe(false)
+    // Stays on: on macOS it is the Squirrel.Mac hand-off of a FINISHED download (updater.ts
+    // applyPolicy), and with the setting off none is started.
+    expect(autoUpdater.autoInstallOnAppQuit).toBe(true)
     expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1) // it still looks
     updaterEvents['update-available']?.({ version: '9.9.9' })
     expect(sent.at(-1)).toEqual({
@@ -428,7 +438,6 @@ describe('Settings → "Download and install updates automatically" off (issue #
     const u = initUpdater({ autoInstallUpdates: true })
     u.setAutoInstallUpdates(false)
     expect(autoUpdater.autoDownload).toBe(false)
-    expect(autoUpdater.autoInstallOnAppQuit).toBe(false)
     updaterEvents['update-available']?.({ version: '9.9.9' })
     expect(sent.at(-1)?.payload).toEqual({ version: '9.9.9', notes: '', manual: true })
   })
