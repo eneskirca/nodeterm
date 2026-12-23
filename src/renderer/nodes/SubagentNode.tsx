@@ -9,6 +9,7 @@ import { useSettings } from '../state/settings'
 import { effectiveAccountId } from '../lib/accountChip'
 import { CHAT_LIVE_RELOAD_MIN_MS, TURN_END_RELOAD_DELAYS_MS } from '../lib/chatLive'
 import { ChatPanelFallback } from './ChatPanelFallback'
+import { ContentGuardHost } from './useContentGuard'
 
 // The same code split as the ⌘M panel on a terminal node (TerminalNode): the transcript reader and
 // the markdown renderer are not on the path to painting a canvas, and a card opens on a click.
@@ -197,45 +198,47 @@ export function SubagentNode({ id, data, selected }: NodeProps<CanvasNode>) {
       </div>
       {data.title && !expanded && <div className="subagent-node__task">{data.title as string}</div>}
       {meta && !reportBelow && <div className="subagent-node__meta">{meta}</div>}
-      {chat ? (
-        <>
-          <Suspense fallback={<ChatPanelFallback title={type} hint="" />}>
-            <ChatPanel
-              nodeId={chat.parentNodeId}
-              sessionId={chat.sessionId}
-              accountId={accountId}
-              // `chatReadable` proved this is set (the claude harness). Core serves a subagent read
-              // only with the parent's agent stated.
-              agentId={chat.agent!}
-              readOnly
-              title={type}
-              hint=""
-              subagent={{ agentId: id, working }}
-              quoteTargetNodeId={chat.parentNodeId}
-              reloadNonce={reloadNonce}
-            />
-          </Suspense>
-          {reportBelow && (result || meta) && (
-            // The result is text to read and select (`nodrag nowheel`, it scrolls); the stats line
-            // under it is NOT, because once the card finished it is the one strip left to drag the
-            // card by — the head toggles on a click, and the thread above selects text.
-            <div className="subagent-node__report">
-              {result && <div className="subagent-node__report-text nodrag nowheel">{result}</div>}
-              {meta && (
-                <div className="subagent-node__meta subagent-node__drag" title="Drag to move the card">
-                  {meta}
+      {expanded && (
+        <ContentGuardHost>
+          {chat ? (
+            <>
+              <Suspense fallback={<ChatPanelFallback title={type} hint="" />}>
+                <ChatPanel
+                  nodeId={chat.parentNodeId}
+                  sessionId={chat.sessionId}
+                  accountId={accountId}
+                  // `chatReadable` proved this is set (the claude harness). Core serves a subagent read
+                  // only with the parent's agent stated.
+                  agentId={chat.agent!}
+                  readOnly
+                  title={type}
+                  hint=""
+                  subagent={{ agentId: id, working }}
+                  quoteTargetNodeId={chat.parentNodeId}
+                  reloadNonce={reloadNonce}
+                />
+              </Suspense>
+              {reportBelow && (result || meta) && (
+                // The result is text to read and select (`nodrag nowheel`, it scrolls); the stats line
+                // under it is NOT, because once the card finished it is the one strip left to drag the
+                // card by — the head toggles on a click, and the thread above selects text.
+                <div className="subagent-node__report">
+                  {result && <div className="subagent-node__report-text nodrag nowheel">{result}</div>}
+                  {meta && (
+                    <div className="subagent-node__meta subagent-node__drag" title="Drag to move the card">
+                      {meta}
+                    </div>
+                  )}
                 </div>
               )}
+            </>
+          ) : (
+            <div className="subagent-node__term nodrag nowheel" ref={bodyRef}>
+              {data.title ? <div className="subagent-node__result-task">{data.title as string}</div> : null}
+              {body || (working ? 'Working… (live output appears here)' : 'No output.')}
             </div>
           )}
-        </>
-      ) : (
-        expanded && (
-          <div className="subagent-node__term nodrag nowheel" ref={bodyRef}>
-            {data.title ? <div className="subagent-node__result-task">{data.title as string}</div> : null}
-            {body || (working ? 'Working… (live output appears here)' : 'No output.')}
-          </div>
-        )
+        </ContentGuardHost>
       )}
     </div>
     {/* Sibling of the root, not a child: under Liquid Glass the root has a backdrop-filter,

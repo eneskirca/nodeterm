@@ -401,6 +401,10 @@ anything else. Board-level fields survive every transform — `pullLinks` is one
   consumer reads the class and no per-element opt-out can reach it. Deep version: CLAUDE.md §
   Terminal node lifecycle.
 
+- **A node body that scrolls (`nowheel`) goes inside a `ContentGuardHost`** (`nodes/useContentGuard.tsx`,
+  issue #1390), or a canvas pan stops dead at its edge. `useContentGuard.test.tsx` fails on a node
+  kind that has the one without the other.
+
 - **The node colour palette is ONE list, and it is also the control boundary.**
   `src/shared/node-colors.ts` is what every picker draws and what `nodeterm color --color C`
   validates against — so a colour the UI offers and a colour the CLI accepts cannot drift apart.

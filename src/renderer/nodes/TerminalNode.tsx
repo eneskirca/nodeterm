@@ -261,11 +261,10 @@ import { ContextMeter } from '../components/ContextMeter'
 import { RemoteControlButton } from '../components/RemoteControlButton'
 import { isZoomModifierHeld } from '../lib/zoomModifier'
 import { HoverGuard } from './HoverGuard'
+import { useHoverDwell } from './useHoverDwell'
 import {
   dwellBlursForeignTerminal,
   focusDrivesGuard,
-  hoverTakesKeyboard,
-  pointerLeaveRearmsGuard,
   resolveFocusFollowsPointer
 } from '../lib/terminalFocusMode'
 import { XTERM_INPUT_CLASS } from '../lib/keyContext'
@@ -1430,7 +1429,6 @@ export function TerminalNode({
   const transport = transportRef.current
   // Scoped selectors (not the whole settings object) so this node only re-renders when a
   // field it actually uses changes — not on every unrelated settings edit.
-  const panHoverDelay = useSettings((s) => s.settings.panHoverDelay)
   // Issue #757: does the keyboard follow the pointer (hover dwell in, mouseleave out — the default)
   // or a click (Mac-style: the clicked terminal keeps it until focus really moves elsewhere)? Read
   // live, so toggling it in Settings applies to every mounted node without a remount.
@@ -1598,9 +1596,11 @@ export function TerminalNode({
   // already re-run on what "covered" reads — the board flag and focus mode. See
   // `terminal/board-render-pause.ts`.
   const [boardPauseSlot] = useState(createBoardPauseSlot)
-  const dwellRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [showColors, setShowColors] = useState(false)
-  const [armed, setArmed] = useState(true)
+  // The hover guard, shared with every other node body that takes the wheel (#1390).
+  const { armed, setArmed, cancelDwell, onBodyEnter, onBodyLeave, onGuardPress } = useHoverDwell(() =>
+    takeKeyboardByDwell()
+  )
   const [dropping, setDropping] = useState(false)
   // Overlay while dropped files upload to an SSH host (scp is seconds-long with zero feedback);
   // doubles as a brief "Upload failed" flash when nothing made it.
@@ -5270,7 +5270,7 @@ export function TerminalNode({
       window.removeEventListener('focus', resyncGridOnReturn)
       document.removeEventListener('visibilitychange', onVisibilityChange)
       if (resizeTimer) clearTimeout(resizeTimer)
-      if (dwellRef.current) clearTimeout(dwellRef.current)
+      cancelDwell()
       // The offscreen timer is deliberately NOT cleared here: it belongs to the mount-stable
       // observer effect below, reads every input through a ref, and refuses on its own when
       // `offscreenLiveRef` is null. Clearing it on a respawn would drop a window that has been
@@ -5778,7 +5778,8 @@ export function TerminalNode({
   /**
    * Take the keyboard: focus xterm, leave the guard, and report the node active.
    *
-   * Split out of `onBodyEnter` so a deliberate CLICK can run it with no delay — see `onGuardClick`.
+   * Split out of the dwell (`takeKeyboardByDwell`) so a deliberate CLICK can run it with no delay —
+   * see `onGuardClick`.
    *
    * `ack` (default true) says a human AIMED at this node, and two things follow from it. It marks
    * the node's finish read, which reaches past this machine (`clearUnread` → `ackDone` → the notch
@@ -5794,7 +5795,7 @@ export function TerminalNode({
    */
   const enterNow = (opts?: { ack?: boolean }) => {
     const aimed = opts?.ack !== false
-    if (dwellRef.current) clearTimeout(dwellRef.current)
+    cancelDwell()
     if (aimed) setArmed(false)
     focusXtermUnlessCovered(termRef.current, mdModeRef.current)
     useTerminalFocus.getState().remember(id)
@@ -5822,64 +5823,38 @@ export function TerminalNode({
     // enterNow closes over live refs/setters; re-running on its identity would fire spuriously.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusReq])
-  const focusFollowsPointerRef = useRef(focusFollowsPointer)
-  focusFollowsPointerRef.current = focusFollowsPointer
-  // Switching to click to focus cancels a dwell that was already counting down.
-  useEffect(() => {
-    if (focusFollowsPointer) return
-    if (dwellRef.current) clearTimeout(dwellRef.current)
-    dwellRef.current = null
-  }, [focusFollowsPointer])
-  const onBodyEnter = () => {
-    if (dwellRef.current) clearTimeout(dwellRef.current)
-    // Click to focus (#757): hovering never takes the keyboard. A click still does, at once, through
-    // the guard (`onGuardClick` → `enterNow`); a drag that started on the guard comes back here and,
-    // correctly, arms nothing.
-    if (!hoverTakesKeyboard(focusFollowsPointer)) return
-    const enter = () => {
-      // The setting can flip while this dwell is pending; the closure's value would be stale.
-      if (!hoverTakesKeyboard(focusFollowsPointerRef.current)) return
-      // While Cmd/Ctrl is held the user is zooming the canvas — don't grab focus / enter the
-      // terminal; just keep checking until the modifier is released.
-      if (isZoomModifierHeld()) {
-        dwellRef.current = setTimeout(enter, 200)
-        return
-      }
-      setArmed(false)
-      // Sloppy focus: this dwell, not the pointer leaving, takes the keyboard off the terminal the
-      // user came from — even when the ⌘M view leaves nothing here that could take it.
-      const held = document.activeElement
-      if (
-        held instanceof HTMLElement &&
-        dwellBlursForeignTerminal({
-          covered: mdModeRef.current,
-          activeIsForeignXterm: held.classList.contains(XTERM_INPUT_CLASS) && !rootRef.current?.contains(held)
-        })
-      ) {
-        held.blur()
-      }
-      focusXtermUnlessCovered(termRef.current, mdModeRef.current)
-      useTerminalFocus.getState().remember(id)
-      agentStatusStore.getState().setActive(id, true)
-      agentStatusStore.getState().clearUnread(id)
-      // "I am working in this node" — the same signal the agent-status active flag uses, i.e. the
-      // dwell has elapsed and the terminal actually took the keyboard (a mouse merely passing over
-      // never gets here). Deduped in the store, so re-entering the same node costs nothing.
-      presence.reportFocus(id)
+  // What a hover dwell does once it has lowered the guard (`useHoverDwell` owns when). Click to focus
+  // (#757) never gets here: hovering takes nothing there, and a click goes through `onGuardClick`.
+  const takeKeyboardByDwell = () => {
+    // Sloppy focus: this dwell, not the pointer leaving, takes the keyboard off the terminal the
+    // user came from — even when the ⌘M view leaves nothing here that could take it.
+    const held = document.activeElement
+    if (
+      held instanceof HTMLElement &&
+      dwellBlursForeignTerminal({
+        covered: mdModeRef.current,
+        activeIsForeignXterm: held.classList.contains(XTERM_INPUT_CLASS) && !rootRef.current?.contains(held)
+      })
+    ) {
+      held.blur()
     }
-    dwellRef.current = setTimeout(enter, panHoverDelay)
+    focusXtermUnlessCovered(termRef.current, mdModeRef.current)
+    useTerminalFocus.getState().remember(id)
+    agentStatusStore.getState().setActive(id, true)
+    agentStatusStore.getState().clearUnread(id)
+    // "I am working in this node" — the same signal the agent-status active flag uses, i.e. the
+    // dwell has elapsed and the terminal actually took the keyboard (a mouse merely passing over
+    // never gets here). Deduped in the store, so re-entering the same node costs nothing.
+    presence.reportFocus(id)
   }
-  const onBodyLeave = () => {
-    if (dwellRef.current) clearTimeout(dwellRef.current)
-    // The pointer wandering off — to the canvas, another card, the sidebar, a second display —
-    // never takes the keyboard away, in either mode: the terminal keeps it and the node stays
-    // active until another node takes it or the user clicks elsewhere (sloppy focus). That release
-    // is the focus-loss listener's below, which follows where the KEYBOARD goes rather than where
-    // the mouse goes. Strict focus-follows-pointer used to blur here, so typing with the mouse
-    // resting off the node silently went nowhere. Only the guard still follows the pointer while
-    // focus follows it: a pass-over scroll must pan the canvas until the next dwell.
-    if (pointerLeaveRearmsGuard(focusFollowsPointer)) setArmed(true)
-  }
+  // The pointer wandering off — to the canvas, another card, the sidebar, a second display — never
+  // takes the keyboard away, in either mode: the terminal keeps it and the node stays active until
+  // another node takes it or the user clicks elsewhere (sloppy focus). That release is the
+  // focus-loss listener's below, which follows where the KEYBOARD goes rather than where the mouse
+  // goes. Strict focus-follows-pointer used to blur on leave, so typing with the mouse resting off
+  // the node silently went nowhere. Only the guard still follows the pointer while focus follows it
+  // (`onBodyLeave`): a pass-over scroll must pan the canvas until the next dwell.
+
   // Who holds the keyboard follows DOM focus and deliberate presses, not the pointer, in BOTH modes
   // — the whole mechanism, its measurements and its refusals live in `useClickToFocus` (#757). The
   // modes differ in who owns the guard: focus here only in click to focus, the pointer otherwise.
@@ -5902,11 +5877,6 @@ export function TerminalNode({
     reportFocus: () => presence.reportFocus(id),
     releaseFocus: () => presence.releaseFocus(id)
   })
-  // While armed, a press might start a node drag — pause the dwell timer so the terminal doesn't
-  // grab focus mid-drag; the release decides what happens next (`onGuardClick` / `onBodyEnter`).
-  const onGuardPress = () => {
-    if (dwellRef.current) clearTimeout(dwellRef.current)
-  }
   /**
    * A release on the guard: focus NOW if it was a click, restart the dwell if it was a drag.
    *
@@ -6023,7 +5993,7 @@ export function TerminalNode({
       return
     }
     // Enter the terminal and paste the path(s) like a real drop (trailing space to continue).
-    if (dwellRef.current) clearTimeout(dwellRef.current)
+    cancelDwell()
     setArmed(false)
     // (The window was already raised at the drop, above — a paste came from THIS window.)
     term.focus()
