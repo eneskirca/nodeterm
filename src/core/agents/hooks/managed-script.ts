@@ -261,6 +261,44 @@ const CLAUDE_ORIGIN_SH: readonly string[] = [
   'fi'
 ]
 
+/**
+ * EVERY AGENT BUT CLAUDE, and only when the pane's label names ANOTHER built-in agent (#1525): was
+ * this agent started inside that one, or typed by hand after it quit? The label cannot tell; the
+ * process can. The agent that ran this hook is the first ancestor that is not a shell (the hook
+ * command is `sh -c '... /bin/sh script'`). The hook's OWN tty is no use: codex starts hooks in a new
+ * session. MEASURED on codex-cli 0.163.0 (Linux, 2026-12-23): typed in the pane, that ancestor is
+ * `codex` with `+` on the pane's tty; run from claude's Bash tool it is `codex` with tty `?`.
+ * The walk stops AT the agent, so it never reaches the outer claude, which is foreground.
+ * No process is spawned for a node whose own agent posts. Nothing readable (Git Bash, BusyBox `ps`)
+ * leaves both fields empty, and the server then goes by the label alone.
+ */
+function agentOriginSh(agentId: string): string[] {
+  return [
+    'nt_agent_fg=""',
+    'nt_agent_tty=""',
+    'case "${NODETERM_AGENT_ID-}" in',
+    `  ''|${agentId}|custom:*) ;;`,
+    '  *)',
+    '    nt_p=$PPID',
+    '    nt_hop=0',
+    '    while [ "$nt_hop" -lt 4 ]; do',
+    '      nt_hop=$((nt_hop + 1))',
+    '      nt_ps=$(ps -o ppid= -o stat= -o tty= -o comm= -p "$nt_p" 2>/dev/null) || nt_ps=""',
+    '      set -f',
+    '      set -- $nt_ps',
+    '      set +f',
+    '      [ "$#" -ge 4 ] || break',
+    '      nt_comm=${4##*/}',
+    '      case "${nt_comm#-}" in sh|dash|bash|zsh|ksh|ash|fish) nt_p=$1; continue ;; esac',
+    '      case "$2" in *+*) nt_agent_fg=1 ;; *) nt_agent_fg=0 ;; esac',
+    `      case "$3" in ''|'?'|'??'|-|*[!A-Za-z0-9/._-]*) ;; *) nt_agent_tty="$3" ;; esac`,
+    '      break',
+    '    done',
+    '    ;;',
+    'esac'
+  ]
+}
+
 function safeIdentityRoot(): string | null {
   try {
     return codexThreadIdentityRoot()
@@ -321,7 +359,13 @@ export function buildManagedScript(
   // agent. Every agent but claude: claude has the process-keyed pane-origin gate, and its script
   // stays byte-identical. Empty when the env has none (plain terminal, older pane) = unknown.
   const nodeAgentField =
-    agentId === 'claude' ? [] : ['      --data-urlencode "nodeterm_agent_id=${NODETERM_AGENT_ID-}" \\']
+    agentId === 'claude'
+      ? []
+      : [
+          '      --data-urlencode "nodeterm_agent_id=${NODETERM_AGENT_ID-}" \\',
+          '      --data-urlencode "nodeterm_agent_fg=${nt_agent_fg}" \\',
+          '      --data-urlencode "nodeterm_agent_tty=${nt_agent_tty}" \\'
+        ]
   return [
     '#!/bin/sh',
     ...(antigravity ? antigravityAnswerFirst() : []),
@@ -453,7 +497,7 @@ export function buildManagedScript(
     '    fi',
     '    ;;',
     'esac',
-    ...(agentId === 'claude' ? CLAUDE_ORIGIN_SH : []),
+    ...(agentId === 'claude' ? CLAUDE_ORIGIN_SH : agentOriginSh(agentId)),
     '# Deterministic-approval request: only for a PermissionRequest hook while the wait is armed.',
     '# `nt_pending` stays empty otherwise, so the POST tag and the poll loop below are both inert.',
     'nt_pending=""',

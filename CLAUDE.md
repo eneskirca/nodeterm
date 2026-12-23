@@ -3973,9 +3973,15 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   `/hook/codex`), and an absent or malformed label (older script, plain terminal, older pane) — fail
   open. Under the shared app-server the thread-identity prelude re-exports the RECORD's agent, so a
   rebound hook reports its real node's agent even when the daemon inherited a Claude pane's env.
-  claude's script is byte-identical. Known residuals: a non-claude agent typed BY HAND into another
-  built-in agent's pane reads as nested (the hook carries no process fact that tells them apart); a
-  nested agent inside a custom-agent or plain-terminal node is not caught; opencode's plugin posts
+  claude's script is byte-identical. **Typed by hand is not nested**: when
+  the label names another built-in agent, the script also posts the tty and foreground flag of the
+  agent that ran the hook (first non-shell ancestor; codex starts hooks in a new session, so the
+  hook's own tty is empty), and one in the foreground of the node's pane is delivered through the
+  same pane-origin gate. MEASURED on codex-cli 0.163.0, Linux: typed in the pane = `+` on the pane
+  tty, under claude's Bash tool = tty `?`. Known residuals: where `ps` cannot answer (Git Bash,
+  BusyBox) or the hook is a shared daemon's child, a hand-typed agent still reads as nested; a
+  nested agent with the SAME label (`codex exec` in a Codex node that runs codex with its own env)
+  or inside a custom-agent or plain-terminal node is not caught; opencode's plugin posts
   on its own and does not send the label. Desktop local + SSH and Server Edition share the script
   and the hook server (no shell wiring); Mobile: N/A.
   **The label must never be INHERITED** (`core/agents/pane-agent-env.ts`): the shared tmux server's

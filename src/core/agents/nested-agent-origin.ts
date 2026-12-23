@@ -37,11 +37,15 @@
  * claim on an endpoint that takes any bearer holder's POST; the only thing a forged label can buy
  * is the suppression of the forger's own event.
  *
- * Known residual: a non-claude agent the user starts BY HAND in another built-in agent's pane (quit
- * claude, type `codex`) reads as nested and reports nothing — the pane still says it is a Claude
- * node, and a hook process carries no fact that tells the two apart.
+ * TYPED BY HAND (quit claude, type `codex` in the same pane) carries the same differing label, and is
+ * told apart by the process: the script posts the tty and foreground flag of the agent that ran the
+ * hook, and an agent in the foreground of the node's own pane is delivered (`paneAgentOrigin`, judged
+ * by the pane-origin gate). A nested one has no tty (claude setsid's its tool shells) or a pty of its
+ * own. Residual: where `ps` cannot answer (Git Bash, BusyBox), and for a codex hook run by a shared
+ * daemon (no tty), a hand-typed agent still reads as nested.
  */
 import { BUILTIN_AGENT_IDS } from '../../shared/agents/config'
+import { normalizeTty, type ClaudeHookOrigin } from './claude-pane-origin'
 
 const BUILTIN: ReadonlySet<string> = new Set(BUILTIN_AGENT_IDS)
 
@@ -65,4 +69,13 @@ export function isNestedAgentEvent(routeAgent: string, nodeAgent: string | undef
   if (!nodeAgent || routeAgent === 'claude') return false
   if (!BUILTIN.has(routeAgent) || !BUILTIN.has(nodeAgent)) return false
   return routeAgent !== nodeAgent
+}
+
+/**
+ * The terminal the posting agent is in the FOREGROUND of, or undefined: no terminal, a background
+ * job, or a script/`ps` that could not say. Only a positive answer can rescue a nested-looking event.
+ */
+export function paneAgentOrigin(form: Record<string, string | undefined>): ClaudeHookOrigin | undefined {
+  const tty = normalizeTty(form.nodeterm_agent_tty)
+  return form.nodeterm_agent_fg === '1' && tty ? { foreground: true, tty } : undefined
 }

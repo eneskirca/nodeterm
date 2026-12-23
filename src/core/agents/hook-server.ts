@@ -63,7 +63,7 @@ import {
 } from '../control-request-ledger'
 import { DurableFactFile } from '../durable-state'
 import { createPaneOriginGate, parseClaudeHookOrigin, type PaneOriginGate } from './claude-pane-origin'
-import { isNestedAgentEvent, parseNodeAgentLabel } from './nested-agent-origin'
+import { isNestedAgentEvent, paneAgentOrigin, parseNodeAgentLabel } from './nested-agent-origin'
 
 // v2 advertises NODETERM_NODE_TOKEN_DIR so clients read their per-node capability from a file
 // rather than receiving it in argv. Nothing consumes the posted version server-side, so the bump
@@ -1184,8 +1184,13 @@ export class HookServer {
           // non-claude scripts post as `nodeterm_agent_id`. Its events are not the node's and must
           // reach NEITHER listener: the codex one turned a working Claude node into `done` with
           // codex's thread id (#1525). Claude events are left to the pane-origin gate below; an
-          // absent or custom label is delivered as before. Rule: nested-agent-origin.ts.
-          if (isNestedAgentEvent(agentId, parseNodeAgentLabel(form))) {
+          // absent or custom label is delivered as before, and so is an agent in the foreground of the
+          // node's own pane (typed by hand after the node's agent quit). Rule: nested-agent-origin.ts.
+          const typed = paneAgentOrigin(form)
+          if (
+            isNestedAgentEvent(agentId, parseNodeAgentLabel(form)) &&
+            !(typed && (await this.paneOrigin.admit(nodeId, typed, agentId)))
+          ) {
             this.logNestedAgent(nodeId, agentId, form.nodeterm_agent_id ?? '')
             res.writeHead(204)
             res.end()

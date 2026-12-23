@@ -193,9 +193,9 @@ describe('the managed script for antigravity', () => {
     // payload first. The no-root (remote) variants did not.
     //
     // RECOMPUTED for #1525: every NON-claude script now posts the pane's own agent
-    // (`nodeterm_agent_id`, nested-agent-origin.ts), one curl line in each POST branch. Each new
-    // pin was checked by deleting exactly that line from the new output, which reproduced the old
-    // pin byte for byte; claude's pair did not move.
+    // (`nodeterm_agent_id`) and, when that is another built-in agent, the terminal the agent that
+    // ran the hook is in the foreground of (`agentOriginSh`, nested-agent-origin.ts). claude's pair
+    // did not move.
     const expected: Record<string, [string, string]> = {
       // claude changed DELIBERATELY (issues #1112/#1153): it now reports which process ran the
       // hook (`$CLAUDE_PID`, foreground, tty — claude-pane-origin.ts). Recomputed from this
@@ -205,24 +205,24 @@ describe('the managed script for antigravity', () => {
         '84a8fc82dede3cf252138376b209e6469a22bfdc9b72f953eb35cb94ccd4fbe3'
       ],
       codex: [
-        '9034259c147caf3317de81aeb99180e46bd8fc8b13d6e5c4e16418fab9a1f58e',
-        '93b6148a43e2d169bad09fb4dfa64d46669276f693983c4a221f6811bdb28b1e'
+        'e8f4fb69ccd496ae37423771462af69fd2cf82dd75dce53433b6a39a08fe091b',
+        'e41b8323301d99a6eef0ba87f0da959e3a46ad4c820ae07e748bf57147aabe0c'
       ],
       gemini: [
-        '13693dfc3b91111cfb3939144d4cc97226ec6e49b15aec09feaa308b5a3b5978',
-        '3d814133f3d098455907f168653dcd97059fa17ba8453f0c2fe9b9476e5df468'
+        '7ad97802cde41d0ac5da2f202ef7f19e859cee708feea7ba69f971dd146d3e80',
+        '81a0f9cbc12d44f35817bcaea6be79a6c0ba3115e625d64f079abf83a9752dd5'
       ],
       opencode: [
-        '55acefdf3074d7e57f0174675fe394cfa713c0f2608826f4c6f90f49cec87e39',
-        'd398bc0f3520c399330e5fca1bf65ac33cff910b60b7ec9f1b5bd7c07418ab93'
+        'cdbd729a9d167b15f7daa412f564a06023f17a7553d5dc0a18e7df2690f4f552',
+        '203b599a07c8c874863147ceb045343c6ebadc142586ca67da4a21c0179ae98b'
       ],
       grok: [
-        '0bfe51ca2211ca0b98ef32ede729ccad60810b419eacb6eaec583cab512653da',
-        '3817e3cabd29054a16806091995101583c4e2896f27ff7c1f1a09da4557c689f'
+        'ace1cb51240ec8d321052a906fa9a0ccfbde17ff5df0450c84352d81ba29c53e',
+        'c74db795fa2a1c22a2b2882807ce0f0ee306762ccca0c008614c7d9027368330'
       ],
       copilot: [
-        'd815efecb5ce9dd5cd538b718d20d8d3902552aa049a6e4fd143ca784c9a7da7',
-        'ea764d51d28cc0cd079b059f86b0bb50ec4ab0291350a30b41df3fd98c6f5bbe'
+        '70e9bb20f03ec2259b76d5423f88bdf2f4b7588b39f4018d360f07ffd8eff701',
+        '6d1c2671b3c607d4705bc363514fab7275f3d247935c75b352e0e6edcec55584'
       ]
     }
     const sha = (s: string): string => createHash('sha256').update(s).digest('hex')
