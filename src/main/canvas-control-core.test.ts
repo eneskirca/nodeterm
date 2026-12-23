@@ -27,7 +27,7 @@ import {
   CODEX_SANDBOX_BLOCKED_LINE,
   CODEX_SANDBOX_RETRY_LINE
 } from '../core/agents/hook-sandbox-hint-sh'
-import { AGENT_CONFIG, MODEL_SWITCH_CAPABLE } from '../shared/agents/config'
+import { AGENT_CONFIG, GATEWAY_LIST_AUTHORITATIVE, MODEL_SWITCH_CAPABLE } from '../shared/agents/config'
 import { RETRYABLE } from '../core/agents/agent-message-decide'
 import {
   REQUEST_ID_HINT_LEAD,
@@ -617,6 +617,11 @@ describe('parseControlRequest', () => {
       expect(flat).toMatch(/never retry the same id/)
       // The pass-through case is still stated, so an agent without a gateway list is not surprised.
       expect(flat).toMatch(/fails inside the session on its first turn/)
+      // Exactly the agents the check covers are named, and the surfaces it never covers are too.
+      const covered = /For ([^.]+?) launching through your model gateway/.exec(flat)?.[1] ?? ''
+      expect(covered.split(' or ')).toEqual(GATEWAY_LIST_AUTHORITATIVE.map((id) => AGENT_CONFIG[id].label))
+      for (const s of ['subscription mode', 'custom agent', 'SSH project', 'custom launch command', 'the Server Edition) the id'])
+        expect(flat).toContain(s)
       // The old blanket claim ("not at open time") is gone.
       expect(flat).not.toMatch(/fails inside the session(,| on its first turn,) not at open time/)
     }

@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import type { GatewayModel, ModelGatewaySettings } from '@shared/agents/model-gateway'
-import { gatewayCatalogueKey } from '../lib/modelRefusal'
+import { gatewayCatalogueKey, type ModelCatalogue } from '../lib/modelRefusal'
 
 export type ModelDiscoveryStatus = 'idle' | 'loading' | 'ready' | 'error'
 
@@ -13,6 +13,9 @@ interface ModelGatewayState {
    *  read for, never across an edit. */
   forKey: string | null
   discover(settings: ModelGatewaySettings): Promise<void>
+  /** Read the list again for a one-off question. Unlike `discover`, a failure answers null and
+   *  leaves the current catalogue (and the menus built on it) alone. */
+  reread(settings: ModelGatewaySettings): Promise<ModelCatalogue | null>
   clear(): void
 }
 
@@ -41,6 +44,16 @@ export const useModelGateway = create<ModelGatewayState>((set) => ({
       status: result.error ? 'error' : 'ready',
       error: result.error ?? ''
     })
+  },
+
+  async reread(settings) {
+    const seq = requestSeq
+    const result = await window.nodeTerminal.agent.discoverModels(settings).catch(() => null)
+    if (!result || result.error) return null
+    const answer = { models: result.models, status: 'ready' as const, forKey: gatewayCatalogueKey(settings) }
+    // A discovery or an edit since we asked owns the store; our answer is still the caller's.
+    if (seq === requestSeq) set({ ...answer, error: '' })
+    return answer
   },
 
   clear() {

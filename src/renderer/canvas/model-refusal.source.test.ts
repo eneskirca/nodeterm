@@ -15,13 +15,18 @@ describe('open-time --model refusal wiring', () => {
     expect(helper).toBeGreaterThan(0)
     expect(call).toBeGreaterThan(helper)
     expect(firstPath).toBeGreaterThan(call)
-    expect(src).toContain('unknownModelRefusal({ ...input, projectInfo: projectLaunchInfoNow(project.id) })')
+    expect(src).toContain('confirmUnknownModel({ ...input, projectInfo: projectLaunchInfoNow(project.id) }')
+    // The inputs only Canvas knows: dropping one compiles and turns a pass-through into a refusal.
+    const input = src.slice(helper, call)
+    expect(input).toContain('ssh: !!project?.ssh')
+    expect(input).toContain('relay: !!project?.remote')
+    expect(input).toContain('launchOverride: st.agentLaunchCommands?.[')
   })
 
-  it('checks each spawn-team role before its dry run', () => {
-    const role = src.indexOf('await modelRefusalFor(r.agent, r.model, ctlProject ?? undefined)')
-    const dry = src.indexOf('`spawn-team would open')
+  it('checks each spawn-team role before the verb body reads the canvas', () => {
+    const role = src.indexOf('await modelRefusalFor(r.agent, r.model, teamProject)')
+    const body = src.indexOf("case 'spawn-team': {")
     expect(role).toBeGreaterThan(0)
-    expect(dry).toBeGreaterThan(role)
+    expect(body).toBeGreaterThan(role)
   })
 })
