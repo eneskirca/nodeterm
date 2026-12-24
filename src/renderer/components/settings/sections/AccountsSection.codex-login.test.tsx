@@ -28,7 +28,7 @@ beforeEach(() => {
   }))
   useSettings.setState({ settings: { ...DEFAULT_SETTINGS }, hydrated: true })
   ;(window as unknown as { nodeTerminal: unknown }).nodeTerminal = {
-    usage: { fetch: async () => null },
+    usage: { fetch: async () => null, onUpdate: () => () => {} },
     ssh: { list: async () => [] },
     settings: { save },
     codexAccounts: {

@@ -1,5 +1,5 @@
 import { usageDiagnosticLines } from '../lib/usageDiagnostic'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { UsageOrganization } from './UsageOrganization'
 import { IconReload } from './icons'
 import type { ClaudeUsage, ProviderUsage, RemoteAccountUsage, UsageLimit } from '@shared/types'
@@ -36,7 +36,7 @@ import {
   providerPillSegments
 } from '@shared/usage-limits'
 import { systemAccountDisplay } from '../state/workspace'
-import { noteRemoteSystemEmails } from '../state/systemAccount'
+import { noteRemoteSystemEmails, useSystemAccount } from '../state/systemAccount'
 
 /** Grace period before a hover-opened popover closes, so the pointer can cross the pill's own
  *  gap (or clip a corner en route elsewhere) without the panel flickering shut. */
@@ -370,7 +370,14 @@ export function UsageIndicator({
   /** The bulk move in flight, if any (Canvas owns it; see `MoveSessionsControl`). */
   accountMove?: AccountMoveProgress | null
 }): JSX.Element | null {
-  const [usage, setUsage] = useState<ClaudeUsage | null>(null)
+  const [usage, setUsageState] = useState<ClaudeUsage | null>(null)
+  // The system email is shown from the shared store, never from this snapshot: the store keeps a
+  // known email through a failed read, and the tab bar, chips and Settings must say the same.
+  const systemEmail = useSystemAccount((s) => s.email)
+  const setUsage = useCallback((u: ClaudeUsage): void => {
+    setUsageState(u)
+    useSystemAccount.getState().noteLocal(u)
+  }, [])
   const [open, setOpen] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [acctUsage, setAcctUsage] = useState<Record<string, ClaudeUsage | null>>({})
@@ -447,7 +454,7 @@ export function UsageIndicator({
       id: undefined,
       label: scopeHostKey
         ? `System account (${scopeHostKey})`
-        : systemAccountDisplay(systemLabelSetting, usage?.email)
+        : systemAccountDisplay(systemLabelSetting, systemEmail)
     }
     const targets = [
       systemTarget,
@@ -480,7 +487,7 @@ export function UsageIndicator({
   useEffect(() => {
     void window.nodeTerminal.usage.fetch().then(setUsage)
     return window.nodeTerminal.usage.onUpdate(setUsage)
-  }, [])
+  }, [setUsage])
 
   // Fetched once on mount and again whenever the popover opens (the service caches, so the
   // second call is usually free). On mount rather than popover-only because the pill itself
@@ -496,6 +503,12 @@ export function UsageIndicator({
       cancelled = true
     }
   }, [open])
+
+  // Opening the popover re-reads the system account too: a `claude /login` finished since the last
+  // read shows here at once. Main answers from its cache unless the login on disk changed.
+  useEffect(() => {
+    if (open && scope.kind === 'local') void window.nodeTerminal.usage.fetch().then(setUsage).catch(() => {})
+  }, [open, scope.kind, setUsage])
 
   // Remote (SSH host) Claude accounts, for THIS project's host only. Same cadence as
   // `providers` — mount, popover open — plus the moment the project's connection comes up
@@ -602,7 +615,7 @@ export function UsageIndicator({
     defaultAccountId,
     defaultUsage: localDefaultId && !hidden.has('claude') ? (acctUsage[localDefaultId] ?? null) : null
   })
-  const claudeUsage = scoped.claude
+  const claudeUsage = scoped.claude && { ...scoped.claude, email: systemEmail }
   const visibleProviders = scoped.providers
   const visibleRemote = scoped.remote
 
