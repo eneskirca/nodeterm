@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { hookServer } from './agents/hook-server'
+import { initPlatform, resetPlatformForTests } from './platform'
+import { fakePlatform } from './platform-fake'
 import {
   planReap,
   parseSessionList,
@@ -100,6 +103,12 @@ describe('planReap (pure policy)', () => {
     expect(plan).toHaveLength(4)
   })
 
+  it('the count cap alone is bounded by batchMax too: a large excess goes a batch at a time', () => {
+    const sessions = Array.from({ length: 25 }, (_, i) => idle(`nt-s${i}`, 200 - i))
+    const plan = planReap(sessions, okMem, NOW, cfg({ maxDetached: 5 })) // 20 over, batch of 8
+    expect(plan).toEqual(Array.from({ length: 8 }, (_, i) => `nt-s${i}`))
+  })
+
   it('disabled kill switch plans nothing', () => {
     const plan = planReap([idle('nt-a', 500)], lowMem, NOW, cfg({ disabled: true }))
     expect(plan).toEqual([])
@@ -182,16 +191,18 @@ describe('parseSessionList', () => {
     expect(out.map((s) => s.name)).not.toContain('nt-c')
   })
 
-  it('rejects a row with MORE than four fields rather than parsing the first four', () => {
-    // The length check is pinned EXACTLY, as the original parser pinned its own. A row carrying an
-    // unexpected fifth field is a row in a format we do not understand, and the safe answer is to
-    // contribute no candidate rather than to trust four columns that happen to look plausible.
+  it('rejects a row with an unknown field count rather than parsing the first four', () => {
+    // Four base fields, or five with the ownership verdict. No column can carry free text (tmux
+    // compares the environment values and prints only 1 or 0), so any other shape is a format we do
+    // not understand, and the safe answer is to contribute no candidate rather than to trust four
+    // columns that happen to look plausible. That a VALUE holding `|` cannot produce such a row is
+    // measured in session-budget.realtmux.test.ts.
     //
-    // Note the shape of this row: its first four fields are all individually VALID, so the numeric
-    // guards below cannot reject it. Only the exact-length check can — which is what makes this an
-    // assertion about that check rather than about the guards. (A row like `nt-a|b|0|1|2` proves
-    // nothing here: `Number('b')` is NaN and the client-count guard rejects it either way.)
+    // Note the shape of these rows: their first four fields are all individually VALID, so the
+    // numeric guards cannot reject them; only the count and verdict checks can.
     expect(parseSessionList('nt-a|0|1753000000|1752900000|extra')).toEqual([])
+    expect(parseSessionList('nt-a|0|1753000000|1752900000|')).toEqual([])
+    expect(parseSessionList('nt-a|0|1753000000|1752900000|1|extra')).toEqual([])
     expect(parseSessionList(`nt-ok|0|${NOW - 60}|${NOW - 40 * 3600}`)).toHaveLength(1)
   })
 
@@ -433,7 +444,7 @@ describe('createSessionReaper (service)', () => {
     const reaper = createSessionReaper({ ...base, log: (m) => lines.push(m), tmuxBin: () => 'tmux', exec: w.exec })
     expect(await reaper.sweep()).toBe(1)
     expect(lines).toEqual([
-      '[session-budget] reaped detached session nt-x — no pane output for 100.0h; last attach 0.0h ago (socket node-terminal)'
+      '[session-budget] reaped detached session nt-x — no pane output for 100.0h; last attach 0.0h ago (socket node-terminal); reason: memory pressure, 100 MB available is under the 6400 MB watermark'
     ])
   })
 
@@ -696,7 +707,7 @@ describe('createSessionReaper — session-host leg (no tmux, Windows)', () => {
     expect(await reaper.sweep()).toBe(1)
     expect(h.killed).toEqual(['nt-idle'])
     expect(lines).toEqual([
-      '[session-budget] reaped detached session nt-idle — no pane output for 100.0h (session host)'
+      '[session-budget] reaped detached session nt-idle — no pane output for 100.0h (session host); reason: memory pressure, 100 MB available is under the 6400 MB watermark'
     ])
   })
 
@@ -779,5 +790,194 @@ describe('createSessionReaper — session-host leg (no tmux, Windows)', () => {
   it('no backend (session host not in use) is the historical no-op', async () => {
     const reaper = createSessionReaper({ ...base, tmuxBin: () => null, sessionHost: () => undefined })
     expect(await reaper.sweep()).toBe(0)
+  })
+})
+
+describe('sessions another nodeterm spawned (shared tmux socket)', () => {
+  const SSH = '192.0.2.10 50022 192.0.2.20 22'
+  const OWN_ENDPOINT = '/data/this-instance/hook-endpoint.env'
+  /** A production-shaped row, with the verdict tmux prints for that environment. The comparison is
+   *  tmux's, so WHICH environment is foreign is measured in session-budget.realtmux.test.ts. */
+  const owned = (name: string, silentH: number, o: { ssh?: string; endpoint?: string } = {}): string =>
+    `${row(name, 0, NOW - silentH * 3600)}|${o.ssh || (o.endpoint ?? OWN_ENDPOINT) !== OWN_ENDPOINT ? 0 : 1}`
+  // 62.7 GB total: the derived cap is 32, the measured host's.
+  const healthy = { availableMb: 24_000, totalMb: 62_700 }
+  const short = { availableMb: 500, totalMb: 62_700 }
+
+  /** The measured shape: 40 detached sessions on a 64 GB host with healthy memory (derived cap 32).
+   *  The longest-silent ones are plain idle shells: stations queued behind another one. */
+  const incident = [
+    ...Array.from({ length: 8 }, (_, i) => owned(`nt-queued-${i}`, 142 - i, { ssh: SSH, endpoint: '/remote/project.env' })),
+    ...Array.from({ length: 4 }, (_, i) => owned(`nt-shell-${i}`, 120 - i, { ssh: SSH })),
+    ...Array.from({ length: 28 }, (_, i) => owned(`nt-parked-${i}`, 40 - i, { ssh: SSH, endpoint: '/remote/project.env' }))
+  ]
+
+  const run = async (
+    listings: Record<string, string[]>,
+    mem: { availableMb: number; totalMb: number },
+    over: { pressure?: 'pty' } = {}
+  ): Promise<{ killed: string[]; lines: string[] }> => {
+    const w = fakeWorld(listings)
+    const lines: string[] = []
+    const reaper = createSessionReaper({
+      tmuxBin: () => 'tmux',
+      exec: w.exec,
+      readMem: () => mem,
+      env: {},
+      nowSec: () => NOW,
+      log: (m) => lines.push(m),
+      ownHookEndpoint: () => OWN_ENDPOINT
+    })
+    await reaper.sweep(over.pressure ? { pressure: over.pressure } : undefined)
+    return {
+      killed: w.calls.filter((c) => c.args[2] === 'kill-session').map((c) => `${c.args[1]} ${c.args[4]}`),
+      lines
+    }
+  }
+
+  it('THE POLICY SHAPE: with no owner known, the count cap takes the queued idle shells first', () => {
+    const plan = planReap(
+      [
+        ...Array.from({ length: 8 }, (_, i) => idle(`nt-queued-${i}`, 142 - i)),
+        ...Array.from({ length: 32 }, (_, i) => idle(`nt-parked-${i}`, 40 - i))
+      ],
+      healthy,
+      NOW,
+      cfg({ maxDetached: 32 })
+    )
+    expect(plan).toEqual(Array.from({ length: 8 }, (_, i) => `nt-queued-${i}`))
+  })
+
+  it('the count cap never takes a session that arrived over SSH, a plain terminal included', async () => {
+    expect((await run({ 'node-terminal': incident }, healthy)).killed).toEqual([])
+  })
+
+  it('the same sessions, spawned by this instance, still meet the cap', async () => {
+    const mine = incident.map((r) => `${r.split('|').slice(0, 4).join('|')}|1`)
+    const { killed } = await run({ 'node-terminal': mine }, healthy)
+    expect(killed).toEqual(Array.from({ length: 8 }, (_, i) => `node-terminal =nt-queued-${i}`))
+  })
+
+  it('foreign sessions do not consume the cap either: ours are not reaped to pay for them', async () => {
+    const mine = Array.from({ length: 5 }, (_, i) => owned(`nt-mine-${i}`, 300, { endpoint: OWN_ENDPOINT }))
+    expect((await run({ 'node-terminal': [...incident, ...mine] }, healthy)).killed).toEqual([])
+  })
+
+  it('over the cap, only our own excess goes even when foreign sessions are older', async () => {
+    const mine = Array.from({ length: 34 }, (_, i) =>
+      owned(`nt-mine-${i}`, 60 - i, { endpoint: OWN_ENDPOINT })
+    )
+    expect((await run({ 'node-terminal': [...incident, ...mine] }, healthy)).killed).toEqual([
+      'node-terminal =nt-mine-0',
+      'node-terminal =nt-mine-1'
+    ])
+  })
+
+  it('REAL memory pressure still reaps foreign sessions, a batch at a time, oldest first', async () => {
+    const { killed, lines } = await run({ 'node-terminal': incident }, short)
+    expect(killed).toEqual(Array.from({ length: 8 }, (_, i) => `node-terminal =nt-queued-${i}`))
+    expect(lines[0]).toContain('spawned by another nodeterm')
+  })
+
+  it('…and so does pty pressure', async () => {
+    expect((await run({ 'node-terminal': incident }, healthy, { pressure: 'pty' })).killed).toHaveLength(8)
+  })
+
+  it('the legacy SSH socket follows the same rule: count spares, pressure reaps', async () => {
+    const old = Array.from({ length: 40 }, (_, i) => owned(`nt-old-${i}`, 900, { ssh: SSH }))
+    expect((await run({ 'nodeterm-rmt': old }, healthy)).killed).toEqual([])
+    expect((await run({ 'nodeterm-rmt': old }, short)).killed).toHaveLength(8)
+  })
+
+  it('re-verifies ownership at kill time: a session a desktop just took over is spared by the cap', async () => {
+    const before = Array.from({ length: 33 }, (_, i) => owned(`nt-s-${i}`, 100 - i, { endpoint: OWN_ENDPOINT }))
+    const after = before.map((r, i) => (i === 0 ? owned('nt-s-0', 100, { ssh: SSH, endpoint: OWN_ENDPOINT }) : r))
+    const sweepWith = async (second: string[]): Promise<string[]> => {
+      let listed = 0
+      const kills: string[] = []
+      await createSessionReaper({
+        tmuxBin: () => 'tmux',
+        sockets: ['node-terminal'],
+        exec: async (_b, args) => {
+          if (args[2] === 'kill-session') {
+            kills.push(args[4])
+            return ''
+          }
+          return (listed++ === 0 ? before : second).join('\n')
+        },
+        readMem: () => healthy,
+        env: {},
+        nowSec: () => NOW,
+        log: () => {},
+        ownHookEndpoint: () => OWN_ENDPOINT
+      }).sweep()
+      return kills
+    }
+    expect(await sweepWith(before)).toEqual(['=nt-s-0']) // control: it IS the one planned
+    expect(await sweepWith(after)).toEqual([])
+  })
+})
+
+describe('the reap log says which term fired, and by how much', () => {
+  const reasonOf = async (
+    mem: Parameters<typeof hostUnderMemoryPressure>[0],
+    count: number,
+    pressure?: 'pty'
+  ): Promise<string[]> => {
+    const lines: string[] = []
+    const w = fakeWorld({
+      'node-terminal': Array.from({ length: count }, (_, i) => row(`nt-${i}`, 0, OLD))
+    })
+    await createSessionReaper({
+      tmuxBin: () => 'tmux',
+      exec: w.exec,
+      readMem: () => mem,
+      env: { NODETERM_SESSION_MAX_DETACHED: '10' },
+      nowSec: () => NOW,
+      log: (m) => lines.push(m)
+    }).sweep(pressure ? { pressure } : undefined)
+    return lines
+  }
+
+  it('count cap', async () => {
+    const lines = await reasonOf(okMem, 12)
+    expect(lines).toHaveLength(2) // still one line per session
+    expect(lines[0]).toContain('; reason: 2 over the cap (12 detached sessions of this instance, cap 10)')
+  })
+
+  it('memory pressure names the term: watermark, swap, PSI', async () => {
+    expect((await reasonOf(lowMem, 1))[0]).toContain(
+      '; reason: memory pressure, 500 MB available is under the 6400 MB watermark'
+    )
+    expect(
+      (await reasonOf({ availableMb: 10_000, totalMb: 64_000, swapTotalMb: 1000, swapFreeMb: 50 }, 1))[0]
+    ).toContain('; reason: memory pressure, swap 5% free (limit 20%) with 16% of memory available (limit 25%)')
+    expect((await reasonOf({ ...okMem, psiFullAvg60: 12.5 }, 1))[0]).toContain(
+      '; reason: memory pressure, PSI full avg60 12.5 (limit 10)'
+    )
+  })
+
+  it('pty pressure', async () => {
+    expect((await reasonOf(okMem, 1, 'pty'))[0]).toContain('; reason: pty pressure')
+  })
+})
+
+describe("the instance's own hook endpoint comes from core, not from a shell's wiring", () => {
+  it('by default the reaper compares against the endpoint this process bakes into its sessions', async () => {
+    initPlatform(fakePlatform({ userDataDir: '/data/default-instance' }))
+    try {
+      const w = fakeWorld({ 'node-terminal': [] })
+      await createSessionReaper({
+        tmuxBin: () => 'tmux',
+        sockets: ['node-terminal'],
+        exec: w.exec,
+        readMem: () => okMem,
+        env: {},
+        log: () => {}
+      }).sweep()
+      expect(w.calls[0].args[5]).toContain(`#{==:#{NODETERM_HOOK_ENDPOINT},${hookServer.endpointFilePath()}}`)
+    } finally {
+      resetPlatformForTests()
+    }
   })
 })

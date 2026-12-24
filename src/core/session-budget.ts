@@ -16,7 +16,12 @@
 //     "Attached" means a WATCHER: this app's own control-mode shadows are tmux clients too, and
 //     they are subtracted from tmux's flag via the `shadowed` seam — see SessionReaperOpts;
 //   - reaping is gradual (per-sweep batch), so one sweep can never mass-kill its way past the
-//     target — the next sweep re-evaluates.
+//     target — the next sweep re-evaluates;
+//   - the COUNT CAP is this instance's own budget, so it counts and takes only sessions this
+//     instance owns. The socket is shared: a desktop attached over SSH, and any second nodeterm on
+//     this machine, keep their sessions on it too, and for them "detached" can mean no more than a
+//     closed laptop lid. Those are reapable only under real memory or pty pressure. See
+//     `ownershipFormat`.
 //
 // Killing a detached session is safe BECAUSE of the cold-restore contract: to the node, a reap is
 // indistinguishable from a machine reboot. On next open `tmux has-session` fails → fresh=true →
@@ -36,6 +41,7 @@ import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { TMUX_SOCKET } from './tmux-naming'
 import { LEGACY_RMT_TMUX_SOCKET } from './remote-ssh/control-master'
+import { hookServer } from './agents/hook-server'
 import { readMemInfo, type MemInfo } from './session-memory'
 
 const runAsync = promisify(execFile)
@@ -89,6 +95,52 @@ export interface SessionInfo {
    * and every read above — so it answers the question the grace window is actually asking.
    */
   outputSec: number
+  /** Another nodeterm's session (`ownershipFormat`): the count cap neither counts nor takes it. */
+  foreign?: boolean
+}
+
+/** What this process knows about itself, to compare a session's environment against. */
+export interface InstanceIdentity {
+  /** This process's own `SSH_CONNECTION` (a server started by hand from an SSH login has one). */
+  sshConnection?: string
+  /** The hook endpoint file this instance bakes into every session it spawns; null = unknown. */
+  hookEndpoint: string | null
+}
+
+/**
+ * The tmux format that answers "is this session OURS?" with `1` or `0`. `0` only on positive
+ * evidence that it belongs to another nodeterm sharing the socket; a session that says nothing is
+ * ours, which is what keeps a single-user machine's cap unchanged.
+ *
+ *  - `SSH_CONNECTION` that is not our own: its last client came in over SSH, i.e. a desktop's SSH
+ *    project or a phone. tmux's `update-environment` sets or CLEARS it on every create and attach
+ *    (both confs list it), so it covers plain terminals, which an SSH project creates with no `-e`
+ *    at all, and it follows a session that moves between machines.
+ *  - a hook endpoint that is not our own: a second instance on this same machine, where no SSH is
+ *    involved. Local sessions, plain terminals included, always carry their creator's.
+ *
+ * **tmux does the comparison and prints only the verdict; never list the values themselves.** They
+ * are free text: a newline in one forged a whole row (an ATTACHED session was then killed as
+ * "0 clients"), a `|` made its own row unreadable, and without a UTF-8 locale tmux rewrites
+ * non-ASCII on output, so our own path stopped matching. The comparison is on raw bytes.
+ *
+ * Blind spots, each in a known direction: an SSH plain terminal that this instance itself attaches
+ * to becomes ours (it is on our canvas then), and so do the plain terminals of a desktop from whose
+ * SSH terminal this process was started by hand (both carry one SSH_CONNECTION: run the server as a
+ * service); a session of ours last viewed over SSH is spared by the cap until it is opened here
+ * again; and so is one created under an earlier SSH login of a server that is started by hand. All
+ * of them stay reapable under pressure.
+ */
+export function ownershipFormat(self: InstanceIdentity): string {
+  // `#`, `,` and `}` are the format's own syntax; `#` before each makes it literal. One sequence
+  // survives that: two or more `#` followed by `[` is a style, which tmux prints as it stands, so a
+  // `[` that follows a `#` is written `#{l:[}` instead. Any other `[` is left alone.
+  const literal = (v: string): string => v.replace(/[#,}]/g, '#$&').replace(/(?<=#)\[/g, '#{l:[}')
+  const emptyOr = (name: string, own: string): string =>
+    `#{||:#{==:#{${name}},},#{==:#{${name}},${literal(own)}}}`
+  const ssh = emptyOr('SSH_CONNECTION', self.sshConnection ?? '')
+  if (self.hookEndpoint === null) return ssh
+  return `#{&&:${ssh},${emptyOr('NODETERM_HOOK_ENDPOINT', self.hookEndpoint)}}`
 }
 
 export interface SessionBudgetConfig {
@@ -96,7 +148,8 @@ export interface SessionBudgetConfig {
   disabled: boolean
   /** Watermark: reap only while host available memory is BELOW this (primary trigger). */
   minAvailableMb: number
-  /** Backstop: max detached nt- sessions across sockets; excess is reaped even without pressure. */
+  /** Backstop: max detached nt- sessions OF THIS INSTANCE across sockets; excess is reaped even
+   *  without pressure. Another nodeterm's sessions are neither counted nor taken. */
   maxDetached: number
   /**
    * Swap term: pressure when the free fraction of swap falls to or below this AND available memory
@@ -266,8 +319,15 @@ export function sessionBudgetConfig(
  * misses a candidate.
  */
 export function hostUnderMemoryPressure(mem: MemInfo | null, cfg: SessionBudgetConfig): boolean {
-  if (mem === null) return false
-  if (mem.availableMb < cfg.minAvailableMb) return true
+  return memoryPressureReason(mem, cfg) !== null
+}
+
+/** The same decision, naming the term that fired and its figures (for the reap log); null = none. */
+export function memoryPressureReason(mem: MemInfo | null, cfg: SessionBudgetConfig): string | null {
+  if (mem === null) return null
+  if (mem.availableMb < cfg.minAvailableMb) {
+    return `${Math.round(mem.availableMb)} MB available is under the ${cfg.minAvailableMb} MB watermark`
+  }
 
   const { swapTotalMb, swapFreeMb, psiFullAvg60 } = mem
   if (
@@ -279,13 +339,17 @@ export function hostUnderMemoryPressure(mem: MemInfo | null, cfg: SessionBudgetC
     mem.totalMb > 0 &&
     mem.availableMb / mem.totalMb <= cfg.swapAvailRatio
   ) {
-    return true
+    const pct = (ratio: number): string => `${Math.round(ratio * 100)}%`
+    return (
+      `swap ${pct(swapFreeMb / swapTotalMb)} free (limit ${pct(cfg.swapFreeRatio)}) with ` +
+      `${pct(mem.availableMb / mem.totalMb)} of memory available (limit ${pct(cfg.swapAvailRatio)})`
+    )
   }
 
   if (cfg.psiFullAvg60 > 0 && psiFullAvg60 !== undefined && psiFullAvg60 >= cfg.psiFullAvg60) {
-    return true
+    return `PSI full avg60 ${psiFullAvg60} (limit ${cfg.psiFullAvg60})`
   }
-  return false
+  return null
 }
 
 /**
@@ -310,8 +374,11 @@ export function hostUnderMemoryPressure(mem: MemInfo | null, cfg: SessionBudgetC
  *     pty devices — see core/pty-pressure.ts). It exists because the 2026-08-11 host had HEALTHY
  *     memory and sat well under `maxDetached` while being unable to open a single terminal, so
  *     every term above was zero and the sweep the shell fired was a no-op;
- *   - detached count over `maxDetached` → the excess, even with healthy memory;
- * combined take is bounded by `batchMax`.
+ *   - OUR OWN detached count over `maxDetached` → the excess, even with healthy memory, taken from
+ *     our own sessions only. A `foreign` session is not counted here and never taken here: this cap
+ *     is one instance's budget, and it used to spend it on a desktop's sessions, the queued idle
+ *     shells first, whenever that desktop's lid was closed;
+ * the take is bounded by `batchMax`.
  *
  * An allowance is not an exemption: `externalPressure` raises how MANY of the eligible may go, and
  * touches nothing about which sessions are eligible. Attached sessions and sessions inside the
@@ -325,22 +392,57 @@ export function planReap(
   cfg: SessionBudgetConfig,
   externalPressure = false
 ): string[] {
-  if (cfg.disabled) return []
+  return planReapWithReason(sessions, mem, nowSec, cfg, externalPressure ? 'external' : undefined).names
+}
+
+export interface ReapPlan {
+  names: string[]
+  /** Which term fired and by how much, for the log line. Empty when nothing did. */
+  reason: string
+  /** True when only the count cap fired: the kill must then spare foreign sessions. */
+  ownOnly: boolean
+}
+
+/** `planReap` with the term that fired. `external` names a pressure this module cannot measure. */
+export function planReapWithReason(
+  sessions: SessionInfo[],
+  mem: MemInfo | null,
+  nowSec: number,
+  cfg: SessionBudgetConfig,
+  external?: string
+): ReapPlan {
+  const none: ReapPlan = { names: [], reason: '', ownOnly: true }
+  if (cfg.disabled) return none
   const nt = sessions.filter((s) => s.name.startsWith('nt-'))
   const detached = nt.filter((s) => s.clients === 0)
   const eligible = detached
     .filter((s) => nowSec - s.outputSec >= cfg.graceSec)
     .sort((a, b) => a.outputSec - b.outputSec)
 
-  const lowMem = hostUnderMemoryPressure(mem, cfg)
-  const pressure = lowMem || externalPressure ? cfg.batchMax : 0
-  const overCap = Math.max(0, detached.length - cfg.maxDetached)
-  const take = Math.min(cfg.batchMax, Math.max(pressure, overCap))
-  return eligible.slice(0, take).map((s) => s.name)
+  const lowMem = memoryPressureReason(mem, cfg)
+  if (lowMem !== null || external !== undefined) {
+    return {
+      names: eligible.slice(0, cfg.batchMax).map((s) => s.name),
+      reason: lowMem !== null ? `memory pressure, ${lowMem}` : `${external} pressure`,
+      ownOnly: false
+    }
+  }
+
+  const ownDetached = detached.filter((s) => !s.foreign).length
+  const overCap = ownDetached - cfg.maxDetached
+  if (overCap <= 0) return none
+  return {
+    names: eligible
+      .filter((s) => !s.foreign)
+      .slice(0, Math.min(cfg.batchMax, overCap))
+      .map((s) => s.name),
+    reason: `${overCap} over the cap (${ownDetached} detached sessions of this instance, cap ${cfg.maxDetached})`,
+    ownOnly: true
+  }
 }
 
 /**
- * Parse `list-windows -a -F '<LIST_FMT>'` into one row PER SESSION.
+ * Parse `list-windows -a -F <listFmt()>` into one row PER SESSION.
  *
  * The listing is per WINDOW because `#{window_activity}` — the only stamp that tracks real pane
  * output — has no session-scope equivalent; `list-sessions` cannot answer the question this module
@@ -353,6 +455,12 @@ export function planReap(
  * window and one idle one whatever its window ORDER happened to be. Verified against a two-window
  * session whose windows carried distinct stamps.
  *
+ * An optional fifth column is the ownership verdict (`ownershipFormat`): `1` ours, `0` another
+ * nodeterm's. Any other value or field count is a format we do not understand.
+ *
+ * One line is one real window only because no column can carry free text: tmux escapes control
+ * characters in session names, and everything else here is a number. Keep it that way.
+ *
  * Tolerant in the same direction as before — a malformed line is skipped, never thrown on — and
  * that tolerance is a safety property here: a session whose rows all fail to parse is absent from
  * the result entirely, so it can never become a kill candidate.
@@ -361,7 +469,8 @@ export function parseSessionList(stdout: string): SessionInfo[] {
   const bySession = new Map<string, SessionInfo>()
   for (const line of stdout.split('\n')) {
     const parts = line.trim().split('|')
-    if (parts.length !== 4) continue
+    if (parts.length !== 4 && parts.length !== 5) continue
+    if (parts.length === 5 && parts[4] !== '0' && parts[4] !== '1') continue
     const attached = Number(parts[1])
     const activity = Number(parts[2])
     const output = Number(parts[3])
@@ -379,7 +488,8 @@ export function parseSessionList(stdout: string): SessionInfo[] {
       name: parts[0],
       clients: Math.max(0, attached),
       activitySec: activity,
-      outputSec: output
+      outputSec: output,
+      ...(parts[4] === '0' ? { foreign: true } : {})
     })
   }
   return [...bySession.values()]
@@ -439,8 +549,9 @@ export interface SessionReaperOpts {
   tmuxBin: () => string | null
   /** tmux sockets to sweep. Default: the one socket every nodeterm uses on this host (local AND
    *  SSH projects since the 2026-11 unification) + the legacy SSH-remote socket, where a host that
-   *  served SSH projects to older builds still holds sessions nobody will re-attach; its own
-   *  nodeterm-server (this process) is the natural owner of reaping them. */
+   *  served SSH projects to older builds still holds sessions, some abandoned and some adopted by a
+   *  desktop. Sweeping a socket is not owning what is on it: only memory or pty pressure lets this
+   *  process reap another instance's session, on either socket (`ownershipFormat`). */
   sockets?: string[]
   /**
    * The tmux sessions THIS process holds a control-mode client on, per socket — a per-session
@@ -477,6 +588,9 @@ export interface SessionReaperOpts {
    * background writes (`sendKeys`) need no subscription — so every subscriber is a real viewer.
    */
   sessionHost?: () => SessionHostReaperBackend | undefined
+  /** This instance's hook endpoint file, the mark on every local session it spawns. Defaults to the
+   *  real one, so no shell has to wire it; null = unknown, and endpoints are then not compared. */
+  ownHookEndpoint?: () => string | null
   exec?: (bin: string, args: string[]) => Promise<string>
   readMem?: () => MemInfo | null
   env?: NodeJS.ProcessEnv
@@ -505,6 +619,15 @@ export interface SessionReaper {
 
 export const SESSION_SWEEP_INTERVAL_MS = 10 * 60_000
 
+/** This instance's endpoint file, or null when no platform is booted to name it. */
+function defaultOwnHookEndpoint(): string | null {
+  try {
+    return hookServer.endpointFilePath()
+  } catch {
+    return null
+  }
+}
+
 /**
  * Periodic reaper over the injectable seams. Failure rules (CLAUDE.md: a failed read is never
  * evidence of absence): a socket whose `list-sessions` fails contributes NO candidates — only a
@@ -524,6 +647,7 @@ export function createSessionReaper(opts: SessionReaperOpts): SessionReaper {
   const readMem = opts.readMem ?? hostMemReader()
   const env = opts.env ?? process.env
   const nowSec = opts.nowSec ?? ((): number => Math.floor(Date.now() / 1000))
+  const ownHookEndpoint = opts.ownHookEndpoint ?? defaultOwnHookEndpoint
   const log = opts.log ?? ((m: string): void => console.log(m))
   // `mem`, not `mem.totalMb`: the detached cap is derived only where there is a real host reading,
   // so the null case (darwin) has to reach sessionBudgetConfig as null rather than as a number.
@@ -531,11 +655,18 @@ export function createSessionReaper(opts: SessionReaperOpts): SessionReaper {
 
   // `list-windows -a`, not `list-sessions`: `#{window_activity}` is the only stamp that tracks
   // real pane output, and it has no session-scope form. See parseSessionList.
-  const LIST_FMT = '#{session_name}|#{session_attached}|#{session_activity}|#{window_activity}'
+  // The ownership column reads the SESSION ENVIRONMENT, which a format falls through to, so it costs
+  // no extra command (measured in session-budget.realtmux.test.ts). Rebuilt per listing because the
+  // endpoint is only known once the platform is booted.
+  const listFmt = (): string =>
+    '#{session_name}|#{session_attached}|#{session_activity}|#{window_activity}|' +
+    ownershipFormat({ sshConnection: env.SSH_CONNECTION, hookEndpoint: ownHookEndpoint() })
 
   const listSocket = async (bin: string, socket: string): Promise<SessionInfo[] | null> => {
     try {
-      const listed = parseSessionList(await exec(bin, ['-L', socket, 'list-windows', '-a', '-F', LIST_FMT]))
+      const listed = parseSessionList(
+        await exec(bin, ['-L', socket, 'list-windows', '-a', '-F', listFmt()])
+      )
       // Our own shadows are subtracted from tmux's client COUNT here, at the one place every
       // listing comes through, so the plan and the kill-time re-verify can never disagree about it
       // (a shadow attached between the two would otherwise resurrect the exemption). Re-read each
@@ -577,7 +708,7 @@ export function createSessionReaper(opts: SessionReaperOpts): SessionReaper {
     const listed = await listHost(backend)
     if (!listed) return 0
     const now = nowSec()
-    const plan = planReap(listed, readMem(), now, cfg, sweepOpts?.pressure !== undefined)
+    const { names: plan, reason } = planReapWithReason(listed, readMem(), now, cfg, sweepOpts?.pressure)
     if (plan.length === 0) return 0
     const fresh = await listHost(backend)
     if (!fresh) return 0
@@ -594,7 +725,7 @@ export function createSessionReaper(opts: SessionReaperOpts): SessionReaper {
         if (!(await backend.kill(name))) continue
         killed++
         log(
-          `[session-budget] reaped detached session ${name} — no pane output for ${((now - row.outputSec) / 3600).toFixed(1)}h (session host)`
+          `[session-budget] reaped detached session ${name} — no pane output for ${((now - row.outputSec) / 3600).toFixed(1)}h (session host); reason: ${reason}`
         )
       } catch {
         // A vanished-in-between session or a kill failure changes nothing; next sweep re-plans.
@@ -617,7 +748,8 @@ export function createSessionReaper(opts: SessionReaperOpts): SessionReaper {
 
     const all = [...bySocket.entries()].flatMap(([, list]) => list)
     const now = nowSec()
-    const plan = new Set(planReap(all, readMem(), now, cfg, sweepOpts?.pressure !== undefined))
+    const { names: planned, reason, ownOnly } = planReapWithReason(all, readMem(), now, cfg, sweepOpts?.pressure)
+    const plan = new Set(planned)
     if (plan.size === 0) return 0
     const h = (sec: number): string => ((now - sec) / 3600).toFixed(1)
     const clocks = new Map(all.map((s) => [s.name, `no pane output for ${h(s.outputSec)}h; last attach ${h(s.activitySec)}h ago`]))
@@ -626,12 +758,16 @@ export function createSessionReaper(opts: SessionReaperOpts): SessionReaper {
     for (const [socket, listed] of bySocket) {
       const names = listed.filter((s) => plan.has(s.name)).map((s) => s.name)
       if (names.length === 0) continue
-      // Kill-time re-verify on a FRESH list: only sessions still present and still detached die.
+      // Kill-time re-verify on a FRESH list: only sessions still present and still detached die,
+      // and under the count cap alone only those still ours.
       const fresh = await listSocket(bin, socket)
       if (!fresh) continue
-      const stillDetached = new Set(fresh.filter((s) => s.clients === 0).map((s) => s.name))
+      const reapable = new Map(
+        fresh.filter((s) => s.clients === 0 && !(ownOnly && s.foreign)).map((s) => [s.name, s])
+      )
       for (const name of names) {
-        if (!stillDetached.has(name)) continue
+        const row = reapable.get(name)
+        if (!row) continue
         try {
           // `=` forces an exact target match — never tmux's prefix matching.
           await exec(bin, ['-L', socket, 'kill-session', '-t', `=${name}`])
@@ -641,7 +777,7 @@ export function createSessionReaper(opts: SessionReaperOpts): SessionReaper {
           // minutes old and would otherwise read this reap as a bug. Naming both clocks puts the
           // discrepancy, and the reason for it, in the line they will actually be looking at.
           log(
-            `[session-budget] reaped detached session ${name} — ${clocks.get(name) ?? 'clocks unknown'} (socket ${socket})`
+            `[session-budget] reaped detached session ${name} — ${clocks.get(name) ?? 'clocks unknown'} (socket ${socket}${row.foreign ? ', spawned by another nodeterm' : ''}); reason: ${reason}`
           )
         } catch {
           // A vanished-in-between session or a kill failure changes nothing; next sweep re-plans.
