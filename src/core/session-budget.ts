@@ -132,8 +132,10 @@ export interface InstanceIdentity {
  * of them stay reapable under pressure.
  */
 export function ownershipFormat(self: InstanceIdentity): string {
-  // `#`, `,` and `}` are the format's own syntax; `#` before each makes it literal.
-  const literal = (v: string): string => v.replace(/[#,}]/g, '#$&')
+  // `#`, `,` and `}` are the format's own syntax; `#` before each makes it literal. One sequence
+  // survives that: two or more `#` followed by `[` is a style, which tmux prints as it stands, so a
+  // `[` that follows a `#` is written `#{l:[}` instead. Any other `[` is left alone.
+  const literal = (v: string): string => v.replace(/[#,}]/g, '#$&').replace(/(?<=#)\[/g, '#{l:[}')
   const emptyOr = (name: string, own: string): string =>
     `#{||:#{==:#{${name}},},#{==:#{${name}},${literal(own)}}}`
   const ssh = emptyOr('SSH_CONNECTION', self.sshConnection ?? '')

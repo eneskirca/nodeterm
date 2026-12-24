@@ -249,7 +249,11 @@ describe.skipIf(!hasTmux || process.platform === 'win32')('hostile and awkward e
     ['C', '/data/Özgür/hook-endpoint.env'],
     ['C', '/data/$HOME/hook-endpoint.env'],
     ['C', AWKWARD],
-    ['C.UTF-8', AWKWARD]
+    ['C.UTF-8', AWKWARD],
+    // `##[` is a style to tmux and is printed as it stands, so doubling the `#` alone left a path
+    // holding `#[` unequal to itself: every session of ours read as another instance's.
+    ['C', '/data/C#[1]/hook-endpoint.env'],
+    ['C.UTF-8', '/data/a##[b]#[c[d/hook-endpoint.env']
   ])('our own path is recognised whatever it contains (LC_ALL=%s, %s)', async (locale, own) => {
     for (const n of ['a', 'b', 'c', 'd']) create(`nt-mine-${n}`, { endpoint: own })
     create('nt-near', { endpoint: `${own}x` })
