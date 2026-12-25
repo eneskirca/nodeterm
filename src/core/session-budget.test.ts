@@ -981,3 +981,165 @@ describe("the instance's own hook endpoint comes from core, not from a shell's w
     }
   })
 })
+
+describe('one session name on two sockets', () => {
+  const BUSY = String(NOW - 60)
+  const sweepWith = async (
+    listings: Record<string, string[]>,
+    o: { env?: NodeJS.ProcessEnv; mem?: typeof lowMem } = {}
+  ): Promise<{ killed: number; kills: string[]; log: string[] }> => {
+    const w = fakeWorld(listings)
+    const log: string[] = []
+    const killed = await createSessionReaper({
+      tmuxBin: () => 'tmux',
+      exec: w.exec,
+      readMem: () => o.mem ?? lowMem,
+      env: o.env ?? {},
+      nowSec: () => NOW,
+      log: (m) => log.push(m),
+      ownHookEndpoint: () => null
+    }).sweep()
+    const kills = w.calls.filter((c) => c.args[2] === 'kill-session').map((c) => `${c.args[1]} ${c.args[4]}`)
+    return { killed, kills, log }
+  }
+
+  it.each([
+    ['nodeterm-rmt', 'node-terminal'],
+    ['node-terminal', 'nodeterm-rmt']
+  ])('only the silent twin (on %s) is reaped, never the recently active one', async (silent, busy) => {
+    const r = await sweepWith({ [silent]: [row('nt-x', 0, OLD)], [busy]: [row('nt-x', 0, BUSY)] })
+    expect(r.kills).toEqual([`${silent} =nt-x`])
+    expect(r.killed).toBe(1)
+    // The line has to state the silence of the session that died, not its twin's.
+    expect(r.log[0]).toContain(`no pane output for 100.0h; last attach 0.0h ago (socket ${silent})`)
+  })
+
+  it('two silent twins are two sessions: the batch limit counts both', async () => {
+    const older = String(NOW - 200 * 3600)
+    const r = await sweepWith(
+      { 'node-terminal': [row('nt-x', 0, OLD)], 'nodeterm-rmt': [row('nt-x', 0, older)] },
+      { env: { NODETERM_SESSION_REAP_BATCH: '1' } }
+    )
+    expect(r.kills).toEqual(['nodeterm-rmt =nt-x'])
+  })
+
+  it("the count cap reads each twin's own owner: another nodeterm's is neither counted nor taken", async () => {
+    const older = String(NOW - 200 * 3600)
+    const r = await sweepWith(
+      {
+        'node-terminal': [`${row('nt-x', 0, OLD)}|1`, `${row('nt-y', 0, BUSY)}|1`],
+        'nodeterm-rmt': [`${row('nt-x', 0, older)}|0`]
+      },
+      { env: { NODETERM_SESSION_MAX_DETACHED: '1' }, mem: okMem }
+    )
+    expect(r.kills).toEqual(['node-terminal =nt-x'])
+  })
+})
+
+/**
+ * tmux 3.7b and 3.8 stop expanding a format 100 ms after they began it, and print what they have. On
+ * a server that stalls mid-row the rest of the row is missing. Every shape below was measured.
+ */
+describe('a row tmux did not finish', () => {
+  const whole = (name: string, since: number | string, verdict = '1'): string =>
+    `${row(name, 0, since)}|${verdict}|.`
+  const ACT = NOW - 60
+
+  it('is never parsed, wherever it was cut', () => {
+    for (const cut of [
+      'nt-a|',
+      'nt-a|0|',
+      `nt-a|0|${ACT}|`,
+      `nt-a|0|${ACT}|${ACT}|`,
+      // The limit passed INSIDE the ownership comparison: two empty strings compare equal, so the
+      // verdict reads "ours" and only the missing end marker tells.
+      `nt-a|0|${ACT}|${ACT}|1|`
+    ]) {
+      expect(parseSessionList(cut), cut).toEqual([])
+    }
+    expect(parseSessionList(whole('nt-a', ACT))).toHaveLength(1)
+    expect(parseSessionList(`${whole('nt-a', ACT)}|extra`)).toEqual([])
+  })
+
+  it.each([
+    ['attached count', `nt-a||${ACT}|${OLD}`],
+    ['attach clock', `nt-a|0||${OLD}`],
+    ['output clock', `nt-a|0|${ACT}|`],
+    ['output clock, not a number', `nt-a|0|${ACT}|-1`]
+  ])('an unreadable %s is not a zero', (_column, line) => {
+    expect(parseSessionList(line)).toEqual([])
+    expect(parseSessionList(`${line}|1|.`)).toEqual([])
+  })
+
+  it.each([
+    ['first', (cut: string, good: string) => [cut, good]],
+    ['last', (cut: string, good: string) => [good, cut]]
+  ])('one unfinished window (listed %s) hides the whole session, not only that window', (_w, order) => {
+    // The window we could not read may be the busy one, so the readable silent one proves nothing.
+    const lines = [...order(`nt-two|0|${ACT}|`, whole('nt-two', OLD)), whole('nt-other', OLD)]
+    expect(parseSessionList(lines.join('\n')).map((s) => s.name)).toEqual(['nt-other'])
+  })
+
+  const sweepListings = async (listings: string[], env: NodeJS.ProcessEnv = {}, mem = lowMem): Promise<string[]> => {
+    const killed: string[] = []
+    let n = 0
+    await createSessionReaper({
+      tmuxBin: () => 'tmux',
+      sockets: ['node-terminal'],
+      exec: async (_bin, args) => {
+        if (args[2] === 'kill-session') {
+          killed.push(args[4])
+          return ''
+        }
+        return listings[Math.min(n++, listings.length - 1)]
+      },
+      readMem: () => mem,
+      env,
+      nowSec: () => NOW,
+      log: () => {},
+      ownHookEndpoint: () => null
+    }).sweep()
+    return killed
+  }
+
+  it('in the plan: the session is not taken, even when the kill-time listing is whole', async () => {
+    const good = `${whole('nt-a', ACT)}\n${whole('nt-old', OLD)}\n`
+    expect(await sweepListings([`nt-a|0|${ACT}|\n${whole('nt-old', OLD)}\n`, good])).toEqual(['=nt-old'])
+  })
+
+  it('in the plan: it is not counted against the cap either', async () => {
+    const env = { NODETERM_SESSION_MAX_DETACHED: '1' }
+    const old = whole('nt-old', OLD)
+    expect(await sweepListings([`${old}\nnt-a|0|${ACT}|${OLD}|1|\n`], env, okMem)).toEqual([])
+    expect(await sweepListings([`${old}\n${whole('nt-a', ACT)}\n`], env, okMem)).toEqual(['=nt-old'])
+  })
+
+  it('at kill time: a session whose row cannot be re-read is spared', async () => {
+    const plan = `${whole('nt-a', OLD)}\n${whole('nt-old', OLD)}\n`
+    const fresh = `nt-a|0|${ACT}|${OLD}|1|\n${whole('nt-old', OLD)}\n`
+    expect(await sweepListings([plan, fresh])).toEqual(['=nt-old'])
+  })
+
+  it('a row cut before its NAME could be any session, so that listing yields nothing', async () => {
+    const good = `${whole('nt-two', OLD)}\n`
+    expect(await sweepListings([good])).toEqual(['=nt-two'])
+    for (const lost of [`\n${good}`, `${good}\n`]) {
+      expect(await sweepListings([lost, good])).toEqual([])
+      expect(await sweepListings([good, lost])).toEqual([])
+    }
+  })
+
+  it('the listing asks for the end marker AFTER the verdict', async () => {
+    let fmt = ''
+    await createSessionReaper({
+      tmuxBin: () => 'tmux',
+      sockets: ['node-terminal'],
+      exec: async (_bin, args) => ((fmt = args[5]), ''),
+      readMem: () => okMem,
+      env: {},
+      log: () => {},
+      ownHookEndpoint: () => null
+    }).sweep()
+    expect(fmt.endsWith('|#{l:.}')).toBe(true)
+  })
+})

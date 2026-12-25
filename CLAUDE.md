@@ -7323,7 +7323,10 @@ about which machine they describe. Reading + parsing is `core/session-memory.ts`
   `ownershipFormat` (`session-budget.ts`): a session-env `SSH_CONNECTION` or
   `NODETERM_HOOK_ENDPOINT` that is not ours; no evidence = ours. **tmux compares and prints only
   `1`/`0`; never put an environment VALUE in the listing**: a newline in one forged a row and got an
-  ATTACHED session killed, and a C locale rewrote our own non-ASCII path. Keep `SSH_CONNECTION` in both
+  ATTACHED session killed, and a C locale rewrote our own non-ASCII path. **Keep `#{l:.}` the LAST
+  column**: tmux ≥3.7 cuts a row whose formatting passes 100 ms, and inside the comparison that reads
+  as a well-formed "ours"; a row without the marker, or with a non-digit number, hides its whole
+  session from the plan and from the kill-time re-check. Keep `SSH_CONNECTION` in both
   confs' `update-environment`, keep the hook endpoint on every local `-e`, and keep the rule a core
   default (no shell wires it). Desktop and Server Edition alike; the Windows session host has no
   owner column, so all of its sessions count; mobile needs no change. Two accepted limits: a server
@@ -7482,8 +7485,10 @@ about which machine they describe. Reading + parsing is `core/session-memory.ts`
   kill; and the unheld branch is not rare — an ordinary node-× on a node never mounted in this
   process takes it, which is the norm after an app restart — so project deletion and every ordinary
   × stay narrow rather than inheriting the panel's blast radius. The sweep and the reaper keep their own copies of
-  the socket list **on purpose**: for them the ORDER decides first-wins de-duplication, for a kill
-  it means nothing.
+  the socket list **on purpose**: for the sweep the ORDER decides first-wins de-duplication, for a
+  kill it means nothing. The reaper never de-duplicates: one `nt-<id>` can live on both sockets (an
+  older build's SSH session on `nodeterm-rmt`, the same canvas opened locally on `node-terminal`), and
+  each is judged by its own row and killed on its own socket (`ReapPlan.picked` holds rows, never names).
 - **The generated SSH shell is tested under a real `/bin/sh`** (`session-memory-remote.test.ts`
   against a fake host tree, same discipline as `remote-claude-usage.test.ts` and
   `canvas-control-shim.test.ts`) — and it is not ceremony: the plan's own script said `echo ##MEM`,

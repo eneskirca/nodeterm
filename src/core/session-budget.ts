@@ -392,11 +392,18 @@ export function planReap(
   cfg: SessionBudgetConfig,
   externalPressure = false
 ): string[] {
-  return planReapWithReason(sessions, mem, nowSec, cfg, externalPressure ? 'external' : undefined).names
+  return planReapWithReason(sessions, mem, nowSec, cfg, externalPressure ? 'external' : undefined).picked.map(
+    (s) => s.name
+  )
 }
 
 export interface ReapPlan {
-  names: string[]
+  /**
+   * The picked ROWS, the same objects the caller passed in, never just their names: a name is unique
+   * only within one tmux socket. The sweep used to match by name, so one long-silent `nt-<id>` got
+   * its recently active twin on the other socket killed with it.
+   */
+  picked: SessionInfo[]
   /** Which term fired and by how much, for the log line. Empty when nothing did. */
   reason: string
   /** True when only the count cap fired: the kill must then spare foreign sessions. */
@@ -411,7 +418,7 @@ export function planReapWithReason(
   cfg: SessionBudgetConfig,
   external?: string
 ): ReapPlan {
-  const none: ReapPlan = { names: [], reason: '', ownOnly: true }
+  const none: ReapPlan = { picked: [], reason: '', ownOnly: true }
   if (cfg.disabled) return none
   const nt = sessions.filter((s) => s.name.startsWith('nt-'))
   const detached = nt.filter((s) => s.clients === 0)
@@ -422,7 +429,7 @@ export function planReapWithReason(
   const lowMem = memoryPressureReason(mem, cfg)
   if (lowMem !== null || external !== undefined) {
     return {
-      names: eligible.slice(0, cfg.batchMax).map((s) => s.name),
+      picked: eligible.slice(0, cfg.batchMax),
       reason: lowMem !== null ? `memory pressure, ${lowMem}` : `${external} pressure`,
       ownOnly: false
     }
@@ -432,10 +439,7 @@ export function planReapWithReason(
   const overCap = ownDetached - cfg.maxDetached
   if (overCap <= 0) return none
   return {
-    names: eligible
-      .filter((s) => !s.foreign)
-      .slice(0, Math.min(cfg.batchMax, overCap))
-      .map((s) => s.name),
+    picked: eligible.filter((s) => !s.foreign).slice(0, Math.min(cfg.batchMax, overCap)),
     reason: `${overCap} over the cap (${ownDetached} detached sessions of this instance, cap ${cfg.maxDetached})`,
     ownOnly: true
   }
@@ -456,27 +460,38 @@ export function planReapWithReason(
  * session whose windows carried distinct stamps.
  *
  * An optional fifth column is the ownership verdict (`ownershipFormat`): `1` ours, `0` another
- * nodeterm's. Any other value or field count is a format we do not understand.
+ * nodeterm's; an optional sixth is `END_MARKER`. Any other value or field count is a format we do not
+ * understand.
  *
  * One line is one real window only because no column can carry free text: tmux escapes control
  * characters in session names, and everything else here is a number. Keep it that way.
  *
- * Tolerant in the same direction as before — a malformed line is skipped, never thrown on — and
- * that tolerance is a safety property here: a session whose rows all fail to parse is absent from
- * the result entirely, so it can never become a kill candidate.
+ * **A row can arrive UNFINISHED.** tmux 3.7b and 3.8 stop expanding a format 100 ms after they began
+ * it, so a server that stalls mid-row prints only the row's start (measured). Every number must
+ * therefore be digits: `Number('')` is 0, which read a missing clock as "silent since 1970".
+ *
+ * Tolerant in one direction only: a malformed line is never thrown on, and it removes its SESSION
+ * from the result, other windows included. The window that could not be read may be the busy one, so
+ * the silent ones prove nothing. An absent session is not counted, not planned and, at the kill-time
+ * re-verify, not killed.
  */
 export function parseSessionList(stdout: string): SessionInfo[] {
   const bySession = new Map<string, SessionInfo>()
+  const unreadable = new Set<string>()
   for (const line of stdout.split('\n')) {
     const parts = line.trim().split('|')
-    if (parts.length !== 4 && parts.length !== 5) continue
-    if (parts.length === 5 && parts[4] !== '0' && parts[4] !== '1') continue
-    const attached = Number(parts[1])
-    const activity = Number(parts[2])
-    const output = Number(parts[3])
-    if (!parts[0] || !Number.isFinite(attached) || !Number.isFinite(activity) || !Number.isFinite(output)) {
+    const [, , , , verdict, end] = parts
+    if (
+      parts.length < 4 ||
+      parts.length > 6 ||
+      !parts.slice(1, 4).every((n) => /^\d+$/.test(n)) ||
+      (verdict !== undefined && verdict !== '0' && verdict !== '1') ||
+      (end !== undefined && end !== END_MARKER)
+    ) {
+      unreadable.add(parts[0])
       continue
     }
+    const [attached, activity, output] = parts.slice(1, 4).map(Number)
     const prev = bySession.get(parts[0])
     if (prev) {
       // Most recent output across the session's windows wins; the session-scope fields are
@@ -486,13 +501,32 @@ export function parseSessionList(stdout: string): SessionInfo[] {
     }
     bySession.set(parts[0], {
       name: parts[0],
-      clients: Math.max(0, attached),
+      clients: attached,
       activitySec: activity,
       outputSec: output,
       ...(parts[4] === '0' ? { foreign: true } : {})
     })
   }
-  return [...bySession.values()]
+  return [...bySession.values()].filter((s) => !unreadable.has(s.name))
+}
+
+/**
+ * The listing's last column, printed by a format of its own (`#{l:.}`) so that tmux prints it only
+ * while the row is still inside its time limit. The limit never un-expires, so a marker that is
+ * there proves everything before it was expanded in time.
+ *
+ * Needed because an expired limit does not always leave a gap: inside `ownershipFormat` both sides
+ * of a comparison become empty strings, which are EQUAL, and the verdict prints as a well-formed `1`
+ * for a session that belongs to another nodeterm (measured on both builds).
+ */
+const END_MARKER = '.'
+
+/**
+ * A row cut before even its name (a blank line). It may be the busy window of ANY session listed, so
+ * the listing as a whole is no evidence that something is idle. A healthy row always has a name.
+ */
+function hasNamelessRow(stdout: string): boolean {
+  return stdout.replace(/\n$/, '').split('\n').some((line) => line === '' || line.startsWith('|'))
 }
 
 /**
@@ -630,8 +664,8 @@ function defaultOwnHookEndpoint(): string | null {
 
 /**
  * Periodic reaper over the injectable seams. Failure rules (CLAUDE.md: a failed read is never
- * evidence of absence): a socket whose `list-sessions` fails contributes NO candidates — only a
- * successful listing can put a session on the kill list, and the kill is re-verified against a
+ * evidence of absence): a socket whose listing fails, or lost a row's name, contributes NO candidates
+ * — only a successful listing can put a session on the kill list, and the kill is re-verified against a
  * FRESH listing at kill time (a session that got attached between plan and kill is spared).
  */
 export function createSessionReaper(opts: SessionReaperOpts): SessionReaper {
@@ -660,13 +694,14 @@ export function createSessionReaper(opts: SessionReaperOpts): SessionReaper {
   // endpoint is only known once the platform is booted.
   const listFmt = (): string =>
     '#{session_name}|#{session_attached}|#{session_activity}|#{window_activity}|' +
-    ownershipFormat({ sshConnection: env.SSH_CONNECTION, hookEndpoint: ownHookEndpoint() })
+    ownershipFormat({ sshConnection: env.SSH_CONNECTION, hookEndpoint: ownHookEndpoint() }) +
+    `|#{l:${END_MARKER}}`
 
   const listSocket = async (bin: string, socket: string): Promise<SessionInfo[] | null> => {
     try {
-      const listed = parseSessionList(
-        await exec(bin, ['-L', socket, 'list-windows', '-a', '-F', listFmt()])
-      )
+      const stdout = await exec(bin, ['-L', socket, 'list-windows', '-a', '-F', listFmt()])
+      if (hasNamelessRow(stdout)) return null
+      const listed = parseSessionList(stdout)
       // Our own shadows are subtracted from tmux's client COUNT here, at the one place every
       // listing comes through, so the plan and the kill-time re-verify can never disagree about it
       // (a shadow attached between the two would otherwise resurrect the exemption). Re-read each
@@ -708,7 +743,7 @@ export function createSessionReaper(opts: SessionReaperOpts): SessionReaper {
     const listed = await listHost(backend)
     if (!listed) return 0
     const now = nowSec()
-    const { names: plan, reason } = planReapWithReason(listed, readMem(), now, cfg, sweepOpts?.pressure)
+    const { picked: plan, reason } = planReapWithReason(listed, readMem(), now, cfg, sweepOpts?.pressure)
     if (plan.length === 0) return 0
     const fresh = await listHost(backend)
     if (!fresh) return 0
@@ -718,7 +753,7 @@ export function createSessionReaper(opts: SessionReaperOpts): SessionReaper {
         .map((s) => [s.name, s])
     )
     let killed = 0
-    for (const name of plan) {
+    for (const { name } of plan) {
       const row = reapable.get(name)
       if (!row) continue
       try {
@@ -748,24 +783,23 @@ export function createSessionReaper(opts: SessionReaperOpts): SessionReaper {
 
     const all = [...bySocket.entries()].flatMap(([, list]) => list)
     const now = nowSec()
-    const { names: planned, reason, ownOnly } = planReapWithReason(all, readMem(), now, cfg, sweepOpts?.pressure)
-    const plan = new Set(planned)
-    if (plan.size === 0) return 0
+    const { picked, reason, ownOnly } = planReapWithReason(all, readMem(), now, cfg, sweepOpts?.pressure)
+    if (picked.length === 0) return 0
+    const plan = new Set(picked)
     const h = (sec: number): string => ((now - sec) / 3600).toFixed(1)
-    const clocks = new Map(all.map((s) => [s.name, `no pane output for ${h(s.outputSec)}h; last attach ${h(s.activitySec)}h ago`]))
 
     let killed = 0
     for (const [socket, listed] of bySocket) {
-      const names = listed.filter((s) => plan.has(s.name)).map((s) => s.name)
-      if (names.length === 0) continue
-      // Kill-time re-verify on a FRESH list: only sessions still present and still detached die,
-      // and under the count cap alone only those still ours.
+      const targets = listed.filter((s) => plan.has(s))
+      if (targets.length === 0) continue
+      // Kill-time re-verify on a FRESH list of the SAME socket: only sessions still present and
+      // still detached die, and under the count cap alone only those still ours.
       const fresh = await listSocket(bin, socket)
       if (!fresh) continue
       const reapable = new Map(
         fresh.filter((s) => s.clients === 0 && !(ownOnly && s.foreign)).map((s) => [s.name, s])
       )
-      for (const name of names) {
+      for (const { name, outputSec, activitySec } of targets) {
         const row = reapable.get(name)
         if (!row) continue
         try {
@@ -777,7 +811,7 @@ export function createSessionReaper(opts: SessionReaperOpts): SessionReaper {
           // minutes old and would otherwise read this reap as a bug. Naming both clocks puts the
           // discrepancy, and the reason for it, in the line they will actually be looking at.
           log(
-            `[session-budget] reaped detached session ${name} — ${clocks.get(name) ?? 'clocks unknown'} (socket ${socket}${row.foreign ? ', spawned by another nodeterm' : ''}); reason: ${reason}`
+            `[session-budget] reaped detached session ${name} — no pane output for ${h(outputSec)}h; last attach ${h(activitySec)}h ago (socket ${socket}${row.foreign ? ', spawned by another nodeterm' : ''}); reason: ${reason}`
           )
         } catch {
           // A vanished-in-between session or a kill failure changes nothing; next sweep re-plans.

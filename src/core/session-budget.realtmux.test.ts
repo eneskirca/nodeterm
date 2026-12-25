@@ -157,6 +157,7 @@ describe.skipIf(!hasTmux || process.platform === 'win32')('hostile and awkward e
       own?: string | null
       ownSsh?: string
       aheadH?: number
+      nowSec?: number
       sockets?: string[]
       afterFirstListing?: () => Promise<void>
     } = {}
@@ -175,7 +176,7 @@ describe.skipIf(!hasTmux || process.platform === 'win32')('hostile and awkward e
         NODETERM_SESSION_MAX_DETACHED: String(o.cap ?? 1),
         ...(o.ownSsh ? { SSH_CONNECTION: o.ownSsh } : {})
       },
-      nowSec: () => Math.floor(Date.now() / 1000) + (o.aheadH ?? 48) * HOUR,
+      nowSec: () => o.nowSec ?? Math.floor(Date.now() / 1000) + (o.aheadH ?? 48) * HOUR,
       log: () => {},
       ownHookEndpoint: () => (o.own === undefined ? OWN : o.own)
     }).sweep()
@@ -276,5 +277,22 @@ describe.skipIf(!hasTmux || process.platform === 'win32')('hostile and awkward e
   it('an instance that cannot name its own endpoint compares none', async () => {
     for (const n of ['a', 'b', 'c']) create(`nt-t-${n}`, { endpoint: '/data/other-instance/hook-endpoint.env' })
     expect(await sweep({ own: null })).toBe(2)
+  })
+
+  it.each([
+    ['first', A, B],
+    ['second', B, A]
+  ])('one name on two sockets: only the silent twin dies (silent on the %s socket)', async (_w, silent, busy) => {
+    const lastOutput = (socket: string): number =>
+      Number(run(socket, ['display-message', '-p', '-t', '=nt-twin:', '#{window_activity}']).trim())
+    create('nt-twin', { endpoint: OWN, socket: silent })
+    const since = lastOutput(silent)
+    await expect.poll(() => Date.now() / 1000, { timeout: 10_000 }).toBeGreaterThan(since + 2)
+    create('nt-twin', { endpoint: OWN, socket: busy })
+    // Judged at the last second the busy twin is still inside the 6 h grace window.
+    const nowSec = lastOutput(busy) + 6 * HOUR - 1
+    expect(await sweep({ mem: 500, nowSec, sockets: [A, B] })).toBe(1)
+    expect(left(busy)).toEqual(['nt-twin'])
+    expect(() => left(silent)).toThrow()
   })
 })
