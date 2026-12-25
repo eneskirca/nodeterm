@@ -9902,6 +9902,15 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
   `dialog.showErrorBox` for a locked keyring is app-modal, unparented, and raised from the relay
   RECONNECT TIMER; the honest fix routes it to a non-modal in-app surface and owes a macOS check
   that a sheet on a background window does not activate.
+- **No window call may change the app's process type on macOS** (issue #1470). In Electron,
+  `win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })` is not a window-only call: it
+  runs `Browser::DockHide()` and turns the WHOLE APP into a UI element (no Dock tile, no menu bar,
+  no ⌘Tab entry) unless `skipTransformProcessType: true` is passed. The Notch HUD made that call on
+  every launch and the tile was won back with `app.dock.show()`; a hide-then-show pair is what put
+  the app in the Dock twice (#1305), and `app.dock.isVisible()` cannot see a hide from the same
+  run-loop turn, so the repair cannot be trusted. The HUD is a `type: 'panel'` window (joins every
+  Space and full-screen Spaces by its window class) and passes the flag; `notch-hud.dock.test.ts`
+  fails if the hide comes back. `dock-presence.ts` is a net, not the mechanism.
 - **Window geometry is REMEMBERED** (`main/window-state.ts`, `<userData>/window-state.json`) — size,
   position and maximized state, restored at the next launch. Before this the window opened at a
   hard-coded 1400x900 every time, on every platform, so a user who works maximized re-maximized it
