@@ -4,7 +4,8 @@
 // Electron's ipcMain + BrowserWindow.
 //
 // Display-only: we read credentials, never write or refresh them. Rotating a refresh token here
-// would log out whatever CLI session owns it.
+// would log out whatever CLI session owns it. The one thing a user's explicit refresh may do is ask
+// the CLI to renew an expired MANAGED/LINKED login itself (claude-login-renewal.ts).
 import { promises as fs } from 'fs'
 import os from 'os'
 import path from 'path'
@@ -17,6 +18,14 @@ import type {
   RemoteAccountUsage,
   RemoteUsageQuery
 } from '../../shared/types'
+import {
+  credentialStoreOf,
+  loginExpired,
+  RENEWAL_LEAD_MS,
+  renewableConfigDir,
+  renewClaudeLogin,
+  type RenewalOutcome
+} from './claude-login-renewal'
 import { emptyUsage, holdLastGood, holdLastGoodProvider, usageFromPayload } from './claude-usage-map'
 import {
   fetchRemoteUsage,
@@ -53,6 +62,8 @@ const REFETCH_DEBOUNCE_MS = 5 * 60 * 1000
 
 interface OAuthCreds {
   accessToken: string | null
+  /** Unix ms, from the same blob as the token. Null = not stated, so nothing is concluded from it. */
+  expiresAt: number | null
   email: string | null
   organization?: ClaudeUsage['organization']
 }
@@ -85,9 +96,13 @@ export function parseCreds(raw: string): OAuthCreds {
       (typeof o.email === 'string' && o.email) ||
       (typeof o.emailAddress === 'string' && o.emailAddress) ||
       null
-    return { accessToken, email }
+    const expiresAt =
+      typeof o.expiresAt === 'number' && Number.isFinite(o.expiresAt) && o.expiresAt > 0
+        ? o.expiresAt
+        : null
+    return { accessToken, expiresAt, email }
   } catch {
-    return { accessToken: null, email: null }
+    return { accessToken: null, expiresAt: null, email: null }
   }
 }
 
@@ -103,7 +118,7 @@ async function resolveCreds(accountId?: string): Promise<OAuthCreds> {
   const configDir = accountId ? claudeConfigDirFor(accountId) : undefined
   const { services, credsFile, identityFile } = usageCredsPaths(os.homedir(), configDir)
 
-  let creds: OAuthCreds = { accessToken: null, email: null }
+  let creds: OAuthCreds = { accessToken: null, expiresAt: null, email: null }
 
   if (process.platform === 'darwin') {
     // An unscoped Keychain entry belongs to the system account. Using it here would
@@ -194,12 +209,42 @@ export async function resolveClaudeAccessToken(accountId?: string): Promise<stri
   return (await resolveCreds(accountId)).accessToken
 }
 
-export async function fetchUsage(accountId?: string): Promise<ClaudeUsage> {
+/** The token (by its `expiresAt`) a renewal did not move, and what the user can do about it. */
+interface FailedRenewal {
+  expiresAt: number
+  why: 'sign-in' | 'outdated-cli' | 'no-cli'
+}
+
+const WHY_NOT_RENEWED: Record<RenewalOutcome, FailedRenewal['why']> = {
+  attempted: 'sign-in',
+  'unsupported-cli': 'outdated-cli',
+  'no-cli': 'no-cli'
+}
+
+export async function fetchUsage(
+  accountId?: string,
+  failedRenewal?: FailedRenewal
+): Promise<ClaudeUsage> {
   const now = Date.now()
-  const { accessToken, email, organization } = await resolveCreds(accountId)
+  const { accessToken, expiresAt, email, organization } = await resolveCreds(accountId)
   const identify = (usage: ClaudeUsage): ClaudeUsage =>
     organization ? { ...usage, organization } : usage
-  if (!accessToken) return identify(emptyUsage(email, now, 'unavailable'))
+  const expired = (why: ClaudeUsage['loginExpired']): ClaudeUsage =>
+    identify({ ...emptyUsage(email, now, 'error'), loginExpired: why })
+  if (!accessToken) {
+    // A renewal the server refused can leave the dir signed out: still "sign in again", not "no data".
+    if (failedRenewal) return expired(failedRenewal.why)
+    return identify(emptyUsage(email, now, 'unavailable'))
+  }
+  // Never sent: the endpoint answers an expired token with a 429 and a ~30 min retry-after, which
+  // reads as a rate limit and could outlast the renewal. The clock is read HERE, not reused from
+  // `now`: a slow credential read can outlast the token.
+  if (loginExpired(expiresAt, Date.now())) {
+    if (!(await renewableConfigDir(accountId))) return expired('system')
+    return expired(
+      failedRenewal && failedRenewal.expiresAt === expiresAt ? failedRenewal.why : 'renewable'
+    )
+  }
   try {
     const ctrl = new AbortController()
     const t = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS)
@@ -271,6 +316,8 @@ export interface UsageServiceOptions {
    * Edition (no SSH projects there) and needs no capability check in the UI.
    */
   remote?: RemoteUsageDeps
+  /** Have the CLI renew the login in a config dir. Default: `renewClaudeLogin`; tests inject. */
+  renewLogin?: (configDir: string) => Promise<RenewalOutcome>
 }
 
 export interface RemoteUsageDeps {
@@ -349,6 +396,9 @@ export function startUsageService(opts: UsageServiceOptions = {}): UsageService 
     return u
   }
 
+  const failedRenewals = new Map<string, FailedRenewal>()
+  const renewLogin = opts.renewLogin ?? renewClaudeLogin
+
   const run = async (accountId?: string): Promise<ClaudeUsage> => {
     const key = accountId ?? ''
     const pending = inFlight.get(key)
@@ -358,8 +408,11 @@ export function startUsageService(opts: UsageServiceOptions = {}): UsageService 
     // changed on the next check and is read again, instead of being taken for already seen.
     const p = loginKey(accountId)
       .then((login) => loginAt.set(key, login))
-      .then(() => fetchUsage(accountId))
-      .then((u) => push(key, u))
+      .then(() => fetchUsage(accountId, failedRenewals.get(key)))
+      .then((u) => {
+        if (u.status === 'ok') failedRenewals.delete(key)
+        return push(key, u)
+      })
     inFlight.set(key, p)
     try {
       return await p
@@ -368,10 +421,70 @@ export function startUsageService(opts: UsageServiceOptions = {}): UsageService 
     }
   }
 
+  /** The expiry of a login that needs renewing, or null. */
+  const expiryToRenew = async (accountId: string): Promise<number | null> => {
+    const { accessToken, expiresAt } = await resolveCreds(accountId)
+    return accessToken && loginExpired(expiresAt, Date.now(), RENEWAL_LEAD_MS) ? expiresAt : null
+  }
+
+  const renewNow = async (accountId: string, configDir: string): Promise<void> => {
+    // Asked again: a row sharing this credentials file may have renewed it while this one waited.
+    const expiresAt = await expiryToRenew(accountId)
+    if (expiresAt === null) return
+    // The re-read below is the verdict; the outcome only says why it did not work.
+    const outcome = await renewLogin(configDir).catch((): RenewalOutcome => 'attempted')
+    const after = await resolveCreds(accountId)
+    if (after.accessToken && !loginExpired(after.expiresAt, Date.now())) failedRenewals.delete(accountId)
+    else {
+      failedRenewals.set(accountId, {
+        expiresAt: after.expiresAt ?? expiresAt,
+        why: WHY_NOT_RENEWED[outcome]
+      })
+    }
+  }
+
+  /** Renew an expired managed/linked login. True when that was tried, whether or not it worked.
+   *  One at a time per credentials file. Queued, not shared: on macOS two paths to one dir have a
+   *  Keychain entry each, so the second may still need its own renewal. */
+  const renewing = new Map<string, Promise<void>>()
+  const renewIfExpired = async (accountId: string): Promise<boolean> => {
+    if ((await expiryToRenew(accountId)) === null) return false
+    const configDir = await renewableConfigDir(accountId)
+    if (!configDir) return false
+    const store = await credentialStoreOf(configDir)
+    const turn = (renewing.get(store) ?? Promise.resolve())
+      .catch(() => {})
+      .then(() => renewNow(accountId, configDir))
+    renewing.set(store, turn)
+    try {
+      await turn
+    } finally {
+      if (renewing.get(store) === turn) renewing.delete(store)
+    }
+    return true
+  }
+
+  // The user's ⟳, and the only path that may renew a login: background reads go through run().
+  const refreshInFlight = new Map<string, Promise<ClaudeUsage>>()
+  const refreshByUser = (accountId?: string): Promise<ClaudeUsage> => {
+    if (!accountId) return run()
+    const pending = refreshInFlight.get(accountId)
+    if (pending) return pending
+    const p = (async () => {
+      if (await renewIfExpired(accountId)) {
+        // A read that began before the renewal carries the old token; don't coalesce onto it.
+        while (inFlight.has(accountId)) await inFlight.get(accountId)?.catch(() => {})
+      }
+      return run(accountId)
+    })().finally(() => refreshInFlight.delete(accountId))
+    refreshInFlight.set(accountId, p)
+    return p
+  }
+
   platform().handle(IPC.usageFetch, async (accountId?: string) => {
     return (await cacheIsCurrent(accountId)) ? last.get(accountId ?? '') : run(accountId)
   })
-  platform().handle(IPC.usageRefresh, (accountId?: string) => run(accountId))
+  platform().handle(IPC.usageRefresh, (accountId?: string) => refreshByUser(accountId))
 
   // Non-Claude providers. Fetched on demand (when the popover opens) rather than polled: each
   // one costs its own network round-trip — and, on the app-server fallback, a subprocess — so

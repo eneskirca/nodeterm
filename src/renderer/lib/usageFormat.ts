@@ -1,3 +1,4 @@
+import type { ClaudeUsage } from '@shared/types'
 import { SYSTEM_COLORS } from './palette'
 // Pure formatting helpers for the usage indicator.
 
@@ -11,13 +12,25 @@ export function formatTimeAgo(ts: number): string {
   return `${hours}h ago`
 }
 
+const LOGIN_EXPIRED_TEXT: Record<NonNullable<ClaudeUsage['loginExpired']>, string> = {
+  renewable: 'Login expired — press refresh to renew it.',
+  'sign-in': 'Login expired and could not be renewed — sign in to this account again.',
+  'outdated-cli': 'Login expired — renewing it needs Claude Code 2.1 or newer.',
+  'no-cli': 'Login expired — renewing it needs Claude Code, which could not be started here.',
+  system: 'Login expired — it renews the next time Claude Code runs.'
+}
+
 /**
  * The line for a Claude read that failed with no numbers to show. A 429 is named: the usage
  * endpoint's budget is shared with every Claude CLI using the same login, and a generic
  * "could not read" sent people debugging an SSH link and credentials that were both fine.
  * `where` qualifies only the generic wording — a 429 says nothing about the host's link.
  */
-export function usageFailureText(u: { rateLimited?: boolean } | null | undefined, where = ''): string {
+export function usageFailureText(
+  u: Pick<ClaudeUsage, 'rateLimited' | 'loginExpired'> | null | undefined,
+  where = ''
+): string {
+  if (u?.loginExpired) return LOGIN_EXPIRED_TEXT[u.loginExpired]
   if (u?.rateLimited) return 'Rate limited by the usage endpoint (HTTP 429) — try again in a few minutes.'
   return where ? `Could not read usage ${where}.` : 'Could not read usage.'
 }
@@ -32,11 +45,14 @@ export function heldUsageText(u: {
   limits: readonly unknown[]
   updatedAt: number
   rateLimited?: boolean
+  loginExpired?: ClaudeUsage['loginExpired']
 }): string | null {
   if (u.status !== 'error' || u.limits.length === 0) return null
-  const why = u.rateLimited ? 'was rate limited (HTTP 429)' : 'failed'
   const ago = formatTimeAgo(u.updatedAt)
-  return `Latest read ${why} — showing numbers from ${ago === 'just now' ? 'a moment ago' : ago}.`
+  const from = `numbers from ${ago === 'just now' ? 'a moment ago' : ago}.`
+  if (u.loginExpired) return `${LOGIN_EXPIRED_TEXT[u.loginExpired]} Showing ${from}`
+  const why = u.rateLimited ? 'was rate limited (HTTP 429)' : 'failed'
+  return `Latest read ${why} — showing ${from}`
 }
 
 /** "Resets now" / "Resets in 1h 2m" / "Resets in 2d 4h". */

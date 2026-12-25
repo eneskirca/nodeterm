@@ -6885,6 +6885,10 @@ bridges enter live state only via `appendBridgeEdges`) and the server
     transcript view, `chat.readTranscript`). The **usage indicator** is per account (`claude-usage.ts`: scoped Keychain
     service only for managed accounts, then their credentials file; popover lists a row per account with **System**
     first). **Remote (SSH host) accounts are included** — see **Remote usage** below.
+    An access token lives ~8 h and only Claude Code renews it; the usage endpoint answers an expired
+    one with a 429, so it is never sent (`ClaudeUsage.loginExpired`). The popover's ⟳
+    (`usage:refresh`, never a poll) has the CLI renew an expired LOCAL managed/linked login
+    (`usage/claude-login-renewal.ts`); the system login is never touched.
   - **Pickers** — New Claude exposes an account **submenu** (pane menu; flat entries in
     the dock; palette commands; TabBar sets the **per-project default**). A **local** project
     lists local accounts, an **SSH** project lists only accounts whose `host` matches its

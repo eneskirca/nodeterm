@@ -624,7 +624,14 @@ export function UsageIndicator({
   // Claude alone, which is what this did, left a Codex-only user with no pill at all.
   const enabled = enabledProviders([...visibleProviders,
     ...visibleRemote.flatMap(r => r.provider === 'codex' ? [r.usage] : [])])
-  if (!hasAnyUsage(claudeUsage, visibleProviders, visibleRemote) && scoped.pillLimits.length === 0)
+  // The local managed/linked Claude rows on show. They keep the control mounted by themselves:
+  // with no system login, ⟳ is the only way back for one whose login expired.
+  const accountRows = scope.kind === 'local' && !hidden.has('claude') ? accounts : []
+  if (
+    !hasAnyUsage(claudeUsage, visibleProviders, visibleRemote) &&
+    scoped.pillLimits.length === 0 &&
+    accountRows.length === 0
+  )
     return null
   // Name the identity when the pill shows a managed account, so its numbers are never read as the
   // system account's. The system identity stays unlabelled — exactly the pill as it always was.
@@ -646,6 +653,8 @@ export function UsageIndicator({
   const claudeError = claudeUsage?.status === 'error' ||
     visibleRemote.some(r => r.provider !== 'codex' && r.usage.status === 'error')
   const isError = claudeError || providerError
+  // Only for a pill with nothing else to say; beside real numbers a row's failure stays in its row.
+  const accountError = accountRows.some((a) => acctUsage[a.id]?.status === 'error')
   // The pill leads with whatever is closest to biting, so a scoped model cap that is nearly
   // exhausted can't hide behind a comfortable 5h window. Considers every enabled provider, not
   // just Claude, so an exhausted Codex window drives the bar too.
@@ -670,18 +679,19 @@ export function UsageIndicator({
       } else {
         // The other providers sit behind the same debounce, so a stale failure (an expired token
         // the CLI has since renewed) would otherwise stay on screen until it runs out. Settled
-        // separately: one read failing must not throw away the others' fresh answers.
-        const [sys, def, ps] = await Promise.allSettled([
-          window.nodeTerminal.usage.refresh(),
-          localDefaultId ? window.nodeTerminal.usage.refresh(localDefaultId) : Promise.resolve(null),
-          window.nodeTerminal.usage.providers(true)
+        // separately: one read failing must not throw away the others' fresh answers, and each
+        // lands as it arrives — an account whose login core has to renew first takes seconds.
+        // Every local account row, popover open or not: this click is the only thing that renews
+        // an expired one. Not while Claude is hidden — there are no account rows to refresh then.
+        await Promise.allSettled([
+          window.nodeTerminal.usage.refresh().then(setUsage),
+          ...accountRows.map((a) =>
+            window.nodeTerminal.usage
+              .refresh(a.id)
+              .then((u) => setAcctUsage((m) => ({ ...m, [a.id]: u })))
+          ),
+          window.nodeTerminal.usage.providers(true).then(setProviders)
         ])
-        if (sys.status === 'fulfilled') setUsage(sys.value)
-        if (localDefaultId && def.status === 'fulfilled' && def.value) {
-          const fresh = def.value
-          setAcctUsage((m) => ({ ...m, [localDefaultId]: fresh }))
-        }
-        if (ps.status === 'fulfilled') setProviders(ps.value)
       }
     } finally {
       setRefreshing(false)
@@ -726,8 +736,11 @@ export function UsageIndicator({
   let pillBody: JSX.Element
   if (!hasData && fetching) {
     pillBody = <span className="usage-pill__dim usage-pill__pulse">···</span>
-  } else if (!hasData && isError) {
+  } else if (!hasData && (isError || accountError)) {
     pillBody = <span className="usage-pill__dim">⚠</span>
+  } else if (!hasData && !pillAccountLabel) {
+    // Mounted for the account rows alone, whose numbers live in the popover: never an empty pill.
+    pillBody = <span className="usage-pill__dim">Usage</span>
   } else {
     pillBody = (
       <>

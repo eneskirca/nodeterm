@@ -3501,6 +3501,13 @@ export interface ClaudeUsage {
    * not known to be).
    */
   rateLimited?: boolean
+  /**
+   * The stored access token is past its expiry, so the endpoint was not asked (it answers an
+   * expired token with a 429). 'renewable' = an explicit refresh renews it; 'sign-in' = that was
+   * tried and failed; 'outdated-cli' = this Mac's Claude Code is too old (or unreadable) to renew one
+   * account without touching another; 'no-cli' = Claude Code was not found or did not start; 'system' = not ours to renew, Claude Code does when it next runs.
+   */
+  loginExpired?: 'renewable' | 'sign-in' | 'outdated-cli' | 'no-cli' | 'system'
 }
 
 /**
