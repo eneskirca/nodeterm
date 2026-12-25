@@ -392,11 +392,18 @@ export function planReap(
   cfg: SessionBudgetConfig,
   externalPressure = false
 ): string[] {
-  return planReapWithReason(sessions, mem, nowSec, cfg, externalPressure ? 'external' : undefined).names
+  return planReapWithReason(sessions, mem, nowSec, cfg, externalPressure ? 'external' : undefined).picked.map(
+    (s) => s.name
+  )
 }
 
 export interface ReapPlan {
-  names: string[]
+  /**
+   * The picked ROWS, the same objects the caller passed in, never just their names: a name is unique
+   * only within one tmux socket. The sweep used to match by name, so one long-silent `nt-<id>` got
+   * its recently active twin on the other socket killed with it.
+   */
+  picked: SessionInfo[]
   /** Which term fired and by how much, for the log line. Empty when nothing did. */
   reason: string
   /** True when only the count cap fired: the kill must then spare foreign sessions. */
@@ -411,7 +418,7 @@ export function planReapWithReason(
   cfg: SessionBudgetConfig,
   external?: string
 ): ReapPlan {
-  const none: ReapPlan = { names: [], reason: '', ownOnly: true }
+  const none: ReapPlan = { picked: [], reason: '', ownOnly: true }
   if (cfg.disabled) return none
   const nt = sessions.filter((s) => s.name.startsWith('nt-'))
   const detached = nt.filter((s) => s.clients === 0)
@@ -422,7 +429,7 @@ export function planReapWithReason(
   const lowMem = memoryPressureReason(mem, cfg)
   if (lowMem !== null || external !== undefined) {
     return {
-      names: eligible.slice(0, cfg.batchMax).map((s) => s.name),
+      picked: eligible.slice(0, cfg.batchMax),
       reason: lowMem !== null ? `memory pressure, ${lowMem}` : `${external} pressure`,
       ownOnly: false
     }
@@ -432,10 +439,7 @@ export function planReapWithReason(
   const overCap = ownDetached - cfg.maxDetached
   if (overCap <= 0) return none
   return {
-    names: eligible
-      .filter((s) => !s.foreign)
-      .slice(0, Math.min(cfg.batchMax, overCap))
-      .map((s) => s.name),
+    picked: eligible.filter((s) => !s.foreign).slice(0, Math.min(cfg.batchMax, overCap)),
     reason: `${overCap} over the cap (${ownDetached} detached sessions of this instance, cap ${cfg.maxDetached})`,
     ownOnly: true
   }
@@ -708,7 +712,7 @@ export function createSessionReaper(opts: SessionReaperOpts): SessionReaper {
     const listed = await listHost(backend)
     if (!listed) return 0
     const now = nowSec()
-    const { names: plan, reason } = planReapWithReason(listed, readMem(), now, cfg, sweepOpts?.pressure)
+    const { picked: plan, reason } = planReapWithReason(listed, readMem(), now, cfg, sweepOpts?.pressure)
     if (plan.length === 0) return 0
     const fresh = await listHost(backend)
     if (!fresh) return 0
@@ -718,7 +722,7 @@ export function createSessionReaper(opts: SessionReaperOpts): SessionReaper {
         .map((s) => [s.name, s])
     )
     let killed = 0
-    for (const name of plan) {
+    for (const { name } of plan) {
       const row = reapable.get(name)
       if (!row) continue
       try {
@@ -748,24 +752,23 @@ export function createSessionReaper(opts: SessionReaperOpts): SessionReaper {
 
     const all = [...bySocket.entries()].flatMap(([, list]) => list)
     const now = nowSec()
-    const { names: planned, reason, ownOnly } = planReapWithReason(all, readMem(), now, cfg, sweepOpts?.pressure)
-    const plan = new Set(planned)
-    if (plan.size === 0) return 0
+    const { picked, reason, ownOnly } = planReapWithReason(all, readMem(), now, cfg, sweepOpts?.pressure)
+    if (picked.length === 0) return 0
+    const plan = new Set(picked)
     const h = (sec: number): string => ((now - sec) / 3600).toFixed(1)
-    const clocks = new Map(all.map((s) => [s.name, `no pane output for ${h(s.outputSec)}h; last attach ${h(s.activitySec)}h ago`]))
 
     let killed = 0
     for (const [socket, listed] of bySocket) {
-      const names = listed.filter((s) => plan.has(s.name)).map((s) => s.name)
-      if (names.length === 0) continue
-      // Kill-time re-verify on a FRESH list: only sessions still present and still detached die,
-      // and under the count cap alone only those still ours.
+      const targets = listed.filter((s) => plan.has(s))
+      if (targets.length === 0) continue
+      // Kill-time re-verify on a FRESH list of the SAME socket: only sessions still present and
+      // still detached die, and under the count cap alone only those still ours.
       const fresh = await listSocket(bin, socket)
       if (!fresh) continue
       const reapable = new Map(
         fresh.filter((s) => s.clients === 0 && !(ownOnly && s.foreign)).map((s) => [s.name, s])
       )
-      for (const name of names) {
+      for (const { name, outputSec, activitySec } of targets) {
         const row = reapable.get(name)
         if (!row) continue
         try {
@@ -777,7 +780,7 @@ export function createSessionReaper(opts: SessionReaperOpts): SessionReaper {
           // minutes old and would otherwise read this reap as a bug. Naming both clocks puts the
           // discrepancy, and the reason for it, in the line they will actually be looking at.
           log(
-            `[session-budget] reaped detached session ${name} — ${clocks.get(name) ?? 'clocks unknown'} (socket ${socket}${row.foreign ? ', spawned by another nodeterm' : ''}); reason: ${reason}`
+            `[session-budget] reaped detached session ${name} — no pane output for ${h(outputSec)}h; last attach ${h(activitySec)}h ago (socket ${socket}${row.foreign ? ', spawned by another nodeterm' : ''}); reason: ${reason}`
           )
         } catch {
           // A vanished-in-between session or a kill failure changes nothing; next sweep re-plans.

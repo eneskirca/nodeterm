@@ -981,3 +981,57 @@ describe("the instance's own hook endpoint comes from core, not from a shell's w
     }
   })
 })
+
+describe('one session name on two sockets', () => {
+  const BUSY = String(NOW - 60)
+  const sweepWith = async (
+    listings: Record<string, string[]>,
+    o: { env?: NodeJS.ProcessEnv; mem?: typeof lowMem } = {}
+  ): Promise<{ killed: number; kills: string[]; log: string[] }> => {
+    const w = fakeWorld(listings)
+    const log: string[] = []
+    const killed = await createSessionReaper({
+      tmuxBin: () => 'tmux',
+      exec: w.exec,
+      readMem: () => o.mem ?? lowMem,
+      env: o.env ?? {},
+      nowSec: () => NOW,
+      log: (m) => log.push(m),
+      ownHookEndpoint: () => null
+    }).sweep()
+    const kills = w.calls.filter((c) => c.args[2] === 'kill-session').map((c) => `${c.args[1]} ${c.args[4]}`)
+    return { killed, kills, log }
+  }
+
+  it.each([
+    ['nodeterm-rmt', 'node-terminal'],
+    ['node-terminal', 'nodeterm-rmt']
+  ])('only the silent twin (on %s) is reaped, never the recently active one', async (silent, busy) => {
+    const r = await sweepWith({ [silent]: [row('nt-x', 0, OLD)], [busy]: [row('nt-x', 0, BUSY)] })
+    expect(r.kills).toEqual([`${silent} =nt-x`])
+    expect(r.killed).toBe(1)
+    // The line has to state the silence of the session that died, not its twin's.
+    expect(r.log[0]).toContain(`no pane output for 100.0h; last attach 0.0h ago (socket ${silent})`)
+  })
+
+  it('two silent twins are two sessions: the batch limit counts both', async () => {
+    const older = String(NOW - 200 * 3600)
+    const r = await sweepWith(
+      { 'node-terminal': [row('nt-x', 0, OLD)], 'nodeterm-rmt': [row('nt-x', 0, older)] },
+      { env: { NODETERM_SESSION_REAP_BATCH: '1' } }
+    )
+    expect(r.kills).toEqual(['nodeterm-rmt =nt-x'])
+  })
+
+  it("the count cap reads each twin's own owner: another nodeterm's is neither counted nor taken", async () => {
+    const older = String(NOW - 200 * 3600)
+    const r = await sweepWith(
+      {
+        'node-terminal': [`${row('nt-x', 0, OLD)}|1`, `${row('nt-y', 0, BUSY)}|1`],
+        'nodeterm-rmt': [`${row('nt-x', 0, older)}|0`]
+      },
+      { env: { NODETERM_SESSION_MAX_DETACHED: '1' }, mem: okMem }
+    )
+    expect(r.kills).toEqual(['node-terminal =nt-x'])
+  })
+})

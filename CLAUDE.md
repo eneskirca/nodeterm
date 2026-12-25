@@ -7482,8 +7482,10 @@ about which machine they describe. Reading + parsing is `core/session-memory.ts`
   kill; and the unheld branch is not rare — an ordinary node-× on a node never mounted in this
   process takes it, which is the norm after an app restart — so project deletion and every ordinary
   × stay narrow rather than inheriting the panel's blast radius. The sweep and the reaper keep their own copies of
-  the socket list **on purpose**: for them the ORDER decides first-wins de-duplication, for a kill
-  it means nothing.
+  the socket list **on purpose**: for the sweep the ORDER decides first-wins de-duplication, for a
+  kill it means nothing. The reaper never de-duplicates: one `nt-<id>` can live on both sockets (an
+  older build's SSH session on `nodeterm-rmt`, the same canvas opened locally on `node-terminal`), and
+  each is judged by its own row and killed on its own socket (`ReapPlan.picked` holds rows, never names).
 - **The generated SSH shell is tested under a real `/bin/sh`** (`session-memory-remote.test.ts`
   against a fake host tree, same discipline as `remote-claude-usage.test.ts` and
   `canvas-control-shim.test.ts`) — and it is not ceremony: the plan's own script said `echo ##MEM`,
