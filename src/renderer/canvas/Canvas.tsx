@@ -690,6 +690,7 @@ import { createHostedJoiner, type HostedJoiner, type HostedMountOutcome } from '
 import { createTeamTabs, reconcileTeamTabs, type TeamTabs } from '../lib/hostedTeamTabs'
 import { isOpenTab, teamTabStoreOps } from '../lib/hostedTeamTabStore'
 import { relayTabPlacer, seatMount } from '../lib/relayTabPlacer'
+import { followSeatTabs } from '../lib/seatTabFollow'
 import { HOSTED_APPROVAL_WAIT_MS, isReadOnlyRole, stripIpcPrefix, viewerBannerText } from '../lib/hostedTeam'
 import { answerHostedRequest, type HostedAnswer } from '../lib/hostedOwner'
 import { headRequest, type QueuedRequest } from '../lib/hostedPendingQueue'
@@ -5659,6 +5660,19 @@ export function Canvas() {
             } catch {
               off() // the session is already gone: nothing to follow
             }
+          }
+          // A seat follows its host's tab bar the same way (issue #1507): the host nudges when it
+          // opens or closes a project, and the seat's tabs change to what a fresh connect would
+          // open. Held by the session like the hosted subscription above (lib/seatTabFollow.ts);
+          // an older host never nudges, and the tabs then stay as this mount left them.
+          if (!hosted && api) {
+            followSeatTabs(teamTabs, {
+              projectId: tab.projectId,
+              sessionId: tab.sessionId,
+              label,
+              api,
+              notice: (text) => setNotice({ kind: 'info', text })
+            })
           }
           return hosted ? { projectId: tab.projectId, projectIds: tab.projectIds } : null
         })

@@ -199,6 +199,22 @@ describe('hosted team glue in Canvas', () => {
     expect(body.indexOf('relayTabsRef.current.set(connectionId, tab)')).toBeLessThan(body.indexOf('disposeSession(id)'))
   })
 
+  it('a seat connection follows its host\'s tab bar, on its own session\'s api, after the mount stands (#1507)', () => {
+    const body = between('const mountRemoteMirror = useCallback(', 'const confirmAndMount = useCallback(')
+    // A seat only: a hosted team's tabs follow the team's shared set (the block above it).
+    expect(body).toContain('if (!hosted && api) {')
+    expect(body).toContain('followSeatTabs(teamTabs, {')
+    expect(body).toContain('projectId: tab.projectId,')
+    expect(body).toContain('sessionId: tab.sessionId,')
+    // After the stale sessions were disposed and the tabs un-greyed: the follow belongs to the
+    // session that stands. Behaviour: lib/seatTabFollow.test.ts.
+    expect(body.indexOf('setProjectUnavailable(id, false)')).toBeLessThan(body.indexOf('followSeatTabs(teamTabs, {'))
+    // The subscription is the session's to end (lib/seatTabFollow.ts holds it there), so Canvas
+    // keeps no handle that could outlive the connection.
+    const follow = readFileSync(new URL('../lib/seatTabFollow.ts', import.meta.url), 'utf8')
+    expect(follow).toContain('holdSessionTeardown(o.sessionId, off)')
+  })
+
   it('a seat reconnect is named after its CONNECTION, not the clicked tab', () => {
     const body = between('const reconnectRelay = useCallback(', 'void reconnectRelayTab(projectId, {')
     expect(body).toContain("(bound?.source === 'relay' ? bound.label : undefined) ??")

@@ -4610,6 +4610,17 @@ export interface HostedSessionApi {
   onSharedChanged(listener: (p: { projectIds: string[] }) => void): () => void
 }
 
+/**
+ * What a SEAT's relay session hears from its host: a Team Access relay tab (desktop to desktop) has
+ * it (`NodeTerminalApi.seat`), nothing else does. There is no request in it — the host decides who
+ * is told (only peers it serves its whole workspace to), so there is nothing here to ask for.
+ */
+export interface SeatSessionApi {
+  /** The host's tab bar changed (it opened, closed, reopened or deleted a project). A bare nudge:
+   *  load the workspace again to see what a seat's tabs should now be. An older host never sends it. */
+  onTabsChanged(listener: () => void): () => void
+}
+
 /** A paired device as exposed to the renderer — the bearer token is never included. */
 export interface PairedDevice {
   id: string
@@ -4850,6 +4861,9 @@ export interface NodeTerminalApi {
   /** The hosted team verbs of THIS session's host — present only on a relay tab joined by a hosted
    *  team's join code; absent everywhere else (local, Server Edition, Team Access relay tabs). */
   hosted?: HostedSessionApi
+  /** What a seat hears from its host — present only on a Team Access relay tab (desktop to
+   *  desktop); absent everywhere else (local, Server Edition, a hosted team's relay tab). */
+  seat?: SeatSessionApi
   handoff: HandoffApi
   pairing: PairingApi
   presence: PresenceApi

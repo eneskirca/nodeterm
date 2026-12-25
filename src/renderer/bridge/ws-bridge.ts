@@ -56,6 +56,7 @@ import {
   type HostedPending,
   type HostedSelf,
   type HostedSessionApi,
+  type SeatSessionApi,
   type ClaudeSkillShareResult,
   type ClaudeSessionCopyResult,
   type CodexApi,
@@ -995,6 +996,19 @@ export function buildHostedApi(client: RpcClient): Required<Pick<NodeTerminalApi
     onSharedChanged: (listener) => client.subscribe(IPC.relayHostedSharedChanged, listener as Listener)
   }
   return { hosted }
+}
+
+/**
+ * Build what a SEAT hears from its desktop host (`NodeTerminalApi.seat`). Only a Team Access relay
+ * tab spreads this (relay-api.ts): a Server Edition browser is no relay peer, and a hosted team's
+ * tab follows its team's shared set instead. One event, no request: the host addresses it to the
+ * peers it serves its whole workspace to (src/core/relay/host-tabs-follow.ts).
+ */
+export function buildSeatApi(client: RpcClient): Required<Pick<NodeTerminalApi, 'seat'>> {
+  const seat: SeatSessionApi = {
+    onTabsChanged: (listener) => client.subscribe(IPC.relaySeatTabsChanged, listener as Listener)
+  }
+  return { seat }
 }
 
 /**
