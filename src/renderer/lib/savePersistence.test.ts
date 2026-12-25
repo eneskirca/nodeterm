@@ -5,6 +5,9 @@ import {
   autosaveDelay,
   canSendWorkspaceSave,
   workspaceLoadRetryDelay,
+  workspaceLoadRetryNotice,
+  isWorkspaceLoadRetryNotice,
+  WORKSPACE_LOAD_RETRY_TEXT,
   nextSaveDelivery,
   saveFailureMessage,
   saveRetryDelay,
@@ -168,6 +171,50 @@ describe('workspaceLoadRetryDelay', () => {
   })
 })
 
+describe('workspaceLoadRetryNotice', () => {
+  const EACCES = "EACCES: permission denied, open '/srv/data/workspace.json'"
+
+  it('says what is happening, that nothing is saved meanwhile, and WHY the load failed', () => {
+    const text = workspaceLoadRetryNotice(new Error(EACCES))
+    expect(text.startsWith(WORKSPACE_LOAD_RETRY_TEXT)).toBe(true)
+    expect(text).toContain('Nothing you do in this window is saved until they load')
+    // A failure that never heals (a file this user may not read) is only fixable with the reason
+    // and the path in view: "retrying…" alone reads the same on the first second and the third day.
+    expect(text).toContain(EACCES)
+  })
+
+  it('shows the core\'s reason without the wrapping either transport adds', () => {
+    const desktop = workspaceLoadRetryNotice(new Error(`Error invoking remote method 'workspace:load': Error: ${EACCES}`))
+    const server = workspaceLoadRetryNotice(new Error(`Error: ${EACCES}`))
+    expect(desktop).toBe(server)
+    expect(desktop).not.toContain('remote method')
+    expect(desktop.endsWith(`(${EACCES})`)).toBe(true)
+  })
+
+  it('a rejection that carries no reason shows none', () => {
+    for (const err of [undefined, null, '', new Error(''), {}]) {
+      expect(workspaceLoadRetryNotice(err)).not.toMatch(/[()]/)
+      expect(workspaceLoadRetryNotice(err).startsWith(WORKSPACE_LOAD_RETRY_TEXT)).toBe(true)
+    }
+    expect(workspaceLoadRetryNotice('disk is on fire')).toContain('(disk is on fire)')
+  })
+
+  it('keeps the reason to one bounded line', () => {
+    const text = workspaceLoadRetryNotice(new Error(`first line\n  second\tline ${'x'.repeat(2000)}`))
+    expect(text).not.toMatch(/[\n\t]/)
+    expect(text).toContain('(first line second line xxx')
+    expect(text.length).toBeLessThan(420)
+    expect(text.endsWith('…)')).toBe(true)
+  })
+
+  it('is recognised whatever its reason, so the load that finally answers clears it and nothing else', () => {
+    expect(isWorkspaceLoadRetryNotice(workspaceLoadRetryNotice(new Error(EACCES)))).toBe(true)
+    expect(isWorkspaceLoadRetryNotice(workspaceLoadRetryNotice(undefined))).toBe(true)
+    expect(isWorkspaceLoadRetryNotice('Saved')).toBe(false)
+    expect(isWorkspaceLoadRetryNotice(undefined)).toBe(false)
+  })
+})
+
 describe('no whole-workspace save leaves the renderer before the boot load hydrated (issue #1468)', () => {
   // Same reason as the call-site block above: Canvas has no render harness, so its wiring is pinned
   // by reading it. The core refuses to drop what a client never held, which is the authority; these
@@ -215,7 +262,9 @@ describe('no whole-workspace save leaves the renderer before the boot load hydra
   })
 
   it('a rejected boot load says so and asks again instead of leaving an empty store behind', () => {
-    expect(SRC).toContain("setNotice({ kind: 'error', text: WORKSPACE_LOAD_RETRY_TEXT, sticky: true })")
+    expect(SRC).toContain("setNotice({ kind: 'error', text: workspaceLoadRetryNotice(err), sticky: true })")
+    // Cleared by the load that answers, whatever reason the notice carried.
+    expect(SRC).toContain('setNotice((n) => (isWorkspaceLoadRetryNotice(n?.text) ? null : n))')
     expect(SRC).toContain('loadRetry = setTimeout(() => loadWorkspace(attempts + 1), workspaceLoadRetryDelay(attempts + 1))')
     expect(SRC).toContain('if (loadRetry) clearTimeout(loadRetry)')
   })

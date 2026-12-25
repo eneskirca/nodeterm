@@ -222,7 +222,8 @@ import {
   nextSaveDelivery,
   canSendWorkspaceSave,
   workspaceLoadRetryDelay,
-  WORKSPACE_LOAD_RETRY_TEXT,
+  workspaceLoadRetryNotice,
+  isWorkspaceLoadRetryNotice,
   type SaveDelivery
 } from '../lib/savePersistence'
 import { SaveFailureBar } from '../components/SaveFailureBar'
@@ -3331,7 +3332,7 @@ export function Canvas() {
     const loadWorkspace = (attempts: number): void => {
       api.workspace.load().then((ws) => {
         if (cancelled) return
-        setNotice((n) => (n?.text === WORKSPACE_LOAD_RETRY_TEXT ? null : n))
+        setNotice((n) => (isWorkspaceLoadRetryNotice(n?.text) ? null : n))
         // One-time unification: fold legacy free-text node `tags` into board labels (idempotent —
         // a project with no tagged nodes is returned unchanged). The boot save below (it runs
         // whenever the load returned projects) then persists the conversion, so the next load is a
@@ -3370,7 +3371,7 @@ export function Canvas() {
         // whose first save would erase the index. Say so and ask again; nothing is saved meanwhile.
         if (cancelled) return
         console.warn('[canvas] workspace load failed; retrying', err)
-        setNotice({ kind: 'error', text: WORKSPACE_LOAD_RETRY_TEXT, sticky: true })
+        setNotice({ kind: 'error', text: workspaceLoadRetryNotice(err), sticky: true })
         loadRetry = setTimeout(() => loadWorkspace(attempts + 1), workspaceLoadRetryDelay(attempts + 1))
       })
     }
