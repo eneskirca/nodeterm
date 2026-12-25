@@ -196,7 +196,6 @@ import {
   decideHibernateExit,
   decideWakeResume,
   wakeRefusalReason,
-  wakeVerdictIsTransient,
   type WakeVerdict
 } from '../terminal/wake-identity'
 import {
@@ -331,7 +330,6 @@ import {
   capabilityAgentId,
   type AgentId
 } from '@shared/agents/config'
-import { withPermissionMode } from '@shared/agents/approval-mode'
 import { assembleResumeCommand } from '@shared/agents/launch'
 import { agentEnvSnapshot } from '@renderer/lib/agentEnv'
 import { normalizedAgentModel } from '@shared/agents/model-gateway'
@@ -351,7 +349,7 @@ import {
   terminalShortcutPolicy
 } from '../lib/keybindingOverrides'
 import { matchesShortcut } from '@shared/shortcut'
-import { hintLabel, isWindowsPlatform, isMacPlatform } from '@shared/platform-utils'
+import { isWindowsPlatform, isMacPlatform } from '@shared/platform-utils'
 import { ColumnPill } from '../components/kanban/ColumnPill'
 import { NodeCommentsPanel } from '../components/kanban/NodeCommentsPanel'
 import { AgentMascot } from './AgentMascot'
