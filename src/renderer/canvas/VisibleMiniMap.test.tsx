@@ -212,3 +212,40 @@ it('a camera update carries the viewport size with it, and a nodes change riding
   expect(targetState().nodes).not.toBe(before.nodes)
   expect(targetState().nodes.map((x) => x.id)).toEqual(['a'])
 })
+
+it('puts the viewport rectangle on frameNodeId, whatever the hidden pane reports', () => {
+  let target!: ReturnType<typeof useStoreApi>
+  function Grab() {
+    const api = useStoreApi()
+    useLayoutEffect(() => { target = api }, [api])
+    return null
+  }
+  const render = (frameNodeId?: string) => act(() => root.render(
+    <ReactFlowProvider>
+      <Capture />
+      <ReactFlowProvider><Projected frameNodeId={frameNodeId} /></ReactFlowProvider>
+    </ReactFlowProvider>
+  ))
+  function Projected({ frameNodeId }: { frameNodeId?: string }) {
+    return <><MiniMapProjection source={store} frameNodeId={frameNodeId} /><Grab /></>
+  }
+  host = document.createElement('div')
+  document.body.append(host)
+  root = createRoot(host)
+  act(() => root.render(<ReactFlowProvider><Capture /></ReactFlowProvider>))
+  act(() => store.setState({ width: 500, height: 500, transform: [-9000, -9000, 2] }))
+  setNodes([
+    { ...node('a'), measured: { width: 200, height: 100 } } as Node,
+    { ...node('b', 'terminal', 3000), measured: { width: 300, height: 150 } } as Node
+  ])
+  const view = () => {
+    const { width, height, transform } = target.getState()
+    return { width, height, transform }
+  }
+  render('a')
+  expect(view()).toEqual({ width: 200, height: 100, transform: [-2100, -2100, 1] })
+  render('b')
+  expect(view()).toEqual({ width: 300, height: 150, transform: [-3000, -2100, 1] })
+  render('gone')
+  expect(view()).toEqual({ width: 500, height: 500, transform: [-9000, -9000, 2] })
+})

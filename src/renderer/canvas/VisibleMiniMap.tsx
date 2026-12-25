@@ -11,29 +11,38 @@ export const MINIMAP_FULL_SYNC_DEBOUNCE_MS = 150
  * enlarge its bounds. Give only the map a filtered store, keeping the canvas's mounted guests
  * untouched. `hidden: true` on the real nodes would unmount their webviews and lose page state.
  * Camera interaction still uses the original panZoom instance; this is not a second camera.
+ *
+ * `frameNodeId` puts the viewport rectangle on that node instead of the camera: in focus mode the
+ * pane is display:none, so its size and transform describe nothing on screen.
  */
-export function VisibleMiniMap(props: MiniMapProps) {
+export function VisibleMiniMap({ frameNodeId, ...props }: MiniMapProps & { frameNodeId?: string }) {
   const source = useStoreApi()
   return (
     <ReactFlowProvider>
-      <MiniMapProjection source={source} />
+      <MiniMapProjection source={source} frameNodeId={frameNodeId} />
       <MiniMap {...props} />
     </ReactFlowProvider>
   )
 }
 
 /** Exported for tests only: the projected store is not reachable through the rendered map. */
-export function MiniMapProjection({ source }: { source: FlowStore }) {
+export function MiniMapProjection({ source, frameNodeId }: { source: FlowStore; frameNodeId?: string }) {
   const target = useStoreApi()
   useLayoutEffect(() => {
     const visible = (n: { hidden?: boolean; data: Record<string, unknown> }) =>
       !n.hidden && n.data.ghost !== true
     // Everything the map reads except the node collections: cheap scalars/references, so the
     // fast path can copy them all and a camera update that also resizes the pane stays exact.
+    const frame = (s: ReturnType<FlowStore['getState']>) => {
+      const node = frameNodeId ? s.nodeLookup.get(frameNodeId) : undefined
+      const width = node?.measured.width
+      const height = node?.measured.height
+      if (!node || !width || !height) return { width: s.width, height: s.height, transform: s.transform }
+      const { x, y } = node.internals.positionAbsolute
+      return { width, height, transform: [-x, -y, 1] as [number, number, number] }
+    }
     const camera = (s: ReturnType<FlowStore['getState']>) => ({
-      width: s.width,
-      height: s.height,
-      transform: s.transform,
+      ...frame(s),
       panZoom: s.panZoom,
       translateExtent: s.translateExtent,
       rfId: s.rfId,
@@ -82,6 +91,6 @@ export function MiniMapProjection({ source }: { source: FlowStore }) {
       unsub()
       if (trailing) clearTimeout(trailing)
     }
-  }, [source, target])
+  }, [source, target, frameNodeId])
   return null
 }
