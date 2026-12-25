@@ -378,6 +378,36 @@ describe('the cost of a stale tab', () => {
   })
 })
 
+describe('the copy an emptying save leaves behind', () => {
+  // docs/SERVER.md "If the project list is ever emptied": stop the app, copy the newest
+  // `workspace.json.pre-empty-<ts>` over `workspace.json`, start it again. The copy is the whole
+  // previous index, and a cwd-less project's entry carries its canvas (the data file's cache), so
+  // the procedure holds whatever happened to the workspace in between.
+  const restoreNewestBackup = async (): Promise<Workspace> => {
+    const newest = (await backups()).at(-1)!
+    await fs.copyFile(path.join(fake.userDataDir, newest), indexPath())
+    return new WorkspaceStore().load()
+  }
+  const canvases = (w: Workspace) => w.projects.map((p) => [p.id, p.unavailable === true, p.nodes.map((n) => n.id)])
+
+  it('put back over the index by hand, brings every project and its canvas back', async () => {
+    await load(TAB_A)
+    await save(TAB_A, ws([]))
+    expect(await indexIds()).toEqual([])
+    expect(canvases(await restoreNewestBackup())).toEqual([['p1', false, ['term-p1']], ['p2', false, ['term-p2']]])
+  })
+
+  it('still does after the emptied workspace was used and cleaned up again', async () => {
+    await load(TAB_A)
+    await save(TAB_A, ws([]))
+    await save(TAB_A, ws([project('p8'), project('p9')]))
+    await save(TAB_A, ws([project('p8')])) // an ordinary delete: its sweep must stop at p9's file
+    expect(await exists(dataFile('p9'))).toBe(false)
+    await new WorkspaceStore().load() // and a restart on the new index
+    expect(canvases(await restoreNewestBackup())).toEqual([['p1', false, ['term-p1']], ['p2', false, ['term-p2']]])
+  })
+})
+
 describe('the desktop: one window, one client id across reloads', () => {
   const WINDOW = 1
 
