@@ -1271,6 +1271,11 @@ disk can stop naming a project behind the store's back (deleted, unparsable, an 
 hand), and that re-read then answers fewer projects WITHOUT failing. Those are kept from the store's own
 index; only a read that fails refuses the save (`E_SAVE_UNSPOKEN`). Never "leave out what could not be
 re-read": the partial-delete sweep then deletes its data file, the only copy of a folder-less canvas.
+Code inside the core is under the same rule. A plain `store.save()` deletes every indexed project its
+workspace omits, so a caller that edits a copy it loaded EARLIER and saves the whole copy passes
+`{ keepOmitted: true }` (canvas control's verbs, `castAndSave`): a tab may have created a project in
+between. The store's own read-modify-write steps (`adoptFolder`, the SSH refresh) need nothing, because
+they load and save inside ONE `saveChain` step.
 
 **A project with no folder is a real project — degrade explicitly, never silently.** "New project"
 creates a cwd-less canvas, so every folder-shaped feature meets one. Keep the affordance and

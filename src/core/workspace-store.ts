@@ -110,6 +110,19 @@ const projectFilePath = (cwd: string): string => {
  *  hand-editable, so an id read back out of it is input and may not reach a path unchecked. */
 /** Per-project side files (the board log) of a folder project kept in app data, under userData. */
 const PROJECT_SIDE_FILES_DIR = 'project-files'
+/** `WorkspaceStore.save`'s options: the renderer's, plus what only an in-process caller may ask. */
+export interface StoreSaveOptions extends WorkspaceSaveOptions {
+  /**
+   * The save speaks only for the projects it CARRIES: every other indexed project is kept as it is
+   * on disk, exactly as for a renderer that never held it (`withUnspokenProjects`). For a caller
+   * that edits a copy of the workspace it loaded earlier and never adds or removes a project —
+   * canvas control's verbs (server/headless-node-factory.ts). A project missing from such a copy is
+   * one a browser tab created after the copy was read, and without this the save dropped it from
+   * the index and swept its data file: the only copy of a cwd-less canvas (issue #1468).
+   */
+  keepOmitted?: boolean
+}
+
 /** How many renderers' `knownBySender` sets are kept (browser tabs over a server's lifetime). */
 const KNOWN_SENDERS_MAX = 64
 
@@ -1274,9 +1287,19 @@ export class WorkspaceStore {
    * that save must be on disk before a command is typed, and waiting on two SSH round trips per
    * save made every new agent node on an SSH project sit on QUEUED for seconds. It still runs on
    * the FIFO chain, so ordering against every other save is unchanged.
+   *
+   * A plain save writes exactly the projects it is given: an indexed project it omits is deleted.
+   * A caller whose copy of the workspace may predate a project asks for `keepOmitted`
+   * (`StoreSaveOptions`).
    */
-  save(workspace: Workspace, opts: WorkspaceSaveOptions = {}): Promise<void> {
-    const run = this.saveChain.then(() => this.saveNow(workspace, opts.localOnly === true))
+  save(workspace: Workspace, opts: StoreSaveOptions = {}): Promise<void> {
+    const localOnly = opts.localOnly === true
+    const run = this.saveChain.then(async () => {
+      if (!opts.keepOmitted) return this.saveNow(workspace, localOnly)
+      // The merge runs inside the chain step, like a renderer's: see `saveFromRenderer`.
+      const { workspace: merged, kept } = await this.withUnspokenProjects(workspace, new Set())
+      return this.saveNow(merged, localOnly, kept)
+    })
     this.saveChain = run.catch(() => {})
     return run
   }

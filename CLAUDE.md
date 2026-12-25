@@ -436,7 +436,10 @@ Persistence has two layers:
   `isSelfWrite` and the folder leg's skip compare against — never move under an unprocessed outside
   edit, and its folder file is not written. An entry the index ON DISK no longer names (file gone,
   unparsable, an older copy) is kept from the store's own index, never dropped: dropping it let the
-  partial-delete sweep remove its data file. Outside edits (git pull/sync) are detected by
+  partial-delete sweep remove its data file. A plain in-process `store.save()` still deletes what
+  it omits, so code that edits a copy it loaded EARLIER and saves the whole copy (canvas control's
+  verbs, `headless-node-factory.ts` `castAndSave`) passes `{ keepOmitted: true }`: a tab may have
+  created a project since. Outside edits (git pull/sync) are detected by
   `core/workspace-watcher.ts` → silent reload, or a Reload/Keep-mine conflict bar when dirty; they
   ride `workspace:external-change`, and so do the phone's `appendRemoteNode` and the SSH
   reconcile, which really are "another device". The exception is a project a hosted Server Edition

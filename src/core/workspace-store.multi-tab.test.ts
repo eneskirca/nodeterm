@@ -295,6 +295,48 @@ describe('an index that changed on disk behind the store\'s back', () => {
   })
 })
 
+describe('an in-process save that speaks only for what it carries (canvas control)', () => {
+  // A canvas-control verb loads the whole workspace, edits nodes and saves the whole workspace. It
+  // never adds or removes a project, so a project missing from its copy is one a tab created after
+  // the verb loaded.
+  it('keeps a project a tab created after the verb loaded, and its canvas', async () => {
+    const verb = structuredClone(await store.load({ sideline: false }))
+    const b = await load(TAB_B)
+    await save(TAB_B, ws([...b.projects, project('p3', ['a', 'b'])]))
+    const p3 = await fs.readFile(dataFile('p3'), 'utf-8')
+
+    verb.projects[0].nodes.push(node('term-by-verb'))
+    await store.save(verb, { keepOmitted: true })
+
+    expect(await indexIds()).toEqual(['p1', 'p2', 'p3'])
+    expect(await fs.readFile(dataFile('p3'), 'utf-8')).toBe(p3)
+    expect(await dataNodes('p1')).toEqual(['term-p1', 'term-by-verb'])
+    expect(await backups()).toEqual([])
+  })
+
+  it('is refused, dropping nothing, while the index cannot be re-read', async () => {
+    const verb = structuredClone(await store.load({ sideline: false }))
+    const b = await load(TAB_B)
+    await save(TAB_B, ws([...b.projects, project('p3')]))
+    const index = await fs.readFile(indexPath(), 'utf-8')
+    await fs.rm(indexPath())
+    await fs.mkdir(indexPath())
+    await expect(store.save(verb, { keepOmitted: true })).rejects.toMatchObject({ code: 'E_SAVE_UNSPOKEN' })
+    await fs.rmdir(indexPath())
+    await fs.writeFile(indexPath(), index)
+    expect(await exists(dataFile('p3'))).toBe(true)
+    await store.save(verb, { keepOmitted: true })
+    expect(await indexIds()).toEqual(['p1', 'p2', 'p3'])
+  })
+
+  it('a plain save still removes what it omits: the rule is asked for, never assumed', async () => {
+    const all = structuredClone(await store.load({ sideline: false }))
+    await store.save({ ...all, projects: all.projects.slice(0, 1) })
+    expect(await indexIds()).toEqual(['p1'])
+    expect(await exists(dataFile('p2'))).toBe(false)
+  })
+})
+
 describe('the cost of a stale tab', () => {
   const keptLines = (): string[] =>
     vi.mocked(console.warn).mock.calls.map((c) => String(c[0])).filter((l) => l.includes('never loaded'))
