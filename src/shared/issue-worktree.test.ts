@@ -111,7 +111,8 @@ describe('issueWorktreeBranch', () => {
         expect(out.trim()).toBe(branch)
       }
     }
-  })
+    // One git process per name: on Windows that alone can pass vitest's 5 s default.
+  }, 30_000)
 })
 
 describe('isIssueBranch', () => {

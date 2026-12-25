@@ -92,6 +92,11 @@ describe('registry invariants', () => {
         darwin: ['Cmd+Shift+L'], other: ['Cmd+Shift+L'], allowInTerminal: true },
       { id: 'app.reopenLastClosed', title: 'Reopen last closed', group: 'General', scope: 'app',
         darwin: ['Cmd+Shift+T'], other: ['Cmd+Shift+T'], allowInTerminal: true },
+      { id: 'project.next', title: 'Next project tab', group: 'General', scope: 'app',
+        darwin: ['Ctrl+Tab'], other: ['Ctrl+Tab'], allowInTerminal: true, allowWhileTyping: true },
+      { id: 'project.prev', title: 'Previous project tab', group: 'General', scope: 'app',
+        darwin: ['Ctrl+Shift+Tab'], other: ['Ctrl+Shift+Tab'], allowInTerminal: true,
+        allowWhileTyping: true },
       { id: 'canvas.undo', title: 'Undo', group: 'Canvas', scope: 'canvas',
         darwin: ['Cmd+Z'], other: ['Cmd+Z'] },
       { id: 'canvas.redo', title: 'Redo', group: 'Canvas', scope: 'canvas',
@@ -103,7 +108,7 @@ describe('registry invariants', () => {
       { id: 'canvas.deleteSelection', title: 'Delete selection', group: 'Canvas', scope: 'canvas',
         darwin: ['Delete', 'Backspace'], other: ['Delete', 'Backspace'], allowBareKey: true },
       { id: 'canvas.fitAll', title: 'Fit all nodes in view', group: 'Canvas', scope: 'canvas',
-        darwin: [], other: [] },
+        darwin: [], other: [], allowInTerminal: true },
       { id: 'canvas.tidy', title: 'Tidy canvas', group: 'Canvas', scope: 'canvas',
         darwin: ['Cmd+Shift+A'], other: ['Cmd+Shift+A'] },
       { id: 'canvas.tidyLineage', title: 'Arrange by lineage', group: 'Canvas', scope: 'canvas',
@@ -538,6 +543,22 @@ const ctx = (
 })
 
 describe('resolveCommandForKeyEvent', () => {
+  it('resolves Ctrl+Tab / Ctrl+Shift+Tab to the project-tab cycle from any focus, on both platforms', () => {
+    for (const isMac of [true, false]) {
+      for (const c of [ctx(), ctx({ terminal: true }), ctx({ typing: true }), ctx({ kanbanOpen: true })]) {
+        expect(resolveCommandForKeyEvent(ev({ ctrlKey: true, key: 'Tab' }), c, {}, isMac))
+          .toBe('project.next')
+        expect(resolveCommandForKeyEvent(ev({ ctrlKey: true, shiftKey: true, key: 'Tab' }), c, {}, isMac))
+          .toBe('project.prev')
+      }
+    }
+    // A bare Tab stays focus traversal, and terminal-first hands the chord back to the pane.
+    expect(resolveCommandForKeyEvent(ev({ key: 'Tab' }), ctx(), {}, true)).toBeNull()
+    expect(resolveCommandForKeyEvent(
+      ev({ ctrlKey: true, key: 'Tab' }), ctx({ terminal: true, terminalFirst: true }), {}, true
+    )).toBeNull()
+  })
+
   it('matches a default app chord', () => {
     expect(resolveCommandForKeyEvent(ev({ metaKey: true, key: 'k' }), ctx(), {}, true))
       .toBe('app.commandPalette')
@@ -606,9 +627,9 @@ describe('resolveCommandForKeyEvent', () => {
   })
   it('terminal focus admits terminal scope over a canvas command sharing the chord', () => {
     // Cmd+F sits on terminal.find; a canvas-scope override claims the same chord. The
-    // terminal-focus gate drops canvas.fitAll before its bindings are ever read — this
+    // terminal-focus gate drops canvas.tidy before its bindings are ever read — this
     // witnesses the gate, NOT registry order (that is the tie test below).
-    const o = { 'canvas.fitAll': ['Cmd+F'] }
+    const o = { 'canvas.tidy': ['Cmd+F'] }
     expect(resolveCommandForKeyEvent(
       ev({ metaKey: true, key: 'f' }), ctx({ terminal: true }), o, true
     )).toBe('terminal.find')

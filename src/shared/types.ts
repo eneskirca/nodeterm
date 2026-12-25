@@ -1,4 +1,9 @@
-import type { ChatPromptResult, EmptyPromptResult, TextDeliveryResult } from './text-delivery'
+import type {
+  ChatDraftPutResult,
+  ChatDraftTakeResult,
+  ChatInterruptResult,
+  ChatPromptResult, EmptyPromptResult, TextDeliveryResult } from './text-delivery'
+import type { ChatScreenRead } from './agents/claude-screen'
 import type { PushWebhookMinted, PushWebhookResult, PushWebhookTokenInfo } from './push-webhook'
 import type { IdentitySeedEntry } from './agent-identity-seed'
 import type { AgentStatusSnapshotEntry } from './agent-status-snapshot'
@@ -218,6 +223,18 @@ export interface PtyCreateOptions {
    */
   requireRemote?: boolean
   /**
+   * "If this create turns out to be a COLD start, I want the persisted scrollback back." Set by a
+   * caller that would otherwise replay the snapshot into its own emulator (i.e. not a node being
+   * opened for the first time with an `initialCommand`).
+   *
+   * It exists because the emulator is the wrong place for it on a tmux-backed session: tmux puts
+   * the client on the alternate screen at attach, hiding anything written before it. With this
+   * set, core writes the snapshot into the new PANE instead and answers
+   * `PtyCreateResult.scrollbackSeeded`. Ignored on a warm attach, a co-attach join, an SSH-project
+   * node and the non-tmux backends — there the caller's own replay still applies.
+   */
+  restoreScrollback?: boolean
+  /**
    * The ONE way a terminal may run on THIS machine while it sits on an SSH project's canvas: the
    * local-account login node Settings → Accounts drops onto whatever canvas is active. Core refuses
    * every other local spawn whose `ownerProjectId` is an SSH project (`PtyManager.setSshProjectCheck`,
@@ -357,6 +374,22 @@ export interface PtyCreateResult {
    */
   coAttachMouse?: boolean
   /**
+   * This create JOINED a live session whose output stream has BRACKETED PASTE enabled right now, so
+   * the fresh xterm must be told (`CO_ATTACH_PASTE_SEQ`) — issue #1480. xterm frames a paste
+   * (`ESC[200~ … ESC[201~`) only while its OWN copy of the mode is on, and a view that subscribes
+   * mid-stream (the kanban card modal, a second window, a reloaded page) never saw the enable:
+   * tmux writes `ESC[?2004h` to a client once, at attach, and re-sends it for nothing. Unframed,
+   * every newline of a multi-line paste reaches the agent in the pane as an Enter.
+   *
+   * Unlike the two flags around it this is NOT gated on tmux: it is what core read off the stream
+   * itself (`core/paste-mode-tracker.ts`), so it is equally right for a tmux or Zellij client (the
+   * multiplexer's constant — it strips the frame for a pane that did not ask), for a remote login
+   * shell on a host without tmux, and for a local plain shell (the shell's own request). Absent =
+   * the stream has it off, or a core older than this field: the joiner pastes unframed, as before.
+   * Never set on a spawn — that client reads the enable off its own stream.
+   */
+  coAttachPaste?: boolean
+  /**
    * A TMUX-BACKED joiner must switch its fresh xterm to the ALTERNATE buffer before painting.
    * tmux emits `\e[?1049h` to a client only at that client's own attach; a joiner (a renderer
    * reload re-joins the same still-alive tmux client, and the kanban card modal is always a
@@ -447,6 +480,12 @@ export interface PtyCreateResult {
    * checked. Nothing was joined or started, and the existing session was left untouched.
    */
   unavailable?: 'ssh' | 'codex-account' | 'join-only' | 'held-elsewhere' | 'new-only'
+  /**
+   * Core already put the persisted scrollback (and the "session restored" separator) into the new
+   * tmux pane — see `PtyCreateOptions.restoreScrollback`. The caller must NOT replay the snapshot
+   * into its emulator: tmux paints it and owns it as history. Only ever set with `fresh: true`.
+   */
+  scrollbackSeeded?: boolean
 }
 
 /** Payload of `pty:recycled` — see IPC.ptyRecycled and `recycleAction` in the renderer. */
@@ -1296,9 +1335,6 @@ export interface TmuxStatus {
   persistence?: {
     enabled: boolean
     backend: 'tmux' | 'zellij' | 'session-host' | null
-    /** Session host only: the CONNECTED host speaks `watch-attach`, so a live link viewer can join a
-     *  node nobody holds open. Absent = no / not known yet. */
-    watchJoin?: boolean
   } | null
   /**
    * The optional Zellij backend (@shared/session-backend): whether a `zellij` binary was found and
@@ -1367,8 +1403,8 @@ export interface PtyApi {
    *  `everySocket` (optional, trailing) widens a kill for a session we hold NOTHING for to every
    *  local tmux socket the name could be on. Opt-in for one caller — the session-memory panel's
    *  speculative kill of a row it swept off either socket. An ordinary node-× must not set it: it
-   *  takes the same unheld branch after an app restart, and `nodeterm-rmt` holds sessions another
-   *  machine's nodeterm SSHed in to spawn. */
+   *  takes the same unheld branch after an app restart, and the legacy `nodeterm-rmt` holds sessions
+   *  a pre-unification build on another machine SSHed in to spawn. */
   destroy(persistKey: string, opts?: { everySocket?: boolean }): void
   /** Ends a node's persistent session so the SAME node id respawns in a new cwd ("move into
    *  worktree"). Same tmux kill as `destroy`, opposite intent: the node stays on the canvas, so
@@ -1423,6 +1459,21 @@ export interface PtyApi {
    *  (issue #1144 — the app's own link notes). Refused, with the reason, before anything is written
    *  when the composer holds a draft, a dialog owns the keyboard, or emptiness cannot be proven. */
   sendToEmptyPrompt(persistKey: string, text: string, agentId: string): Promise<EmptyPromptResult>
+  /** One read of an agent's screen for the ⌘M chat view's poll: who owns the keyboard, and the
+   *  prompt the agent suggests next (claude: `readClaudeSuggestion`). An agent with no measured
+   *  reader, or a pane that could not be read, answers `{ screen: { kind: 'unknown' }, suggestion: null }`. */
+  readChatScreen(persistKey: string, agentId: string): Promise<ChatScreenRead>
+  /** Esc from the ⌘M chat view: interrupt a running turn, for an agent whose interrupt is measured
+   *  (claude). Refused before writing when the agent's own dialog owns the keyboard. `sentText` (the
+   *  chat view's last send) lets core take it back out of the agent's input box when the Esc landed
+   *  before the reply started; it comes back as `restored`. Never rejects on the desktop. */
+  interruptChat(persistKey: string, agentId: string, sentText?: string): Promise<ChatInterruptResult>
+  /** ⌘M chat → terminal: type the chat draft into the agent's EMPTY input box, unsent. Never
+   *  rejects on the desktop. */
+  putChatDraft(persistKey: string, agentId: string, text: string): Promise<ChatDraftPutResult>
+  /** Terminal → ⌘M chat: take a draft that can be read back exactly out of the agent's input box
+   *  (it is cleared there). Never rejects on the desktop. */
+  takeChatDraft(persistKey: string, agentId: string): Promise<ChatDraftTakeResult>
   /** Is tmux available on this host (else the silent plain-shell fallback), plus a suggested
    *  install command for the "tmux not found" banner. */
   tmuxStatus(): Promise<TmuxStatus>
@@ -2304,6 +2355,10 @@ export interface Settings {
   /** Draw the canvas dot grid (Settings → Appearance). Display only — snapping and align-to-grid
    *  are unchanged. Default ON in every appearance; read through `showCanvasDots`. */
   canvasDots: boolean
+  /** Pulse the RUNNING chip on board cards (Settings → Appearance). Off = the same chip, held still.
+   *  The node header's mascot is not affected. Default ON; read through `pulseBoardRunning`, so only
+   *  a literal false stops it. */
+  boardRunningPulse: boolean
   /** The Liquid Glass slider (Settings → Appearance), 0 = Clear … 1 = Tinted. null = the Readable
    *  tick, where text keeps 4.5:1 (renderer/lib/glassContrast.ts `resolveGlassSlider`). */
   glassTint: number | null
@@ -2608,6 +2663,7 @@ export const DEFAULT_SETTINGS: Settings = {
   // reads as noise to users who navigate by the trail chords/Dock buttons instead.
   showResumeCard: false,
   canvasDots: true,
+  boardRunningPulse: true,
   glassTint: null,
   glassBlurWhileMoving: true,
   usagePercentMode: 'remaining',
@@ -2806,10 +2862,10 @@ export interface SshProjectApi {
    * mounted, and must be awaited BEFORE disconnect (which kills the master). `nodeIds` are
    * raw node ids; main maps them to `nt-<id>` session names.
    *
-   * `everySocket` widens the kill to every tmux socket on the host rather than the `nodeterm-rmt`
-   * one an SSH project spawns on. Opt-in for ONE caller — the session-memory panel, whose rows are
-   * swept off both sockets. Project deletion stays narrow: `node-terminal` on that host belongs to
-   * a nodeterm running ON it, not to us.
+   * `everySocket` widens the kill to every tmux socket on the host rather than the `node-terminal`
+   * one an SSH project spawns on (shared with a nodeterm running ON the host). Opt-in for ONE
+   * caller — the session-memory panel, whose rows are swept off both sockets. Project deletion
+   * stays narrow: the legacy `nodeterm-rmt` holds only what an older build left behind.
    */
   killSessions(
     projectId: string,
@@ -3301,10 +3357,24 @@ export interface SessionMemoryRow {
   /** Everything below it (MCP servers, headless browsers, …). */
   childrenMb: number
   childCount: number
+  /** The whole tree: the pane's own process plus everything below it. */
   totalMb: number
+  /** The biggest single process in the tree, pane process included. Part of `totalMb`. */
+  largestMb: number
+  /** Its name, cleaned for display (`processLabel`). Absent when the table carried no name. */
+  largestName?: string
   /** `#{pane_current_command}` — the agent/shell label. */
   command: string
 }
+
+/**
+ * What a sweep's numbers are, because the three measures answer differently for the same process:
+ * on a Mac an idle MCP server measured 242 MB of footprint and 4 MB of rss (most of it compressed).
+ *  - `footprint`: macOS phys_footprint, Activity Monitor's "Memory" column;
+ *  - `rss`: resident memory: Linux, and every SSH host, which is read with `ps` whatever it runs;
+ *  - `working-set`: Windows, Task Manager's "Working set" column.
+ */
+export type SessionMemoryMetric = 'footprint' | 'rss' | 'working-set'
 
 /**
  * `ok: false` means the sweep could not run (no tmux binary, unreadable process table). It is NOT
@@ -3316,6 +3386,8 @@ export interface SessionMemoryReport {
   ok: boolean
   rows: SessionMemoryRow[]
   mem: MemInfo | null
+  /** The measure `rows` are in. Absent when the sweep read no process table. */
+  metric?: SessionMemoryMetric
   /**
    * Live nodeterm sessions on this machine that the sweep could NOT measure — today, Zellij-backed
    * ones (the sweep reads tmux). Absent/0 = none. `null` = could not tell. Local scope only. The
@@ -3536,6 +3608,11 @@ export interface ContextApi {
   /** Fires whenever a session's context fill changes. Returns unsubscribe. */
   onUpdate(listener: (usage: ContextWindowUsage) => void): () => void
   /**
+   * Fires when a Claude session's transcript records Remote Control (`/remote-control`) connecting
+   * or disconnecting. Fed by the same transcript tails as `onUpdate`. Returns unsubscribe.
+   */
+  onRemoteControl(listener: (update: { nodeId: string; sessionId: string; on: boolean }) => void): () => void
+  /**
    * Ask the core to start (or refresh) tracking a session's transcript so the meter populates
    * without waiting for a live hook event — e.g. on node mount after an app restart, when
    * the continuing session is idle. `cwd` is a transcript-path fallback only.
@@ -3633,6 +3710,31 @@ export type ChatPart =
       data: string
     }
   | {
+      /**
+       * A message from an agent team's teammate (core/chat-teammate.ts): Claude Code records it in the
+       * lead's transcript as a user record, but nobody typed it. Present only on the opt-in `rich`
+       * read; without it the record is one `Agent message` tool part. `text` = a plain message's
+       * markdown body; `idle` = the teammate reporting that its turn ended (then `text` is absent).
+       * `color` is the teammate's TUI color name, as recorded (untrusted: map it, never use it as CSS).
+       */
+      kind: 'teammate'
+      from: string
+      color?: string
+      summary?: string
+      unverified?: boolean
+      text?: string
+      idle?: ChatTeammateIdle
+    }
+  | {
+      /**
+       * The user interrupted the turn here (Esc, or Ctrl+C once): one of Claude Code's fixed marker
+       * records (`CLAUDE_INTERRUPT_MARKERS`), which it saves as a USER record but which the user did
+       * not type. Present only on the opt-in `rich` read; without it the marker stays a user text
+       * part, as before. The renderer draws Claude's own TUI line for it.
+       */
+      kind: 'interrupt'
+    }
+  | {
       kind: 'tool'
       name: string
       arg: string
@@ -3655,6 +3757,18 @@ export type ChatPart =
        *  present): a result carried across a page boundary (`unmatchedResults`) is attached by it. */
       id?: string
     }
+
+/** An `idle_notification` from a teammate (`ChatPart` teammate `idle`). Every field is optional:
+ *  the notification names only what the teammate reported. */
+export interface ChatTeammateIdle {
+  reason?: 'available' | 'interrupted' | 'failed'
+  /** The teammate's last direct message, one line. */
+  summary?: string
+  failureReason?: string
+  taskId?: string
+  /** The teammate's report, markdown, capped. */
+  result?: string
+}
 
 /**
  * The change an `Edit` / `Write` tool call asked for (`ChatPart` tool `diff`). Edit's
@@ -3687,6 +3801,12 @@ export interface ChatMessage {
    * divider at each local day's first stamped message.
    */
   at?: number
+  /**
+   * This user message is a Claude subagent's TASK — its transcript's first user record, the prompt
+   * the parent wrote — so the panel can label it. Set only by a rich read of a subagent's own file
+   * (`ChatParseOptions.subagentFile`); absent everywhere else, the phone's read included.
+   */
+  task?: true
 }
 
 /** A `tool_result` whose `tool_use` was not in the same page (it lives in an OLDER one). */
@@ -3757,6 +3877,12 @@ export interface ChatTranscriptResult {
  */
 export type TranscriptPresence = 'present' | 'absent' | 'unknown'
 
+/** Which subagent of a session a chat read is for: a native Claude subagent's `agent_id`
+ *  (`isClaudeAgentId`), the key its card carries. */
+export interface ChatTranscriptSubagent {
+  agentId: string
+}
+
 export interface ChatApi {
   /**
    * Reads an agent session transcript as structured chat messages.
@@ -3773,6 +3899,13 @@ export interface ChatApi {
    * `shared/chat-page.ts`. Absent = the legacy read, byte for byte. Present = a result carrying
    * `olderCursor`, per-message `key`s, tool-part `id`s and `unmatchedResults`. An invalid
    * `before` rejects.
+   *
+   * `subagent` (optional, trailing) reads a Claude SUBAGENT's own transcript instead of the
+   * session's: the parent is resolved strictly by `sessionId` (never the cwd fallback, which would
+   * answer with another session) and the file read is the one beside it,
+   * `<parent without .jsonl>/subagents/agent-<agentId>.jsonl`, jailed to that directory. Only for `agentId` naming the claude harness (stated, not
+   * omitted) and only with a `page`; anything else answers not found. An `agentId` inside
+   * `subagent` that is not a plain token rejects. A remote (SSH) node is read on its host.
    */
   readTranscript(
     sessionId: string | undefined,
@@ -3780,7 +3913,8 @@ export interface ChatApi {
     accountId?: string,
     nodeId?: string,
     agentId?: string,
-    page?: ChatTranscriptPageRequest
+    page?: ChatTranscriptPageRequest,
+    subagent?: ChatTranscriptSubagent
   ): Promise<ChatTranscriptResult>
 
   /**
@@ -3906,7 +4040,8 @@ export interface CodexAccountsApi {
   identity(id: string, ctx?: AccountSshCtx): Promise<{ email: string | null } | null>
   /** Read a machine's system (`~/.codex`) account identity. No arg ⇒ this Mac. `{ projectId }` ⇒
    *  the connected SSH host behind that project; a host whose system identity cannot be resolved
-   *  resolves `null` (fail-closed — a remote machine panel never borrows this Mac's login). */
+   *  resolves `null` (fail-closed — a remote machine panel never borrows this Mac's login).
+   *  `{ email: null }` is an answer (signed out, or a login without an email); `null` is not one. */
   systemIdentity(ctx?: { projectId?: string }): Promise<{ email: string | null } | null>
   /** Remove a managed account: stop its daemon and delete its home. Refused while a switch
    *  reservation holds it or a concurrent removal is in flight (Property 10). With an SSH `ctx`,
@@ -4480,6 +4615,17 @@ export interface HostedSessionApi {
   onSharedChanged(listener: (p: { projectIds: string[] }) => void): () => void
 }
 
+/**
+ * What a SEAT's relay session hears from its host: a Team Access relay tab (desktop to desktop) has
+ * it (`NodeTerminalApi.seat`), nothing else does. There is no request in it — the host decides who
+ * is told (only peers it serves its whole workspace to), so there is nothing here to ask for.
+ */
+export interface SeatSessionApi {
+  /** The host's tab bar changed (it opened, closed, reopened or deleted a project). A bare nudge:
+   *  load the workspace again to see what a seat's tabs should now be. An older host never sends it. */
+  onTabsChanged(listener: () => void): () => void
+}
+
 /** A paired device as exposed to the renderer — the bearer token is never included. */
 export interface PairedDevice {
   id: string
@@ -4720,6 +4866,9 @@ export interface NodeTerminalApi {
   /** The hosted team verbs of THIS session's host — present only on a relay tab joined by a hosted
    *  team's join code; absent everywhere else (local, Server Edition, Team Access relay tabs). */
   hosted?: HostedSessionApi
+  /** What a seat hears from its host — present only on a Team Access relay tab (desktop to
+   *  desktop); absent everywhere else (local, Server Edition, a hosted team's relay tab). */
+  seat?: SeatSessionApi
   handoff: HandoffApi
   pairing: PairingApi
   presence: PresenceApi
@@ -4949,9 +5098,4 @@ export interface NodeTerminalApi {
     list(): Promise<import('./station-handover').StationHandoverRecord[]>
     onChanged(cb: (records: import('./station-handover').StationHandoverRecord[]) => void): () => void
   }
-  /** Live links (src/core/watch-link/service.ts): a read-only, expiring browser link to one terminal,
-   *  hosted by THIS machine. Owner-only (`watchLink:*` is host-only). Desktop: real. Server Edition:
-   *  the real bridge, whose create answers `unsupported` until that edition has a license layer.
-   *  Relay tab: an inert stub (a peer's terminals are not this machine's to publish). */
-  watchLink: import('./watch-link-types').WatchLinkApi
 }

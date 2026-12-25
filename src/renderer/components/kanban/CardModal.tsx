@@ -1,8 +1,8 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
+import { sshHostKey } from '@shared/ssh'
 import { createPortal } from 'react-dom'
 import { isTopDialog, nextDialogId, popDialog, pushDialog } from '../dialog-stack'
 import {
-  IconBroadcast,
   IconChat,
   IconClose,
   IconColor,
@@ -23,11 +23,9 @@ import { nodeIconDialog } from '../NodeIconPicker'
 import { applyIconChoice } from '../../lib/nodeIconChoice'
 import { normalizeNodeIcon, type NodeIcon } from '@shared/node-icon'
 import { ContextMeter } from '../ContextMeter'
+import { RemoteControlButton } from '../RemoteControlButton'
 import { isRemoteSessionNode } from '@shared/worktree'
 import { AccountChip, useAccountChip } from '../AccountChip'
-import { LiveLinkChip, projectSessionSource } from '../LiveLinkChip'
-import { useWatchLinks } from '../../state/watchLinks'
-import { liveLinkUnavailable } from '../../lib/liveLinkEntry'
 import { isBrowserRuntime } from '@renderer/bridge/runtime'
 import { IssueRefChip } from '../IssueRefChip'
 import { TeamProgressChip } from '../TeamProgressChip'
@@ -47,7 +45,7 @@ import {
   CARD_MODAL_MIN_W,
   CARD_MODAL_MIN_H
 } from '../../state/cardModalSize'
-import { useSession, useSessionStores } from '../../session/session'
+import { isRemoteProjectId, useSession, useSessionStores } from '../../session/session'
 // The same wake trigger the canvas node's SLEEPING/PAUSED chip and mount/visibility auto-wakes
 // use — NOT a bespoke resume path, so a click here gets the same WakeInputBuffer protection and
 // retries. Importing one function out of the canvas node module is safe: TerminalNode.tsx already
@@ -64,14 +62,15 @@ import { BoardLogPanel } from './BoardLogPanel'
 import type { MentionCandidate } from '../../lib/boardMentions'
 import { CardMetaBar } from './CardMetaBar'
 import { CardPullRequests } from './CardPullRequests'
+import { SubagentRows } from '../SubagentRows'
+import { showCanvas } from '../../state/viewMode'
 import { ModalTerminal } from './ModalTerminal'
 import { BrowserSurface } from '../../nodes/BrowserSurface'
 import { BrowserDrivingIndicator } from '../../nodes/BrowserDrivingChip'
 import { NoteMarkdown } from '../NoteMarkdown'
-import { inLiveChatDrawer } from '../../lib/liveChatPin'
 import { relativeTime } from '../../lib/relativeTime'
 import { TerminalMarkdownView } from '../../nodes/TerminalMarkdownView'
-import { canChat } from '@shared/agents/config'
+import { canChat, canRemoteControl } from '@shared/agents/config'
 import { transcriptSessionFor } from '../../lib/transcriptSession'
 import { effectiveAccountId } from '../../lib/accountChip'
 import { useSettings } from '../../state/settings'
@@ -81,6 +80,8 @@ import {
   type LocalFileTarget
 } from './LocalFilePreviewModal'
 import { ChatPanelFallback } from '../../nodes/ChatPanelFallback'
+import { chatQuoteButtonShowing } from '../../nodes/ChatQuoteButton'
+import { carryDraftToChat, carryDraftToTerminal } from '../../lib/chatDraftCarry'
 
 // Code-split exactly like the canvas node's: ChatPanel carries the markdown renderer, and the
 // card modal must not pull it onto the board's first paint.
@@ -92,8 +93,7 @@ interface CardModalProps {
    *  on the Omni board. Both boards mount the modal under THAT project's session
    *  (`ProjectSessionScope`: `sessionForProject(projectId)` + `OwningProjectContext`), so
    *  `useSession()` here and in the terminal, chat and file views below is the core the node runs
-   *  on — a team tab's relay session, never this desktop's local one. The LIVE chip (R57) and the
-   *  "Share live link" action (H4) still resolve through this id. */
+   *  on — a team tab's relay session, never this desktop's local one. */
   projectId: string
   /** Owning project, supplied by the board (not necessarily the active project in Omni). */
   projectName?: string
@@ -157,17 +157,6 @@ export function CardModal({ session, projectId, projectName, projectColor, colum
   // The header slot decides "icon or smiley" on the NORMALIZED value, the answer NodeIconView
   // itself gives — on the raw one, an invalid stored icon drew an empty, un-muted slot.
   const sessionIcon = normalizeNodeIcon(session.icon)
-  // Which machine this node runs on, for the live-link chip and action (R57, H4).
-  const liveLinkSource = projectSessionSource(projectId)
-  const activeLiveLinks = useWatchLinks((s) => s.links.length)
-  // The ONE availability rule every opener checks before the Pro gate. The modal paints ABOVE the
-  // canvas's notice strip, so the reason goes on the button (disabled + title) rather than into a
-  // notice nobody could see.
-  const liveLinkWhy = liveLinkUnavailable({
-    serverEdition: isBrowserRuntime(),
-    source: liveLinkSource,
-    activeLinks: activeLiveLinks
-  })
   const idRef = useRef<string>()
   if (!idRef.current) idRef.current = nextDialogId()
   const id = idRef.current
@@ -196,7 +185,12 @@ export function CardModal({ session, projectId, projectName, projectColor, colum
   // hides the node, carries it here so the session's name is never two views away.
   const sessionName = agentStatusStore((st) => st.byId[session.id]?.session)
   const portsRemote = useProjects((s) => !!(portsProjectId && s.getProject(portsProjectId)?.ssh))
-  const accountChip = useAccountChip(session.spawn.accountId, observedAccount, agentStatusStore)
+  const accountChip = useAccountChip(
+    session.spawn.accountId,
+    observedAccount,
+    agentStatusStore,
+    session.spawn.ssh ? sshHostKey(session.spawn.ssh) : undefined
+  )
   const [naming, setNaming] = useState(false)
   // The board funnel's progress for this node (`onAiName`), shared with the card menu's row.
   const funnelNaming = useSessionNaming((st) => !!st.byId[session.id])
@@ -235,10 +229,8 @@ export function CardModal({ session, projectId, projectName, projectColor, colum
   useEffect(() => {
     setMdFor(initialView === 'md' ? session.id : null)
   }, [session.id, initialView])
-  const toggleMd = useCallback(() => {
-    setMdFor((cur) => (cur === session.id ? null : session.id))
-    setSearchOpen(false) // the FindBar searches the xterm the view now covers
-  }, [session.id])
+  // `toggleMd` (the user's own flip) carries a half-typed draft across, as on the canvas node
+  // (lib/chatDraftCarry.ts); it is declared below, once `useChat` is known.
   // Same decision the node makes (TerminalNode: `showChat` / `useChat`): the CREATED agent picks
   // the reader, ChatPanel only once the session id is known, else the output view.
   const createdAgent = session.agentId ?? session.spawn.agentId
@@ -252,6 +244,34 @@ export function CardModal({ session, projectId, projectName, projectColor, colum
     cwd: session.spawn.cwd
   })
   const useChat = mdOpen && !!createdAgent && canChat(createdAgent) && !!transcript.sessionId
+  // Whether the ⌘M face is the chat panel, asked before it is open (the carry into the composer).
+  const chatFace = !!createdAgent && canChat(createdAgent) && !!transcript.sessionId
+  // Same gate as the node header: Claude only, and not on a relay tab (no local transcript tail).
+  const remoteControlShown = !!createdAgent && canRemoteControl(createdAgent) && coreSource !== 'relay'
+  const chatFaceRef = useRef(chatFace)
+  chatFaceRef.current = chatFace
+  const mdOpenRef = useRef(mdOpen)
+  mdOpenRef.current = mdOpen
+  const carryingRef = useRef(false)
+  const toggleMd = useCallback(() => {
+    if (carryingRef.current) return
+    setSearchOpen(false) // the FindBar searches the xterm the view now covers
+    if (!mdOpenRef.current) {
+      setMdFor(session.id)
+      if (chatFaceRef.current) void carryDraftToChat(api.pty, session.id, createdAgent)
+      return
+    }
+    if (!chatFaceRef.current) {
+      setMdFor(null)
+      return
+    }
+    // While the draft is typed into the terminal, a second press would type it again.
+    carryingRef.current = true
+    void carryDraftToTerminal(api.pty, session.id, createdAgent).finally(() => {
+      carryingRef.current = false
+      setMdFor((cur) => (cur === session.id ? null : cur))
+    })
+  }, [api.pty, session.id, createdAgent])
   const captureFull = useCallback((nodeId: string) => api.pty.capture(nodeId, true), [api])
   const mdChip = chipFor('node.toggleMarkdown')
   // The chord (main-intercepted on desktop, bridged in the browser) toggles THIS view while the
@@ -394,10 +414,9 @@ export function CardModal({ session, projectId, projectName, projectColor, colum
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || !isTopDialog(id)) return
-      // An Escape typed in the Live chat drawer is the drawer's, never this modal's: docked over the
-      // modal (raised), the drawer is not a dialog, so this modal is still the top one. Not consumed —
-      // the drawer's own rule decides (unpinned: close the drawer; pinned: nothing).
-      if (inLiveChatDrawer(e.target) || inLiveChatDrawer(document.activeElement)) return
+      // The ⌘M thread's "Add to chat" button owns Esc while it shows (it hides itself). It listens
+      // on the window capture phase too, so whichever runs first, this one must not close the modal.
+      if (chatQuoteButtonShowing()) return
       // The header Color swatches own Esc first: close the menu, not the whole modal. (The menu is
       // not a dialog-stack entry, so this modal still reads as the top dialog while it is open.)
       if (colorMenuOpenRef.current) {
@@ -552,7 +571,6 @@ export function CardModal({ session, projectId, projectName, projectColor, colum
             </span>
           )}
           {isTerminal && <AccountChip chip={accountChip} />}
-          {isTerminal && <LiveLinkChip nodeId={session.id} source={liveLinkSource} className="kanban-modal__live" />}
           {/* The driving chip, so a user watching a browser card THROUGH the modal is not
               driving-blind. The lease is keyed by node id (not by webview object), so this shows
               when the node is being driven even though the drive lands on the CANVAS webview, not
@@ -613,6 +631,15 @@ export function CardModal({ session, projectId, projectName, projectColor, colum
             <>
               {/* Same context-window pill + popover as the node header (null until usage data). */}
               <ContextMeter sessionId={transcript.sessionId ?? null} fromLaunchId={transcript.fallback} nodeId={session.id} remote={isRemoteSessionNode(session.spawn)} agentId={session.agentId ?? session.spawn.agentId ?? observedAgentId} />
+              {remoteControlShown && (
+                <RemoteControlButton
+                  className="kanban-modal__action kanban-modal__remote-control"
+                  nodeId={session.id}
+                  sessionId={transcript.sessionId}
+                  readState={() => agentStatusStore.getState().byId[session.id]?.state}
+                  pty={api.pty}
+                />
+              )}
               <button
                 className="kanban-modal__action"
                 title={commandTooltip(mdOpen ? 'Back to the live terminal' : 'Markdown / chat view', 'node.toggleMarkdown')}
@@ -648,26 +675,6 @@ export function CardModal({ session, projectId, projectName, projectColor, colum
                 onClick={nameWithAi}
               >
                 {naming || funnelNaming ? '…' : '✦'}
-              </button>
-              {/* Share a live link to this terminal — the canvas node menu's row, as a header action.
-                  The canvas opens the dialog (`nodeterm:live-link`) after re-checking availability
-                  and the Pro gate; the event names the card's PROJECT so a node of an Omni lane is
-                  judged by its own session, not the active tab's. */}
-              <button
-                className="kanban-modal__action"
-                data-action="live-link"
-                title={liveLinkWhy ?? 'Share live link'}
-                aria-label="Share live link"
-                disabled={!!liveLinkWhy}
-                onClick={() =>
-                  window.dispatchEvent(
-                    new CustomEvent('nodeterm:live-link', {
-                      detail: { nodeId: session.id, title: session.title, projectId }
-                    })
-                  )
-                }
-              >
-                <IconBroadcast />
               </button>
               {hasSessionRows && (
                 <button
@@ -753,6 +760,20 @@ export function CardModal({ session, projectId, projectName, projectColor, colum
           />
         )}
         <CardMetaBar nodeId={session.id} board={board} onChange={onChangeBoard} />
+        {isTerminal && !isRemoteProjectId(projectId) && (
+          // The node's subagents (nothing while it has none). Their conversations are read on the
+          // canvas, in their own cards — never a second time in here: a row closes the modal,
+          // leaves the board for THIS card's project's canvas, and asks the canvas to open it.
+          // Not on a relay / team tab's card: its subagents are the host's, not the local store's.
+          <SubagentRows
+            parentNodeId={session.id}
+            variant="list"
+            onBeforeOpen={() => {
+              onClose()
+              showCanvas(projectId)
+            }}
+          />
+        )}
         <CardPullRequests session={session} board={board} onChangeBoard={onChangeBoard} />
         <div className="kanban-modal__body">
           {/* Body is a flex row: the card's own pane (2/3) + the board-log panel (1/3, all kinds). */}
@@ -838,6 +859,7 @@ export function CardModal({ session, projectId, projectName, projectColor, colum
                           <ChatPanel
                             key={session.id}
                             nodeId={session.id}
+                            terminalFontSize={session.spawn.terminalFontSize}
                             sessionId={transcript.sessionId}
                             sessionFallback={transcript.fallback}
                             cwd={session.spawn.cwd}
@@ -871,6 +893,7 @@ export function CardModal({ session, projectId, projectName, projectColor, colum
                         <TerminalMarkdownView
                           key={session.id}
                           nodeId={session.id}
+                          terminalFontSize={session.spawn.terminalFontSize}
                           capture={captureFull}
                           hint={mdChip ? `${mdChip} to exit` : 'Exit'}
                         />

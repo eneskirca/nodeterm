@@ -218,12 +218,22 @@
    untouched. `styles.animation-gate.test.ts` scans xyflow's sheet too, and fails if an upgrade adds
    an infinite animation under a selector not listed here.
 
-   This covers idle and covered only. A FOCUSED window still pays the full per-edge cost for as
-   long as an edge works; a cheaper working-edge style is a separate design call, and the driven
-   rope keeps flowing while focused by decision (see CLAUDE.md § Idle energy). */
+   That covers idle and covered. A FOCUSED window is the rule below. */
 .react-flow__edge.animated path,
 .react-flow__connection .animated {
   animation-play-state: var(--nt-anim-state);
+}
+
+/* Working edges flow for ~4 s (8 × xyflow's 0.5 s), then hold the dash (issue #1454). A focused
+   window has no gate, and a working subagent or loop edge — or the driven-browser rope — kept the
+   frame loop open by itself for as long as its work ran (measured in the issue: four edges, two
+   sidebar checks and four subagent dots held a focused window at 120 frames/s, renderer 108 % and
+   GPU 38 %; 64 % / 3 % with them stopped). Only the FLOW is bounded: xyflow's `stroke-dasharray`
+   stays, so dashed still means working and solid means done, and the driven rope keeps its clay
+   colour and weight. An edge that turns `animated` again flows again. Same selector as xyflow's rule,
+   later in order, so this longhand wins. The connection line a person is dragging keeps flowing. */
+.react-flow__edge.animated path {
+  animation-iteration-count: 8;
 }
 
 /* ---- Light appearance ----------------------------------------------------------------------
@@ -1856,9 +1866,17 @@ body,
 
    A SEPARATE attribute from `data-nt-window` on purpose: the two facts are independent (a board on
    a focused window, an unfocused window with no board), and one attribute with two writers is a
-   race over who clears it. Scoped to the canvas and nothing else — the controls cluster and the
-   pills sit ABOVE the board (z 26) and are genuinely on screen, so they keep animating. */
+   race over who clears it. Scoped to what the board hides and nothing else — the controls cluster
+   and the pills sit ABOVE the board (z 26) and are genuinely on screen, so they keep animating.
+   The sessions sidebar (z 12) is BELOW it: pinned, it stays mounted and laid out under the opaque
+   board, and its working spinners and unread pulses kept the frame loop open there (measured:
+   GPU 4.5 % + renderer 5.7 % with 20 working agents, ~0 % paused). Nothing raises it over a board,
+   so whenever the attribute is set it is out of sight. */
 :root[data-nt-canvas='covered'] .react-flow {
+  --nt-anim-state: paused;
+}
+
+:root[data-nt-canvas='covered'] .sessions-sidebar {
   --nt-anim-state: paused;
 }
 
@@ -2509,12 +2527,12 @@ body,
 .term-node__mic,
 .term-node__search,
 .term-node__refresh,
+.term-node__remote-control,
 .term-node__external,
 .term-node__maximize,
 .term-node__close,
 .term-node__move-worktree,
 .term-node__hide-fanout,
-.term-node__share,
 .term-node__tidy-fanout {
   display: inline-flex;
   align-items: center;
@@ -2540,11 +2558,11 @@ body,
 .term-node__mic:hover,
 .term-node__search:hover,
 .term-node__refresh:hover,
+.term-node__remote-control:hover:not(:disabled),
 .term-node__external:hover,
 .term-node__maximize:hover,
 .term-node__move-worktree:hover,
 .term-node__hide-fanout:hover,
-.term-node__share:hover:not(:disabled),
 .term-node__tidy-fanout:hover {
   background: rgba(var(--tint-rgb), 0.1);
   color: var(--text);
@@ -2556,8 +2574,7 @@ body,
   color: var(--danger);
 }
 
-.term-node__ai:disabled,
-.term-node__share:disabled {
+.term-node__ai:disabled {
   opacity: 0.6;
   cursor: default;
 }
@@ -2574,6 +2591,16 @@ body,
 
 
 
+
+/* Claude Remote Control: green while the session is reachable from another device. */
+.term-node__remote-control[aria-pressed='true'],
+.kanban-modal__remote-control[aria-pressed='true'] {
+  color: var(--success);
+}
+.term-node__remote-control:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
 
 .term-node__hide-fanout[aria-pressed='true'] {
   color: var(--accent-text);
@@ -2762,6 +2789,61 @@ body,
 .term-copy-pill--hint {
   color: var(--text);
   border-color: var(--border);
+}
+
+/* "Add to chat" for a moment after a copy (terminal/QuotePill.tsx), on both terminal surfaces. The
+   copy receipt's corner and chrome, but a BUTTON: `pointer-events: auto`, z 7 so the hover guard
+   (z 2) and the link downloads strip (z 6) do not take its click. Opaque `--panel` in every look,
+   Liquid Glass included (it is in neither glass list, so it gets no blur, and nothing translucent
+   may float over text without one). `--raised` clears the receipt's slot (8px + its 23px + a gap)
+   for a terminal whose receipt is on, for the whole offer: the pill never moves under the pointer. */
+.term-quote-pill {
+  position: absolute;
+  right: 10px;
+  bottom: 8px;
+  z-index: 7;
+  pointer-events: auto;
+  display: flex;
+  align-items: stretch;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  border-radius: 7px;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+  user-select: none;
+  -webkit-user-select: none;
+  animation: nt-copy-pill-in 120ms ease-out;
+}
+.term-quote-pill--raised {
+  bottom: 36px;
+}
+.term-quote-pill button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  margin: 0;
+  cursor: pointer;
+}
+.term-quote-pill .term-quote-pill__add {
+  padding: 5px 4px 5px 9px;
+}
+.term-quote-pill .term-quote-pill__dismiss {
+  padding: 5px 8px 5px 5px;
+  color: var(--muted);
+}
+.term-quote-pill .term-quote-pill__add:hover,
+.term-quote-pill .term-quote-pill__dismiss:hover {
+  color: var(--text-strong);
+}
+.term-quote-pill button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 6px;
 }
 
 /* Hovering a terminal link names what a click opens — the resolved path + the gestures
@@ -3384,7 +3466,7 @@ body,
   display: flex;
   flex-direction: column;
 }
-/* The Live chat drawer's "N new messages ↓" pill (.live-chat__more): same position and shape. */
+/* The "N new messages ↓" pill. */
 .term-chat__thread .confirm__btn.term-chat__to-latest {
   position: absolute;
   bottom: 8px;
@@ -3630,6 +3712,40 @@ body,
   background: var(--bg);
   border-color: rgba(var(--tint-rgb), 0.3);
 }
+/* "Add to chat" beside a selection in the thread (nodes/ChatQuoteButton.tsx). The copy pill's chrome
+   (.term-copy-pill), but a button: it takes the click. Portaled to <body> and placed `fixed` from the
+   selection's client rect, so the canvas zoom never applies to it. An opaque `--panel` surface in
+   every look, Liquid Glass included: it is in neither glass list, so it gets no blur, and nothing
+   translucent may float over text without one. z 62: above the card modal (55), below the
+   confirmation and palette dialogs (70+). */
+.chat-quote-btn {
+  position: fixed;
+  z-index: 62;
+  pointer-events: auto;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  padding: 5px 9px;
+  border-radius: 7px;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  animation: nt-copy-pill-in 120ms ease-out;
+}
+.chat-quote-btn:hover {
+  color: var(--text-strong);
+  border-color: rgba(var(--tint-rgb), 0.3);
+}
+.chat-quote-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
 .term-chat__text a {
   color: var(--accent);
   text-decoration: underline;
@@ -3687,6 +3803,82 @@ body,
   font-family: ui-monospace, monospace;
   font-size: 11px;
   opacity: 0.85;
+}
+/* An interrupted turn (an `interrupt` part): Claude's own TUI line, quiet and hanging off what came
+   before it, never a user bubble. */
+.term-chat__interrupt {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin-top: -2px;
+  padding-left: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.term-chat__interrupt-hook {
+  font-family: ui-monospace, monospace;
+}
+/* A `!` shell command the user ran (nodes/ChatShellCommand.tsx), as Claude Code's TUI draws it: the
+   command after a pink `!`, and under it, behind a `⎿`, its output's first line. Opened, the first
+   line gives way to the whole output. No chip: it is the user's own line, not an agent tool call. */
+.term-chat__shell {
+  margin: 4px 0;
+  font-size: 12px;
+}
+.term-chat__shell summary {
+  display: block;
+  cursor: pointer;
+  list-style: none;
+}
+.term-chat__shell summary::-webkit-details-marker {
+  display: none;
+}
+.term-chat__shell-line,
+.term-chat__shell-out {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-family: ui-monospace, monospace;
+}
+.term-chat__shell-bang {
+  flex: 0 0 auto;
+  font-weight: 600;
+  color: var(--sys-pink);
+}
+.term-chat__shell-cmd {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-strong);
+}
+.term-chat__shell-out {
+  padding-left: 12px;
+  color: var(--muted);
+}
+.term-chat__shell-hook {
+  flex: 0 0 auto;
+}
+.term-chat__shell-first .term-chat__shell-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* More than one line: say there is more, the way a cut-off line would. */
+.term-chat__shell-first--more .term-chat__shell-text::after {
+  content: ' …';
+}
+.term-chat__shell[open] .term-chat__shell-first {
+  display: none;
+}
+.term-chat__shell pre.term-chat__shell-text {
+  margin: 0;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
 }
 /* An Edit / Write call (nodes/ChatToolDiff.tsx): the chip's summary ends in the `+N −M` counts, and
    it opens to the line diff. The block is a one-column grid sized to its widest line (at least the
@@ -3831,6 +4023,25 @@ body,
 .term-chat__tool-card .term-chat__tool-result {
   padding-top: 6px;
   border-top: 1px solid rgba(var(--tint-rgb), 0.1);
+}
+/* A subagent's TASK (ChatMessage.task): the prompt its parent wrote, heading the thread. Not the
+   person's words, so not a user bubble: the plan card's look, labelled "Task". */
+.term-chat__task {
+  align-self: stretch;
+  padding: 10px 12px;
+  background: rgba(var(--tint-rgb), 0.04);
+  border: 1px solid rgba(var(--tint-rgb), 0.08);
+  border-left: 2px solid var(--accent);
+  border-radius: 8px;
+  color: var(--text);
+}
+.term-chat__task-title {
+  margin-bottom: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--accent);
 }
 /* Answer controls under a held Plan / Question card (nodes/ChatAnswerControls.tsx). Plain rows in
    the card's own flow: no fill of their own, so they read the same on every appearance. */
@@ -3997,14 +4208,16 @@ body,
   border-top: 1px solid rgba(var(--tint-rgb), 0.08);
 }
 /* The composer's `/` and `@` completion menu (ChatComposer), floating ABOVE the composer box. A solid
-   token, not a glass fill: it sits inside a glass node, which is a backdrop root (Liquid Glass). */
+   token, not a glass fill: it sits inside a glass node, which is a backdrop root (Liquid Glass).
+   `--chat-complete-max` is set by the composer to the room above it (lib/chatComposerHeight.ts
+   `completeMenuMax`), so a tall composer in a short panel cannot push the menu under the header. */
 .term-chat__complete {
   position: absolute;
   left: 8px;
   right: 8px;
   bottom: calc(100% - 4px);
   z-index: 8;
-  max-height: 240px;
+  max-height: min(240px, var(--chat-complete-max, 240px));
   overflow-y: auto;
   padding: 4px;
   background: var(--panel);
@@ -4052,6 +4265,7 @@ body,
    compact toolbar under it — "+" attach on the left; model label, muted effort label and the mic
    on the right. The focus ring belongs to the BOX, so the textarea itself draws no border. */
 .term-chat__composer {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -4064,9 +4278,79 @@ body,
 .term-chat__composer:focus-within {
   border-color: var(--accent);
 }
+/* The grip on the composer box's top edge: drag it up or down to set the message box's height,
+   double-click to let it grow with the draft again (ChatComposer, lib/chatComposerHeight.ts). The
+   hit area straddles the border; the visible pill shows while the pointer is over the box. */
+.term-chat__composer-grip {
+  position: absolute;
+  top: -6px;
+  left: 24px;
+  right: 24px;
+  height: 12px;
+  z-index: 1;
+  cursor: ns-resize;
+  touch-action: none;
+}
+.term-chat__composer-grip::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  left: 50%;
+  width: 36px;
+  height: 4px;
+  margin-left: -18px;
+  border-radius: 2px;
+  background: rgba(var(--tint-rgb), 0.35);
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.term-chat__composer:hover .term-chat__composer-grip::after,
+.term-chat__composer-grip:focus-visible::after {
+  opacity: 1;
+}
+.term-chat__composer-grip:hover::after {
+  background: var(--accent);
+}
+.term-chat__composer-grip:focus-visible {
+  outline: none;
+}
+.term-chat__composer-grip:focus-visible::after {
+  background: var(--accent);
+}
 .term-chat__composer--drop {
   border-color: var(--accent);
   border-style: dashed;
+}
+/* Shell mode (lib/chatShellMode.ts): a draft starting with `!` is drawn as Claude Code's TUI draws
+   it — the `!` beside the text instead of in it, the box's border in the TUI's shell-mode pink, and
+   its "! for shell mode" hint under the box. The textarea and its highlight layer share one row with
+   the mark, so their own layout is unchanged. */
+.term-chat__composer-row {
+  display: flex;
+  align-items: flex-start;
+  min-width: 0;
+}
+.term-chat__composer-row > .term-chat__composer-field {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.term-chat__shell-mark {
+  flex: 0 0 auto;
+  padding: 4px 0 4px 6px;
+  font-family: var(--md-code-font-family, ui-monospace, monospace);
+  font-size: var(--md-font-size);
+  font-weight: 600;
+  line-height: normal;
+  color: var(--sys-pink);
+}
+.term-chat__composer--shell,
+.term-chat__composer--shell:focus-within {
+  border-color: var(--sys-pink);
+}
+.term-chat__shell-hint {
+  padding: 3px 8px 0;
+  font-size: 11px;
+  color: var(--sys-pink);
 }
 /* A text field in the ⌘M view: the plan "Revise…" textarea and the question "Other" input
    (ChatAnswerControls) — a visible, bordered field with an accent border on focus. */
@@ -4105,6 +4389,38 @@ body,
 }
 .term-chat__composer-input:focus {
   outline: none;
+}
+/* The command highlight (lib/chatComposerHighlight.ts): while the draft holds a known `/command`, the
+   textarea's text goes transparent (its caret, selection and input stay) and a layer behind it draws
+   the same text, with the command in the accent color, as Claude Code's TUI colors it. The layer must
+   lay text out exactly like the textarea: same box, font, padding and wrapping, and nothing that
+   changes a glyph's width (no bold, no padding on the command). */
+.term-chat__composer-field {
+  position: relative;
+}
+.term-chat__composer-highlight {
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  padding: 4px 6px;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  font-family: var(--md-font-family);
+  font-size: var(--md-font-size);
+  line-height: normal;
+  color: var(--text-strong);
+  pointer-events: none;
+}
+.term-chat__composer-command {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-radius: 3px;
+}
+.term-chat__composer-input--over {
+  position: relative;
+  color: transparent;
+  caret-color: var(--text-strong);
 }
 .term-chat__composer-input:disabled {
   opacity: 0.5;
@@ -4171,6 +4487,14 @@ body,
   color: var(--text);
 }
 .term-chat__effort {
+  color: var(--muted);
+}
+/* Why a terminal draft stayed in the terminal on the last ⌘M flip (lib/chatDraftCarry.ts): its own
+   row under the text box, wrapping, since the reason is a sentence. */
+.term-chat__carry-note {
+  padding: 0 6px 2px;
+  font-size: 11px;
+  line-height: 1.35;
   color: var(--muted);
 }
 .term-chat__attach-note {
@@ -4255,6 +4579,87 @@ body,
 }
 .term-chat__thinking > .term-chat__text {
   margin-top: 4px;
+}
+/* A teammate's message to the lead (nodes/ChatTeammate.tsx), drawn as Claude Code's TUI draws it: a
+   quiet line on the assistant side, never a bubble. An idle notification is "✓ Teammate @x finished"
+   with a one-line preview of its report; a plain message is "› Message from @x". Both open to the
+   full text. The sender's TUI color is a dot, not the name's color (yellow text is unreadable on the
+   light theme). */
+.term-chat__teammate {
+  margin: 4px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.term-chat__teammate > summary,
+.term-chat__teammate--line {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  min-width: 0;
+}
+.term-chat__teammate > summary {
+  cursor: pointer;
+  list-style: none;
+}
+.term-chat__teammate > summary::-webkit-details-marker {
+  display: none;
+}
+.term-chat__teammate-pointer {
+  flex: 0 0 auto;
+}
+/* The status text keeps its width and ends in an ellipsis only when the row itself is too narrow;
+   the preview (basis 0) takes what is left. */
+.term-chat__teammate-head {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.term-chat__teammate-from {
+  font-weight: 600;
+  color: var(--text);
+}
+.term-chat__teammate-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 4px;
+  border-radius: 50%;
+  vertical-align: 1px;
+}
+.term-chat__teammate-icon {
+  flex: 0 0 auto;
+}
+.term-chat__teammate-icon--available {
+  color: var(--state-success);
+}
+.term-chat__teammate-icon--interrupted {
+  color: var(--state-warning);
+}
+.term-chat__teammate-icon--failed {
+  color: var(--state-error);
+}
+/* The one-line preview (a plain message's summary, or the first line of an idle report): shrinks
+   first and ends in an ellipsis. The report's preview goes once the row is open, since the full
+   report is right under it; a summary is a title and stays. */
+.term-chat__teammate-preview {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.8;
+}
+.term-chat__teammate[open] > summary .term-chat__teammate-preview--result {
+  display: none;
+}
+.term-chat__teammate-body {
+  margin: 4px 0 0 14px;
+  color: var(--text);
+}
+.term-chat__teammate-summary {
+  color: var(--muted);
 }
 /* An image the user attached to a prompt (ChatImage): a height-capped thumbnail in the bubble; a click
    drops the cap to show it at full size, still never wider than the bubble. */
@@ -8421,8 +8826,11 @@ button.group-node__setup:disabled {
   background: #d97757;
 }
 
+/* Bounded like every status indicator (issue #1454): looping, these dots held a FOCUSED window's
+   frame loop open for as long as a subagent worked. The card already says "working" in text with
+   a running timer; four pulses mark the change. nt-pulse ends at the dot's own look. */
 .subagent-node.working .subagent-node__dot {
-  animation: nt-pulse 1.1s ease-in-out infinite;
+  animation: nt-pulse 1.1s ease-in-out 4;
   animation-play-state: var(--nt-anim-state);
 }
 
@@ -8484,6 +8892,54 @@ button.group-node__setup:disabled {
   color: var(--muted);
 }
 
+/* An open Claude subagent card is its conversation (nodes/SubagentNode.tsx): the ⌘M panel in the
+   card's own flow (not laid over a terminal, as on a terminal node), filling what the header leaves,
+   then the report once the subagent finished. The panel root is `nodrag nowheel`, so a drag in the
+   thread selects text and the wheel scrolls it instead of the canvas. */
+.subagent-node--chat .term-chat {
+  position: relative;
+  inset: auto;
+  z-index: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+/* The report scrolls inside itself (its text), so the stats line under it stays in view: it is the
+   strip a finished card is dragged by. */
+.subagent-node__report {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 40%;
+  display: flex;
+  flex-direction: column;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.subagent-node__report-text {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow: auto;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+}
+.subagent-node__drag {
+  flex: none;
+  cursor: grab;
+}
+.subagent-node__drag:active {
+  cursor: grabbing;
+}
+
 /* ---- Loop (ephemeral, hook-driven) node ---- */
 .loop-node {
   width: 100%;
@@ -8537,8 +8993,9 @@ button.group-node__setup:disabled {
   background: var(--state-automation);
 }
 
+/* Bounded for the same reason as the subagent dot above (issue #1454). */
 .loop-node.working .loop-node__dot {
-  animation: nt-pulse 1.1s ease-in-out infinite;
+  animation: nt-pulse 1.1s ease-in-out 4;
   animation-play-state: var(--nt-anim-state);
 }
 
@@ -9585,6 +10042,11 @@ button.group-node__setup:disabled {
   font-size: 11px;
   color: rgba(var(--tint-rgb), 0.5);
 }
+.sessmem-panel__foot-end {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
 .sessmem-panel__refresh {
   display: inline-flex;
   align-items: center;
@@ -9964,7 +10426,9 @@ button.group-node__setup:disabled {
 .ss-dot--done { background: var(--success); }
 .ss-check { color: var(--success); margin-top: 2px; flex: 0 0 auto; line-height: 0; }
 /* Unread: the same check, accent-blue and pulsing until the user visits the node. */
-.ss-check--unread { color: var(--state-unread); animation: nt-pulse 1.1s ease-in-out infinite; animation-play-state: var(--nt-anim-state); }
+/* Bounded like the node's own unread glow (issue #1454): a row stays unread until someone looks,
+   so a looping check held a focused window's frame loop open indefinitely. The check stays. */
+.ss-check--unread { color: var(--state-unread); animation: nt-pulse 1.1s ease-in-out 4; animation-play-state: var(--nt-anim-state); }
 .ss-check svg { width: 13px; height: 13px; }
 /* attention renders as a red bell (ss-bell) — "it's ringing for you". Gentle pulse,
    same cadence as the header badge dot. */
@@ -10369,6 +10833,68 @@ button.group-node__setup:disabled {
 /* Reorder: insertion line above the row the dragged session will land before */
 .ss-rowdrop { position: relative; }
 .ss-rowdrop.is-drop-before::before { content: ''; position: absolute; top: -1px; left: 6px; right: 6px; height: 2px; border-radius: 1px; background: var(--accent); pointer-events: none; }
+
+/* A session's subagents (components/SubagentRows.tsx): one row per card the canvas draws for the
+   node, indented under its session row. Absent for a node with none, so a session row keeps its
+   height. The same row, under a heading, is the kanban card modal's list (`.card-subagents`). */
+.ss-subagents { display: flex; flex-direction: column; gap: 1px; margin: 0 0 4px 24px; }
+/* A LONG list (more than `SIDEBAR_FOLD_ABOVE` rows, issue #1479): a summary row that folds it, and
+   the rows in a list capped at ~6.5 rows with its own scroll, so one orchestrator's fan-out cannot
+   push every other session out of the sidebar. Six rows fit whole (the shortest long list does not
+   scroll); from seven on, the half row says there is more. No
+   `overscroll-behavior` here, unlike the card modal's list: at either end the wheel must carry on
+   into the sidebar, or the pointer resting on this list would trap the sidebar's own scroll. */
+.ss-subagents__header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  padding: 2px 8px 2px 5px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+}
+.ss-subagents__header:hover { background: rgba(var(--tint-rgb), 0.08); color: var(--text); }
+.ss-subagents__chevron { flex: 0 0 auto; line-height: 0; }
+.ss-subagents__chevron svg { width: 11px; height: 11px; }
+.ss-subagents__count { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ss-subagents__working { color: var(--agent-working); font-weight: 600; }
+.ss-subagents__list { display: flex; flex-direction: column; gap: 1px; max-height: 139px; overflow-y: auto; }
+.subagent-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 2px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+}
+.subagent-row:hover { background: rgba(var(--tint-rgb), 0.08); color: var(--text); }
+/* Working is a STATIC dot: a subagent runs for minutes, and a looping mark would keep a focused
+   window at display rate for all of them (issue #1454). */
+.subagent-row__working { flex: 0 0 auto; width: 7px; height: 7px; margin: 0 2px; border-radius: 50%; background: var(--agent-working); }
+.subagent-row__done { flex: 0 0 auto; color: var(--success); line-height: 0; }
+.subagent-row__done svg { width: 11px; height: 11px; }
+.subagent-row__type { flex: 0 1 auto; max-width: 45%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-weight: 600; }
+.subagent-row__sep { flex: 0 0 auto; }
+.subagent-row__label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.subagent-row__state { flex: 0 0 auto; margin-left: auto; font-size: 10px; font-weight: 700; letter-spacing: 0.04em; color: var(--muted); }
+.subagent-row--working .subagent-row__state { color: var(--agent-working); }
 /* Project reorder: vertical insertion line before the tab / horizontal line above the
    sidebar project header the dragged project will land before */
 /* The insertion line, drawn INSIDE the tab it lands in front of. Two things it must not do:
@@ -11857,8 +12383,84 @@ button.group-node__setup:disabled {
   gap: 8px;
   min-width: 0;
 }
-.kanban-card__row > .kanban-card__nodedot {
+/* The session card's top row: what gives way, and what never does (issue #1493).
+
+   The row used to be ONE line of items that could not shrink — `#N`, the team ring, the subagent
+   chip, QUEUED, the ports chip, then the status badge, last. Only the title could shrink, and once
+   it reached zero the chips ran past the card's edge and took the badge with them: a coordinator
+   with a subagent and two ports showed `RUN`, or nothing, and a session waiting for its user said
+   so nowhere (measured at the 288px column: title 0px wide, the badge 104px past the edge).
+
+   Now the row is `[main][kind][badge][unread]`. The badge and the unread dot are the row's own
+   children and never shrink, so they hold the top right corner at their full width. `main` takes
+   what is left and WRAPS: the title keeps at least 96px, and the chip cluster sits beside it while
+   it fits and drops to the next line when it does not — what the labels row and the pull-request
+   row below already do. A card whose chips fit beside its title keeps its one line, with the chip
+   and the badge where they were (measured: same pixels; the title gains the 6px the chip's margin
+   took).
+
+   The dropped cluster is not held to `main`'s width. It starts at the card's left edge and may run
+   on UNDER the badge, up to the row's own width (`100cqw`; the row is the size container), because
+   that strip is empty: the badge is one line high and the cluster starts below the title's first
+   line. Without it the chips wrapped a second and a third time beside 60–90px of empty card.
+
+   Last resorts, so that no string can clip the badge: a chip wider than the whole row is
+   ellipsised (its `title` still says it), and a badge too wide to leave `main` its 136px (the dot,
+   an icon and the title's floor) takes the next line whole, right-aligned, wrapping its own text
+   if it is wider than the card. */
+.kanban-card--session > .kanban-card__row {
+  flex-wrap: wrap;
+  container-type: inline-size;
+}
+.kanban-card__main {
+  flex: 1 1 0;
+  min-width: min(100%, 136px);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 4px 8px;
+}
+.kanban-card__main > .kanban-card__title {
+  flex: 1 1 96px;
+}
+.kanban-card__main > .kanban-card__nodedot {
   margin-top: 5px; /* optically centers the dot on the first title line */
+}
+.kanban-card__chips {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 100%; /* where container units are unknown: the cluster wraps inside `main` */
+  max-width: 100cqw;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+/* A terminal card with no chip: no empty item to take a gap from the title. */
+.kanban-card__chips:empty {
+  display: none;
+}
+.kanban-card__chips > * {
+  min-width: 0;
+  max-width: 100%;
+}
+/* The chips bring a left margin for the canvas node header, where each follows the title on one
+   line; in the cluster the gap spaces them, and a margin would indent every wrapped line. */
+.kanban-card__chips :is(.issue-ref-chip, .team-progress, .kanban-subagent-chip, .ports-chip, .term-node__status) {
+  margin-left: 0;
+}
+.kanban-card__chips :is(.kanban-subagent-chip, .ports-chip, .issue-ref-chip) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kanban-card__row > :is(.kanban-badge, .kanban-card__kind, .kanban-card__unread) {
+  flex: 0 0 auto;
+}
+.kanban-card__row > .kanban-badge {
+  max-width: 100%;
+  margin-left: auto;
+  overflow-wrap: anywhere;
 }
 .kanban-card__detail {
   display: flex;
@@ -12129,6 +12731,86 @@ button.pull-checks__name {
   color: rgba(var(--tint-rgb), 0.65);
   font-size: 11px;
 }
+/* The card modal's subagent list — the same rows as the sidebar's, laid out like the pull
+   requests strip below it.
+
+   It must never cost the terminal its height (issue #1479): one row per subagent, uncapped, left
+   the modal's body 0px tall after thirty calls. Two things hold that, and they work as a pair with
+   `.kanban-modal__body`'s `flex: 1 1 200px`:
+   - the list is capped and scrolls on its own (`.card-subagents__list`);
+   - on a modal too short for the cap AND the body's 200px, THIS section gives way first: its
+     shrink factor dwarfs the body's, so the list loses its height before the terminal loses any.
+     It stops at the fold row (`min-height`: `--card-subagents-head` is that row, plus this box's
+     own padding and rule, since every box here is border-box), and only then does the body go
+     under 200px. Nothing here can make the modal overflow.
+   `overflow: hidden` is what lets a flex item be smaller than its content at all. */
+.card-subagents {
+  --card-subagents-head: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 0 1000 auto;
+  min-height: calc(var(--card-subagents-head) + 15px);
+  overflow: hidden;
+  padding: 6px 16px 8px;
+  border-bottom: 1px solid rgba(var(--tint-rgb), 0.08);
+}
+/* The fold row: the toggle (chevron, heading, counts) and, beside it, "Clear finished". */
+.card-subagents__head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 0 0 var(--card-subagents-head);
+  margin-bottom: 2px;
+}
+.card-subagents__header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: rgba(var(--tint-rgb), 0.6);
+  font: inherit;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+.card-subagents__header:hover { color: var(--text); }
+.card-subagents__chevron { flex: 0 0 auto; line-height: 0; }
+.card-subagents__chevron svg { width: 11px; height: 11px; }
+.card-subagents__title { font-weight: 600; }
+.card-subagents__count { margin-left: auto; font-size: 10px; font-weight: 600; letter-spacing: 0.02em; }
+.card-subagents__clear {
+  flex: 0 0 auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: rgba(var(--tint-rgb), 0.55);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.card-subagents__clear:hover { color: var(--text); }
+/* Capped at ~5 rows: a run with dozens of subagents scrolls here instead of taking the modal's
+   whole height and squeezing the card body out of view. `min-height: 0` + shrink: on a short modal
+   the section hands its squeeze to this list (see `.card-subagents`). */
+.card-subagents__list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 132px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+/* A row in a capped list keeps its height and the LIST scrolls; a flex item is free to shrink. */
+.card-subagents__list > .subagent-row,
+.ss-subagents__list > .subagent-row { flex: 0 0 auto; }
+.card-subagents .subagent-row { padding: 3px 6px; font-size: 12px; }
 .github-issue-source {
   flex: 0 0 auto;
   border: 1px solid rgba(var(--tint-rgb), 0.15);
@@ -12466,6 +13148,24 @@ button.pull-checks__name {
   background: var(--state-error);
 }
 /* The station list's state dots (ContextMenu row icons). */
+/* "N subagents" on a session card (kanban/SubagentChip.tsx); the running count is the emphasized
+   part. Static on purpose: no spinner per card on a board. */
+.kanban-subagent-chip {
+  flex: 0 0 auto;
+  margin-left: 6px;
+  padding: 0 6px;
+  border: 1px solid rgba(var(--tint-rgb), 0.16);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+.kanban-subagent-chip__working {
+  color: var(--agent-working);
+  font-weight: 700;
+}
 .team-progress__dot {
   display: inline-block;
   width: 8px;
@@ -12501,670 +13201,6 @@ button.pull-checks__name {
   background: var(--state-warning);
   border-color: transparent;
 }
-/* Live link chip — "this terminal is being broadcast" (components/LiveLinkChip.tsx), one component on
-   the node header, the kanban card, the card modal and the sessions sidebar row. The dot reads the
-   ERROR role on purpose (task-14-17 H28): the spec asks for a red broadcast dot, and a role of its own
-   would have to pass styles.palette.test's one-colour-per-meaning pins. The label stays ink (muted
-   when refused, as the spec asks). Never animated: a chip that pulsed for as long as a link lives
-   would hold the compositor's frame loop open (CLAUDE.md, Idle energy). */
-.live-chip {
-  --live-tone: var(--state-error);
-  display: inline-flex;
-  flex: 0 0 auto;
-  align-items: center;
-  gap: 5px;
-  height: 18px;
-  margin-left: 6px;
-  padding: 0 7px;
-  border: 1px solid color-mix(in srgb, var(--live-tone) 45%, transparent);
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--live-tone) 12%, transparent);
-  color: var(--text);
-  font: inherit;
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  line-height: 1;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.live-chip:hover {
-  background: color-mix(in srgb, var(--live-tone) 20%, transparent);
-}
-.live-chip__dot {
-  flex: 0 0 auto;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--live-tone);
-}
-/* Reconnecting: the relay leg is down; it comes back on its own. */
-.live-chip--offline {
-  --live-tone: var(--state-warning);
-}
-/* Viewers are waiting for a session they may join (R63): the owner has to open the terminal. */
-.live-chip--waiting {
-  --live-tone: var(--state-warning);
-}
-/* Refused: nodeterm's service will not host the link — muted, the owner opens it to see why. */
-.live-chip--refused {
-  --live-tone: var(--muted);
-  color: var(--muted);
-}
-/* Unread chat: a COUNT (summed over the node's links), ink on an unread wash — the status-chip
-   recipe, so it reads on the default look and under Liquid Glass alike. Fits the 16px sidebar chip. */
-.live-chip__unread {
-  flex: 0 0 auto;
-  box-sizing: border-box;
-  min-width: 13px;
-  height: 13px;
-  padding: 0 3px;
-  border: 1px solid color-mix(in srgb, var(--state-unread) 70%, transparent);
-  border-radius: 7px;
-  background: color-mix(in srgb, var(--state-unread) 28%, transparent);
-  color: var(--text);
-  font-size: 9px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  line-height: 11px;
-  text-align: center;
-}
-.kanban-card__live,
-.kanban-modal__live {
-  margin-left: 0;
-}
-.ss-live {
-  flex: 0 0 auto;
-  height: 16px;
-  margin-left: 0;
-  padding: 0 5px;
-  font-size: 10px;
-}
-/* Its popover: a body portal above the card modal's scrim (55) and the dictation overlay (60). A
-   solid --panel: under Liquid Glass it is not in either glass list, so it stays opaque. */
-.live-pop__scrim {
-  position: fixed;
-  inset: 0;
-  z-index: 61;
-}
-.live-pop {
-  position: fixed;
-  z-index: 62;
-  box-sizing: border-box;
-  width: 340px;
-  max-width: calc(100vw - 12px);
-  max-height: 70vh;
-  overflow: auto;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--panel);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
-  color: var(--text);
-  font-size: 12px;
-  line-height: 1.4;
-  text-align: left;
-  cursor: default;
-}
-.live-pop:focus {
-  outline: none;
-}
-:is(.live-pop, .live-chat__body) p {
-  margin: 0;
-}
-.live-pop__link + .live-pop__link {
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px solid var(--border);
-}
-.live-pop__head {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 8px;
-}
-.live-pop__role,
-.live-pop__who {
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-.live-pop__time,
-.live-pop__muted {
-  color: var(--muted);
-}
-.live-pop p.live-pop__label {
-  margin-top: 2px;
-  overflow-wrap: anywhere;
-}
-:is(.live-pop, .live-chat__body) p.live-pop__status {
-  margin-top: 6px;
-  padding: 6px 8px;
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--state-warning) 12%, transparent);
-}
-:is(.live-pop, .live-chat__body) p.live-pop__status--refused {
-  background: rgba(var(--tint-rgb), 0.06);
-}
-.live-pop__actions {
-  display: flex;
-  gap: 6px;
-  margin: 8px 0;
-}
-:is(.live-pop, .live-chat__body) .confirm__btn.live-pop__btn {
-  padding: 3px 10px;
-  border-radius: 6px;
-  font-size: 12px;
-}
-:is(.live-pop, .live-chat__body) p.live-pop__error {
-  margin: 4px 0;
-  color: var(--danger);
-}
-.live-pop__viewers ul,
-.live-pop__thread {
-  margin: 4px 0;
-  padding: 0;
-  list-style: none;
-}
-.live-pop__viewers li {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 0;
-}
-:is(.live-pop, .live-chat__body) .live-pop__kick {
-  margin-left: auto;
-}
-:is(.live-pop, .live-chat__body) p.live-pop__note {
-  margin-top: 4px;
-  font-size: 11px;
-}
-.live-pop__chat {
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
-}
-.live-pop__thread {
-  max-height: 220px;
-  overflow-y: auto;
-}
-.live-pop__msg {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 4px;
-  margin: 4px 0;
-}
-.live-pop__text {
-  flex-basis: 100%;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-.live-pop__copy {
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--accent);
-  font: inherit;
-  font-size: 11px;
-  cursor: pointer;
-}
-.live-pop__copy:disabled {
-  color: var(--muted);
-  cursor: default;
-}
-.live-pop__reply {
-  display: flex;
-  gap: 6px;
-  margin-top: 6px;
-}
-.live-pop .confirm__input.live-pop__input {
-  flex: 1 1 auto;
-  min-width: 0;
-  margin: 0;
-  padding: 4px 8px;
-  font-size: 12px;
-}
-/* A Control link's owner controls in the popover (ControlSection): the Typing switch row, the
-   locked line with Allow control again, and the Change password field (a new one shown once). */
-.live-pop__control {
-  margin: 8px 0;
-  padding: 8px 0;
-  border-top: 1px solid var(--border);
-  border-bottom: 1px solid var(--border);
-}
-.live-pop__locked {
-  margin-bottom: 8px;
-}
-.live-pop__locked .live-pop__btn {
-  margin-top: 6px;
-}
-.live-pop__toggle {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-.live-pop__password {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-  margin-top: 8px;
-}
-.live-pop__password .confirm__input {
-  flex: 1 1 auto;
-  min-width: 0;
-  margin: 0;
-  padding: 4px 8px;
-  font-size: 12px;
-}
-/* A Control link's password, wherever it is typed or shown (create dialog, popover, drawer):
-   monospace, so a 0 and an o, or a 1 and an l, never read alike. One rule for every field. */
-.live-dialog__password .confirm__input,
-.live-pop__password .confirm__input {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-:is(.live-pop, .live-chat__body) p.live-pop__invalid {
-  margin: 4px 0 0;
-  color: var(--danger);
-  font-size: 11px;
-}
-/* A viewer typing right now (a Control link): the working role, never animated (Idle energy). */
-.live-pop__typing {
-  flex: 0 0 auto;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--state-working);
-}
-/* The Live chat drawer (LiveChatDrawer): the Explorer drawer's shell and pin, with the popover's
-   owner controls inside it (the `:is(.live-pop, .live-chat__body)` rules above are shared). Raised
-   over the kanban card modal (scrim 55) while one is open — the card's LIVE chip opens it — whatever
-   the pin; pinned beside a pinned Explorer, docked one Explorer width (320px) and a gap to its left.
-   The `.drawer` shell is already a Liquid Glass text surface with its blur, and nothing inside paints
-   a surface token. Tokens only: the viewer-name hues come from the web page's table
-   (lib/liveChatLook) as `--live-name`, darkened toward the ink on the light theme, where the
-   page's near-black-tuned yellows and cyans would not read. */
-.drawer-overlay.drawer-overlay--raised {
-  z-index: 57;
-}
-.drawer-overlay--beside .drawer--pinned {
-  right: calc(var(--float-gap) + 320px + 8px);
-}
-.live-chat:focus {
-  outline: none;
-}
-.live-chat__body {
-  flex: 1 1 auto;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  padding: 8px 14px 12px;
-  font-size: 12.5px;
-  line-height: 1.4;
-}
-.live-chat__link {
-  flex: none;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--border);
-}
-.live-chat__body .confirm__input.live-chat__select {
-  margin: 0 0 8px;
-  padding: 5px 8px;
-  font-size: 12.5px;
-}
-.live-chat__linkhead {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-}
-.live-chat__goto {
-  flex: none;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--accent-text);
-  font: inherit;
-  font-size: 12px;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.live-chat__goto:hover {
-  text-decoration: underline;
-}
-.live-chat__people {
-  flex: none;
-  max-height: 40%;
-  overflow-y: auto;
-  padding: 8px 0;
-  border-bottom: 1px solid var(--border);
-}
-/* A Viewer link has no chat: People takes the drawer. */
-.live-chat__people.live-chat__people--only {
-  flex: 1 1 auto;
-  max-height: none;
-  border-bottom: 0;
-}
-.live-chat__heading {
-  margin: 0 0 6px;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.4px;
-  text-transform: uppercase;
-  color: var(--muted);
-}
-.live-chat__viewers {
-  margin: 4px 0;
-  padding: 0;
-  list-style: none;
-}
-.live-chat__viewers li {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 0;
-}
-.live-chat__chat {
-  flex: 1 1 auto;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  padding-top: 8px;
-}
-/* The list scrolls; the "N new messages" pill floats over its foot. */
-.live-chat__listwrap {
-  position: relative;
-  flex: 1 1 auto;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-.live-chat__body p.live-chat__empty {
-  margin: 0 0 6px;
-}
-.live-chat__list {
-  flex: 1 1 auto;
-  min-height: 0;
-  margin: 0;
-  padding: 0;
-  overflow-y: auto;
-  list-style: none;
-}
-/* One dense line per message, like the viewer page: time, badge, name, text. */
-.live-chat__msg {
-  padding: 2px 0;
-  overflow-wrap: anywhere;
-}
-.live-chat__time {
-  margin-right: 6px;
-  color: var(--muted);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-}
-/* The owner's own line, marked by the HOST's word: ink on a success wash, the status-chip recipe. */
-.live-chat__badge {
-  display: inline-block;
-  margin-right: 5px;
-  padding: 0 5px;
-  border: 1px solid color-mix(in srgb, var(--state-success) 45%, transparent);
-  border-radius: 4px;
-  background: color-mix(in srgb, var(--state-success) 16%, transparent);
-  color: var(--text);
-  font-size: 10px;
-  font-weight: 700;
-  line-height: 15px;
-  vertical-align: 1px;
-}
-.live-chat__name {
-  color: var(--live-name, var(--text));
-  font-weight: 700;
-}
-.live-chat__msg--sharer .live-chat__name {
-  --live-name: var(--success);
-}
-:root[data-theme='light'] .live-chat__name {
-  color: color-mix(in srgb, var(--live-name, var(--text)) 55%, var(--text-strong));
-}
-.live-chat__colon {
-  color: var(--muted);
-}
-.live-chat__text {
-  color: var(--text);
-  white-space: pre-wrap;
-}
-.live-chat__body .confirm__btn.live-chat__more {
-  position: absolute;
-  bottom: 8px;
-  left: 50%;
-  transform: translateX(-50%);
-  padding: 3px 12px;
-  border-radius: 999px;
-  font-size: 12px;
-  white-space: nowrap;
-}
-.live-chat__reply {
-  flex: none;
-  display: flex;
-  gap: 6px;
-  margin-top: 8px;
-}
-.live-chat__body .confirm__input.live-chat__input {
-  flex: 1 1 auto;
-  min-width: 0;
-  margin: 0;
-  padding: 5px 8px;
-  font-size: 12.5px;
-}
-/* The create dialog (LiveLinkDialog), Figma's share-dialog shape on the `.confirm` shell: a head with
-   the node's title and ✕, then one grouped list of rows that each read as a sentence ("Anyone with
-   the link · can watch ▾"), the warnings, and the actions. */
-.confirm.live-dialog {
-  width: 440px;
-  padding: 14px 16px 16px;
-}
-.live-dialog__head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: 0 0 12px;
-}
-.live-dialog__title {
-  flex: 1 1 auto;
-  min-width: 0;
-  margin: 0;
-  overflow: hidden;
-  color: var(--text);
-  font-size: 14px;
-  font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-/* The head's ✕ and the password row's "new password": quiet icon buttons. */
-.live-dialog__close,
-.live-dialog__icon-btn {
-  flex: none;
-  display: grid;
-  place-items: center;
-  width: 26px;
-  height: 26px;
-  padding: 0;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--muted);
-  cursor: pointer;
-}
-.live-dialog__close svg,
-.live-dialog__icon-btn svg {
-  width: 14px;
-  height: 14px;
-}
-.live-dialog__close:hover:not(:disabled),
-.live-dialog__icon-btn:hover:not(:disabled) {
-  background: rgba(var(--tint-rgb), 0.08);
-  color: var(--text);
-}
-.live-dialog__close:disabled,
-.live-dialog__icon-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-/* The grouped list: a hairline box, hairlines between rows. */
-.live-dialog__rows {
-  display: flex;
-  flex-direction: column;
-  margin: 0 0 12px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-}
-.live-dialog__rows > * + .live-dialog__row {
-  border-top: 1px solid var(--border);
-}
-.live-dialog__row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 40px;
-  padding: 4px 6px 4px 12px;
-  color: var(--text);
-  font-size: 13px;
-}
-.live-dialog__icon {
-  flex: none;
-  display: grid;
-  place-items: center;
-  width: 16px;
-  color: var(--muted);
-}
-.live-dialog__icon svg {
-  width: 15px;
-  height: 15px;
-}
-.live-dialog__row-label {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.live-dialog__row .confirm__input {
-  min-width: 0;
-  margin: 0;
-  padding: 5px 8px;
-  font-size: 12.5px;
-}
-/* The password takes the row's width; its label only what it needs. */
-.live-dialog__row.live-dialog__password .live-dialog__row-label {
-  flex: none;
-}
-.live-dialog__row.live-dialog__password .confirm__input {
-  flex: 1 1 auto;
-}
-/* The name: an inline value like the menus' (right-aligned, no box) that shows its field on hover
-   and focus, so the row reads "Viewers see you as Enes" and still says it can be edited. */
-.live-dialog__label .confirm__input {
-  flex: 0 0 160px;
-  padding: 5px 10px;
-  border-color: transparent;
-  background: transparent;
-  text-align: right;
-}
-.live-dialog__label .confirm__input:hover:not(:disabled) {
-  border-color: var(--border);
-}
-.live-dialog__label .confirm__input:focus {
-  border-color: var(--accent);
-  background: rgba(var(--tint-rgb), 0.06);
-  text-align: left;
-}
-/* The password's validation line, inside the list under its row, aligned with the row's text. */
-.live-dialog__invalid {
-  margin: 0;
-  padding: 0 12px 8px 38px;
-  color: var(--danger);
-  font-size: 11.5px;
-}
-/* The typing warning (Control only): what typing can do is the one sentence on this dialog that must
-   stop the eye, so it keeps a wash. Ink text on it, so it reads the same under Liquid Glass. */
-.live-dialog__warning {
-  margin: 0 0 8px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--state-error) 12%, transparent);
-  color: var(--text);
-  font-size: 12px;
-  line-height: 1.45;
-  /* It can name a long user@host, which has no break points. */
-  overflow-wrap: anywhere;
-}
-/* What watching exposes: always shown, for every role, as one quiet sentence. */
-.live-dialog__exposure {
-  margin: 0 0 12px;
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 1.45;
-}
-.live-dialog__error {
-  margin: 0 0 10px;
-  color: var(--danger);
-  font-size: 12px;
-  overflow-wrap: anywhere;
-}
-.live-dialog__note {
-  margin: 0 0 12px;
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 1.45;
-}
-/* The done step: "● Anyone with this link can watch until 15:42", the dot in the LIVE chip's tone. */
-.live-dialog__status {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  margin: 0 0 12px;
-  color: var(--text);
-  font-size: 12.5px;
-}
-.live-dialog__dot {
-  flex: none;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--state-error);
-  transform: translateY(-1px);
-}
-.live-dialog__url {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-  margin: 0 0 8px;
-}
-.live-dialog__url .confirm__input {
-  flex: 1 1 auto;
-  min-width: 0;
-  margin: 0;
-}
-/* Copy link and Copy password line up, and "Copied!" does not shift the field. */
-.live-dialog__copy {
-  flex: none;
-  min-width: 124px;
-}
-.live-dialog__actions {
-  justify-content: space-between;
-}
-/* Stop sharing: a red text button on the left, away from Done. */
-.confirm__btn.live-dialog__stop {
-  /* The text lines up with the content edge above it; the hover wash still has room. */
-  margin-left: -10px;
-  padding-inline: 10px;
-  border-color: transparent;
-  background: transparent;
-  color: var(--danger);
-}
-.confirm__btn.live-dialog__stop:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--state-error) 12%, transparent);
-}
-
 /* MenuSelect (components/MenuSelect.tsx): a row's value with a chevron, and its small menu. The menu
    is absolutely positioned INSIDE the row and opaque: inside a dialog that is a backdrop root under
    Liquid Glass, a translucent or blurred menu would show the dialog's own content through it. */
@@ -13373,7 +13409,7 @@ button.pull-checks__name {
   padding-left: 18px;
   overflow-wrap: anywhere;
 }
-/* The security sentence: always visible, the status-chip recipe like the live link warning. */
+/* The security sentence: always visible, in the status-chip recipe. */
 .share-team__warning {
   padding: 8px 10px;
   border-radius: 6px;
@@ -13602,9 +13638,19 @@ button.pull-checks__name {
 .kanban-badge--running {
   color: var(--success);
   background: color-mix(in srgb, var(--state-success) 12%, transparent);
-  /* reuse the terminal-header badge pulse (nt-pulse) rather than a bespoke keyframe */
-  animation: nt-pulse 1.1s ease-in-out infinite;
+  /* reuse the terminal-header badge pulse (nt-pulse) rather than a bespoke keyframe. BOUNDED, like
+     the node glows (CLAUDE.md → Idle energy): looping forever, one chip kept the compositor at display rate
+     for as long as its agent worked, and under Liquid Glass every column's backdrop-filter ran again
+     each frame (20 RUNNING cards, glass on: GPU 50 % -> 17.5 % with the chips still). Four pulses
+     say "this one just started"; nt-pulse ends at opacity 1 / scale(1), the chip's own look. The
+     chip mounts when the agent starts working, so each new turn pulses again. */
+  animation: nt-pulse 1.1s ease-in-out 4;
   animation-play-state: var(--nt-anim-state);
+}
+/* Settings → Appearance → Pulse RUNNING on board cards off (`settings.boardRunningPulse`; App.tsx
+   sets the attribute): the same chip, held still. The node header's badge keeps its motion. */
+:root[data-nt-board-pulse='off'] .kanban-badge--running {
+  animation: none;
 }
 .kanban-badge--needs {
   color: var(--attention-text);
@@ -13976,8 +14022,13 @@ button.pull-checks__name {
   background: rgba(var(--tint-rgb), 0.14);
   color: var(--text-strong);
 }
+/* The card's own pane. A 200px BASIS, not `flex: 1` (basis 0): with room to spare the result is the
+   same (the body takes all the free height), but on a short modal a basis of 0 meant the body was
+   the first thing to reach nothing. With a basis, the sections above that can shrink do so first
+   (`.card-subagents`, issue #1479). `min-height: 0` stays: when even that is not enough the body
+   shrinks rather than overflowing the modal, which would clip the terminal's last rows. */
 .kanban-modal__body {
-  flex: 1;
+  flex: 1 1 200px;
   min-height: 0;
   display: flex;
 }
@@ -14787,6 +14838,78 @@ button.pull-checks__name {
 .kanban-card:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+}
+
+/* ── Board multi-select (⌘/Ctrl-click, Shift-click) ──
+   A selected card wears the accent; the bar that acts on the selection floats bottom-centre, in a
+   body portal above the board (25) and its controls (26), under the menus and dialogs (40+). */
+.kanban-card--selected,
+.kanban-card--selected:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, rgba(var(--tint-rgb), 0.08));
+  box-shadow: 0 0 0 1px var(--accent);
+}
+:root[data-nt-glass='on'] .kanban-card--selected,
+:root[data-nt-glass='on'] .kanban-card--selected:hover {
+  border-color: var(--accent);
+  background:
+    linear-gradient(
+      color-mix(in srgb, var(--accent) 20%, transparent),
+      color-mix(in srgb, var(--accent) 20%, transparent)
+    ),
+    var(--glass-lift);
+}
+.kanban-select-bar {
+  position: fixed;
+  left: 50%;
+  bottom: 28px;
+  transform: translateX(-50%);
+  z-index: 27;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100vw - 32px);
+  padding: 6px 6px 6px 14px;
+  background: rgba(var(--menu-rgb), 0.98);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, calc(0.55 * var(--shadow-k)));
+  color: var(--text-strong);
+  font-size: 12px;
+  white-space: nowrap;
+  -webkit-app-region: no-drag;
+}
+.kanban-select-bar__count {
+  font-weight: 600;
+  margin-right: 6px;
+}
+.kanban-select-bar__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: rgba(var(--tint-rgb), 0.07);
+  border: 1px solid rgba(var(--tint-rgb), 0.12);
+  border-radius: 8px;
+  color: inherit;
+  font-size: 12px;
+  padding: 5px 10px;
+  cursor: pointer;
+}
+.kanban-select-bar__btn:hover {
+  background: rgba(var(--tint-rgb), 0.14);
+}
+.kanban-select-bar__btn--danger {
+  color: var(--danger);
+}
+.kanban-select-bar__btn--danger:hover {
+  background: color-mix(in srgb, var(--state-error) 15%, transparent);
+  border-color: color-mix(in srgb, var(--state-error) 40%, transparent);
+}
+.kanban-select-bar__clear {
+  padding: 5px 6px;
+  background: transparent;
+  border-color: transparent;
+  color: rgba(var(--tint-rgb), 0.7);
 }
 
 /* ── Board status chips (header) — transient filters on live agent state ── */
@@ -16415,18 +16538,11 @@ button.pull-checks__name {
   pointer-events: none;
   z-index: 3;
 }
+/* The card modal's upload note IS the canvas node's (`.term-node__upload`, spinner included): one
+   session seen twice shows one upload, in one voice. Only the stacking differs — it must stay
+   under the modal's ⌘M face (see styles.kanban.test.ts), where the node's z 30 would cover it. */
 .kanban-modal__upload {
-  position: absolute;
-  left: 50%;
-  bottom: 14px;
-  transform: translateX(-50%);
   z-index: 4;
-  font-size: 12px;
-  color: #fff;
-  background: rgba(0, 0, 0, 0.75);
-  border: 1px solid rgba(var(--tint-rgb), 0.15);
-  border-radius: 8px;
-  padding: 6px 12px;
 }
 
 /* Shared browser surface (canvas node + kanban card modal): toolbar on top, webview fills. */
@@ -17054,7 +17170,7 @@ body.focus-mode .dock:hover {
   opacity: 1;
 }
 
-.kanban-card__row > .node-icon.kanban-card__icon {
+.kanban-card__main > .node-icon.kanban-card__icon {
   margin-top: 4px; /* optically centers on the first title line, like the color dot beside it */
 }
 
@@ -17726,10 +17842,8 @@ body.focus-mode .dock:hover {
    (#323232 with no shadow, #242424, #1e1e1e, #1a1a1a, a near-black 0.98 slab) beside the glass
    menus. Under glass each is the menu surface's own colour made solid (`--panel`, the colour the
    glass fill is `--panel` at an alpha of), with the glass hairline and one shadow. Every modal
-   dialog is glass (the text list above); these five are the only opaque floating surfaces — the
-   fifth, the live-link popover (LiveLinkPopover), opens over the card modal as well as a glass node
-   header, and stays solid for the same reason. */
-:root[data-nt-glass='on'] :is(.ctx-popover, .color-popover, .label-picker, .kanban-meta__picker, .live-pop) {
+   dialog is glass (the text list above); these four are the only opaque floating surfaces. */
+:root[data-nt-glass='on'] :is(.ctx-popover, .color-popover, .label-picker, .kanban-meta__picker) {
   background: var(--panel);
   border: 1px solid var(--glass-edge);
   box-shadow: 0 12px 36px rgba(0, 0, 0, calc(0.45 * var(--shadow-k)));
@@ -17985,7 +18099,7 @@ body.focus-mode .dock:hover {
 /* Hovers that painted `--panel-header` (= the fill again, a dark slab on glass — N5). The hover
    lift is not in the solver's highlight list, so its ink is --text-strong like every other
    highlight (--text on it measured 4.11 dark / 4.04 light, code review 5 #1). */
-:root[data-nt-glass='on'] :is(.dock-btn:not(.dock-add):hover:not(:disabled), .dock-zoom:hover, .ss-row:hover) {
+:root[data-nt-glass='on'] :is(.dock-btn:not(.dock-add):hover:not(:disabled), .dock-zoom:hover, .ss-row:hover, .subagent-row:hover, .ss-subagents__header:hover) {
   background: var(--glass-lift-hover);
   color: var(--text-strong);
 }
@@ -18025,7 +18139,7 @@ body.focus-mode .dock:hover {
    floating surfaces (the popovers inside glass nodes, below): the glass placeholder is sized for the
    translucent fill, and on a solid popover it read brighter than the popover's own body text, as if
    the field were already filled (visual QA round 4, N4-M2). */
-:root[data-nt-glass='on'] :not(.sticky-node__body, :is(.ctx-popover, .color-popover, .label-picker, .kanban-meta__picker, .live-pop) *)::placeholder {
+:root[data-nt-glass='on'] :not(.sticky-node__body, :is(.ctx-popover, .color-popover, .label-picker, .kanban-meta__picker) *)::placeholder {
   color: var(--glass-placeholder);
 }
 /* An empty field must look empty (visual QA round 3, NM1): the placeholder's 4.5:1 floor sits at
@@ -18091,6 +18205,15 @@ body.focus-mode .dock:hover {
   background: transparent;
   border-color: var(--glass-edge);
   color: var(--text);
+}
+/* The conversation in an open card is an opaque `--panel` surface: it is in neither glass list, so
+   it gets no blur of its own, and nothing translucent may sit over the card's text without one. */
+:root[data-nt-glass='on'] .subagent-node--chat .term-chat {
+  background: var(--panel);
+  border-color: var(--glass-edge);
+}
+:root[data-nt-glass='on'] .subagent-node__report {
+  border-color: var(--glass-edge);
 }
 
 /* No per-node accent colour on a window (the sessions list and the kanban board keep them). The
@@ -18480,6 +18603,27 @@ body.focus-mode .dock:hover {
   .minimap .mm-working,
   .minimap .mm-attention,
   .minimap .mm-unread {
+    animation: none;
+  }
+  /* Issue #1454: these kept moving for a Reduce Motion user — the working-edge flow (xyflow's
+     sheet, so no block of ours ever named it), the subagent / loop dots, the sessions sidebar's
+     unread check and needs-you bell, the RAM panel's working dot, the board card's RUNNING chip,
+     the walking mascots and the "···" loading pulses. Each rests on its own static look: edges
+     stay dashed, dots and chips lit, the mascot on its first frame. Every selector here is later
+     than the rule it stops at the same specificity, so it wins on order. Enforced by
+     styles.reduced-motion.test.ts: a new repeating animation that is not stopped here (or
+     exempted there with a reason) fails it. */
+  .react-flow__edge.animated path,
+  .subagent-node.working .subagent-node__dot,
+  .loop-node.working .loop-node__dot,
+  .ss-check--unread,
+  .ss-bell,
+  .sessmem-row__dot--working,
+  .kanban-badge--running,
+  .term-node__mascot--claude,
+  .term-node__mascot--codex,
+  .usage-pill__pulse,
+  .sysres-pill__pulse {
     animation: none;
   }
 }

@@ -1,8 +1,9 @@
 import { TEXT_NOT_SUBMITTED, isChatPromptBlocked } from '@shared/text-delivery'
-import { claudeScreenBlocksInput, readClaudeScreen } from '@shared/agents/claude-screen'
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { claudeScreenBlocksInput, type ChatScreenRead } from '@shared/agents/claude-screen'
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type SetStateAction } from 'react'
 import { renderMarkdown } from '../lib/markdown'
-import { useAgentStatus } from '../state/agentStatus'
+import { inferInterruptAfterSettle, useAgentStatus } from '../state/agentStatus'
+import { useChatDraft } from '../state/chatDraft'
 import { useSession } from '../session/session'
 import { chipFor } from '../lib/keybindingOverrides'
 import {
@@ -15,9 +16,13 @@ import {
   type ScreenBlock
 } from '../lib/chatSendGate'
 import type { ChatMessage, ChatPart } from '@shared/types'
+import type { ChatTranscriptPageRequest } from '@shared/chat-page'
+import { forgetQueuedSend, queuedSendsFor, rememberQueuedSend } from '../state/chatQueued'
+import { uuid } from '../lib/uuid'
 import { chatPaneRefusal, chatPaneRefusalToast } from '../lib/chatPaneGate'
 import { chatAgentLabel, isNearBottom, shouldFollowOnLoad, toolCardTitle, unseenAfter } from '../lib/chatPanel'
 import { useSettings } from '../state/settings'
+import { useMarkdownFontZoom } from '../terminal/useMarkdownFontZoom'
 import {
   CHAT_OLDER_PAGE_BYTES,
   CHAT_TAIL_PAGE_BYTES,
@@ -25,6 +30,7 @@ import {
   applyOlder,
   applyTail,
   tailConfirmsSends,
+  unconfirmedQueuedSends,
   emptyThread,
   shouldFetchOlder,
   type ChatThread
@@ -32,11 +38,15 @@ import {
 import { E_UNSUPPORTED } from '@shared/rpc'
 import { GROK_AMBIGUOUS_SESSION_MESSAGE, isGrokAmbiguousSessionError } from '@shared/chat-page'
 import { Spinner } from '../components/Spinner'
-import { newMessagesLabel } from '../lib/liveChatLook'
+import { newMessagesLabel } from '../lib/chatLabels'
 import {
   CHAT_LIVE_RELOAD_MIN_MS,
   CHAT_OPTIMISTIC_WORKING_MS,
   CHAT_SCREEN_POLL_MS,
+  REMOTE_SUGGESTION_READ_DELAYS_MS,
+  SUGGESTION_BURST_MS,
+  SUGGESTION_BURST_WINDOW_MS,
+  endsTurn,
   TURN_END_RELOAD_DELAYS_MS,
   chatActivity,
   planLiveReload,
@@ -45,7 +55,8 @@ import {
   turnEndReloadCarries,
   windowFocusHint
 } from '../lib/chatLive'
-import { sentCommand } from '@shared/chat-command'
+import { BASH_COMMAND_TOOL, sentCommand } from '@shared/chat-command'
+import { ChatShellCommand } from './ChatShellCommand'
 import { isInteractiveBuiltin } from '@shared/chat-catalog'
 import { capabilityAgentId, chatReadsLocalOnly, readsScreenDialogs } from '@shared/agents/config'
 import { ChatLoadingStatus } from './ChatPanelFallback'
@@ -63,8 +74,13 @@ import { TODO_WRITE_TOOL, latestTodoIndex, staleTodo } from '../lib/chatTodo'
 import { ChatToolGroup } from './ChatToolGroup'
 import { ChatImage } from './ChatImage'
 import { ChatToolDiff } from './ChatToolDiff'
+import { ChatTeammateMessage } from './ChatTeammate'
+import { isTeammateMessage } from '../lib/chatTeammate'
 import { FALLBACK_SESSION_NOTE, transcriptReadCwd } from '../lib/transcriptSession'
 import { chatPageDirection, pageChatThread } from '../lib/chatPageKeys'
+import { CLAUDE_INTERRUPT_LINE, chatEscInterrupts, chatInterruptRefusalText } from '../lib/chatEscInterrupt'
+import { addQuoteToNode, defaultQuoteDeps } from '../lib/addQuoteToNode'
+import { ChatQuoteButton } from './ChatQuoteButton'
 
 // Memoized bubble: marked+DOMPurify re-ran for EVERY message on each ChatPanel render (each
 // turn-finish reload, each keystroke re-render). Text is stable per message, so cache per text.
@@ -87,6 +103,9 @@ export const MarkdownText = memo(function MarkdownText({ text }: { text: string 
 
 interface ChatPanelProps {
   nodeId: string
+  /** The node's own font size (`data.terminalFontSize`, issue #915). Scales the chat's Markdown
+   *  size, and ⌘+ / ⌘− / ⌘0 in this view step it (useMarkdownFontZoom). Absent = global size. */
+  terminalFontSize?: number
   sessionId?: string
   cwd?: string
   /** Managed Claude account this node runs under; resolves the transcript in the right root. */
@@ -137,6 +156,29 @@ interface ChatPanelProps {
    * and never offers plan/question answer controls. Absent = a hook-confirmed id, as before.
    */
   sessionFallback?: boolean
+  /**
+   * Where "Add to chat" on a selection in this thread sends the quote (`lib/addQuoteToNode.ts`).
+   * Absent = this panel's own node; a subagent card's read-only thread names its PARENT node.
+   * `null` = no button (a closed session's transcript has no live session to quote into).
+   */
+  quoteTargetNodeId?: string | null
+  /**
+   * Read a Claude SUBAGENT's own transcript instead of the session's (a subagent card's body,
+   * `nodes/SubagentNode.tsx`): every `chat.readTranscript` call carries `{ agentId }`, core derives
+   * the child file from the parent session and jails it. Implies `readOnly` (a subagent has no pane
+   * of its own to send into). `nodeId`, `sessionId` and `accountId` are the PARENT's.
+   *
+   * The parent's hook events and turn ends say nothing about the subagent's file, so they drive no
+   * read here: the mount site does (`reloadNonce`). `working` = the subagent still runs (its card's
+   * state), which keeps the thread's last run of tool calls open, as a live turn's is.
+   */
+  subagent?: { agentId: string; working?: boolean }
+  /**
+   * A tail re-read the mount site asks for: each change of the value re-reads the newest window
+   * (throttled by `CHAT_LIVE_RELOAD_MIN_MS`, single-flight, held while the panel or the document is
+   * hidden — the live reads' own plan). The first value read on mount is the initial load.
+   */
+  reloadNonce?: number
 }
 
 /**
@@ -216,6 +258,7 @@ const EMPTY_TEXT: Record<LoadState, { title: string; detail?: string }> = {
  */
 export function ChatPanel({
   nodeId,
+  terminalFontSize,
   sessionId,
   cwd,
   accountId,
@@ -226,16 +269,36 @@ export function ChatPanel({
   pathsForFiles,
   onShowTerminal,
   sshProjectId,
-  sessionFallback
+  sessionFallback,
+  quoteTargetNodeId,
+  subagent,
+  reloadNonce
 }: ChatPanelProps) {
   // This node's core api (stable for the session — the chat transcript and the tmux session
   // both live on the core this panel's project belongs to).
   const { api, source } = useSession()
+  // A subagent's thread is read-only: there is no pane of its own to send into.
+  const subagentAgentId = subagent?.agentId
+  const readOnlyPanel = readOnly === true || subagentAgentId !== undefined
+  const fontZoom = useMarkdownFontZoom(nodeId, terminalFontSize)
   // Which transcript this panel reads. Keys are byte offsets into ONE file, so a thread is only
   // ever merged with a read of the same identity (see lib/chatPaging.ts).
   // The cwd a transcript read carries: none while reading the fallback id (the composer keeps `cwd`).
   const readCwd = transcriptReadCwd(cwd, sessionFallback === true)
-  const identity = JSON.stringify([nodeId, sessionId ?? null, readCwd ?? null, accountId ?? null, agentId])
+  const identity = JSON.stringify(
+    subagentAgentId === undefined
+      ? [nodeId, sessionId ?? null, readCwd ?? null, accountId ?? null, agentId]
+      : [nodeId, sessionId ?? null, readCwd ?? null, accountId ?? null, agentId, subagentAgentId]
+  )
+  // ONE read for every window this panel asks for. The subagent argument rides only when there is
+  // one, so a session's own read is the call it always was.
+  const readPage = useCallback(
+    (page: ChatTranscriptPageRequest) =>
+      subagentAgentId === undefined
+        ? api.chat.readTranscript(sessionId, readCwd, accountId, nodeId, agentId, page)
+        : api.chat.readTranscript(sessionId, readCwd, accountId, nodeId, agentId, page, { agentId: subagentAgentId }),
+    [api, sessionId, readCwd, accountId, nodeId, agentId, subagentAgentId]
+  )
   const [thread, setThread] = useState<ChatThread>(() => emptyThread(identity))
   const messages = thread.messages
   // For the "scroll to latest" pill's count, read from a stable callback (markFollowing, below).
@@ -245,6 +308,24 @@ export function ChatPanel({
   // when the read was issued.
   const threadRef = useRef(thread)
   threadRef.current = thread
+  // The optimistic bubbles sent into the CLI's queue mid-turn, drawn as "Queued" until the transcript
+  // has them, each with its id in `state/chatQueued.ts`. Object identity is enough: `applyTail`
+  // carries an unconfirmed send as the same object.
+  const queuedRef = useRef(new WeakMap<ChatMessage, string>())
+  // The identity whose remembered queued sends this mount has already drawn again (see `load`).
+  const queuedRestoredForRef = useRef<string | null>(null)
+  // The queued ids the thread showed at its last change: one that leaves the thread was confirmed
+  // by the transcript (or its session ended) and is forgotten.
+  const shownQueuedRef = useRef(new Set<string>())
+  useEffect(() => {
+    const now = new Set<string>()
+    for (const m of thread.messages) {
+      const id = queuedRef.current.get(m)
+      if (id !== undefined) now.add(id)
+    }
+    for (const id of shownQueuedRef.current) if (!now.has(id)) forgetQueuedSend(nodeId, id)
+    shownQueuedRef.current = now
+  }, [thread, nodeId])
   const [loadState, setLoadState] = useState<LoadState>('loading')
   // Mirror for `attemptLive`, which runs from timers and settles, outside any render.
   const loadStateRef = useRef(loadState)
@@ -259,8 +340,18 @@ export function ChatPanel({
   // Mirror for `load`, which must not depend on it (its identity drives the initial-load effect).
   const olderStateRef = useRef(olderState)
   olderStateRef.current = olderState
-  const [input, setInput] = useState('')
+  // The draft lives in a store keyed by node (state/chatDraft.ts): this panel unmounts on every
+  // project switch, and a draft in component state was lost with it. A read-only panel has no
+  // composer: it does not follow the draft (a subagent card's `nodeId` is its parent, whose composer
+  // would re-render every open card of that parent at each keystroke).
+  const input = useChatDraft((s) => (readOnlyPanel ? '' : (s.drafts[nodeId] ?? '')))
+  const setInput = useCallback(
+    (next: SetStateAction<string>) => useChatDraft.getState().setDraft(nodeId, next),
+    [nodeId]
+  )
   const [readonly, setReadonly] = useState(false)
+  // The last prompt this panel sent, for taking it back out of the agent's input box after an Esc.
+  const lastSentRef = useRef<string | null>(null)
   const [optimistic, setOptimistic] = useState(false)
   const state = useAgentStatus((s) => s.byId[nodeId]?.state)
   // The shell-owned-pane flags, each as its own primitive selector (an object selector would
@@ -287,17 +378,25 @@ export function ChatPanel({
   )
   const pollScreen = shouldPollScreen({
     readable: readsScreenDialogs(agentId),
-    readOnly: readOnly === true,
+    readOnly: readOnlyPanel,
     // An SSH node's tmux is on its host (`sshProjectId` is set exactly for those); a relay tab's
     // is on the peer. Either way each read is a network round trip.
     remote: sshProjectId !== undefined || source !== 'local',
     refusal
   })
+  // The prompt Claude suggests next (`readClaudeSuggestion`), from the latest screen read. Shown as
+  // the composer's placeholder only while a message could be sent and nothing else is on screen.
+  const [suggestion, setSuggestion] = useState<string | null>(null)
+  const shownSuggestion = !readonly && refusal === null && screenBlock === null ? suggestion : null
+  // An SSH node, read after each turn instead of polled (`REMOTE_SUGGESTION_READ_DELAYS_MS`). Not a
+  // relay tab: that pane is on the peer, and it has its own composer there.
+  const readsRemoteSuggestion =
+    readsScreenDialogs(agentId) && !readOnlyPanel && sshProjectId !== undefined && source === 'local'
   const agentLabel = chatAgentLabel(agentId, customAgents)
   // What the row closing the thread says (lib/chatLive.ts). `optimistic` covers the gap between a
   // send and the first hook event: set by `send`, retired by the next state change (the real state
   // takes over) or, for an agent whose hooks never report, after a bounded timeout.
-  const activity = chatActivity({ refusal, optimistic, readOnly: !!readOnly })
+  const activity = chatActivity({ refusal, optimistic, readOnly: readOnlyPanel })
   // The one Plan / Question card that gets answer controls (lib/chatAnswer.ts): only while the pane
   // holds a TUI dialog (`dialog` — the CLI is in the pane and waiting) and only on the card the held
   // ticket belongs to. A host whose hook script predates structured answers never sends `held`, so
@@ -320,10 +419,10 @@ export function ChatPanel({
     // Never on a fallback id: an answer is a WRITE bound to the live `held` ticket, and a thread read
     // from the node's launch id may not be the conversation that ticket belongs to.
     () =>
-      !readOnly && !sessionFallback && refusal === 'dialog'
+      !readOnlyPanel && !sessionFallback && refusal === 'dialog'
         ? answerCardState(messages, held, threadHeldFor, previousBound)
         : null,
-    [readOnly, sessionFallback, refusal, messages, held, threadHeldFor, previousBound]
+    [readOnlyPanel, sessionFallback, refusal, messages, held, threadHeldFor, previousBound]
   )
   const answerCard = cardState?.kind === 'active' ? cardState : null
   const updatingCard = cardState?.kind === 'updating' ? cardState.card : null
@@ -342,6 +441,24 @@ export function ChatPanel({
     )
   }, [identity, activePendingId, activeCardKey])
   const msgsRef = useRef<HTMLDivElement>(null)
+  // "Add to chat" on a selection in the thread. The node the quote goes to runs this panel's agent
+  // when it is this panel's own node; any other target falls back to the agent its hooks reported.
+  const quoteTarget = quoteTargetNodeId === undefined ? nodeId : quoteTargetNodeId
+  const quoteDeps = useMemo(
+    () => defaultQuoteDeps(api, { agentIdOf: (id) => (id === nodeId ? agentId : undefined) }),
+    [api, nodeId, agentId]
+  )
+  // Is the selection on another node than the quote's target? A subagent card's thread is on the
+  // CARD while its quote goes to the parent (`nodeId` here is the parent's too), and any explicit
+  // other target is elsewhere by definition: a quote that lands in that pane lands where the person
+  // is not looking, so it says so.
+  const quoteCrossNode = subagentAgentId !== undefined || (quoteTarget !== null && quoteTarget !== nodeId)
+  const addQuote = useCallback(
+    (text: string) => {
+      if (quoteTarget !== null) void addQuoteToNode(quoteDeps, quoteTarget, text, { crossNode: quoteCrossNode })
+    },
+    [quoteDeps, quoteTarget, quoteCrossNode]
+  )
   const prevState = useRef(state)
   // Request token: only the NEWEST readTranscript may land. An older read resolving late (the
   // sessionId changed underneath it, or a ↻ raced the turn-finish reload) would otherwise paint
@@ -388,6 +505,9 @@ export function ChatPanel({
   const tailInFlightRef = useRef(false)
   const lastTailStartRef = useRef<number | null>(null)
   const livePendingRef = useRef(false)
+  // The pending live read was asked for by the mount site (`reloadNonce`): live by its word, not by
+  // this node's state (a subagent's card is working while its parent may be idle).
+  const nonceLiveRef = useRef(false)
   const liveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const attemptLiveRef = useRef<() => void>(() => {})
   // A held-request reload asked for while a tail read was in flight: run when that read settles
@@ -444,7 +564,7 @@ export function ChatPanel({
     // keeps a surface that cannot read transcripts (Server Edition, relay tab) from silently
     // presenting itself as an empty conversation. Only the newest TAIL window is read — older
     // history pages in on scroll-up, and a reload merges by key instead of discarding it.
-    void api.chat.readTranscript(sessionId, readCwd, accountId, nodeId, agentId, {
+    void readPage({
       maxBytes: CHAT_TAIL_PAGE_BYTES,
       thinking: true,
       rich: true,
@@ -490,7 +610,30 @@ export function ChatPanel({
         // command it is the ONLY signal (no hook fires). A command that starts a real turn is
         // still covered — its `working` state keeps the row (and the send refusal) on its own.
         if (tailConfirmsSends(threadRef.current, identity, res)) setOptimistic(false)
-        setThread((t) => applyTail(t, identity, res, { carryUnconfirmed: carry }))
+        // A remounted panel (a project switch, the card modal) draws its queued sends again: the
+        // transcript does not hold a prompt the CLI has not delivered yet. Once per identity, and
+        // only mid-turn: a CLI queue exists only while a turn runs, so once the agent is not working
+        // the queue was delivered, or pulled back into the input box (Esc), and is forgotten.
+        const restored: ChatMessage[] = []
+        if (queuedRestoredForRef.current !== identity) {
+          queuedRestoredForRef.current = identity
+          const remembered = queuedSendsFor(nodeId, identity)
+          const working = useAgentStatus.getState().byId[nodeId]?.state === 'working'
+          const waiting = working ? unconfirmedQueuedSends(res, remembered) : []
+          for (const r of remembered) if (!waiting.includes(r)) forgetQueuedSend(nodeId, r.id)
+          for (const r of waiting) {
+            const m: ChatMessage = { role: 'user', parts: [{ kind: 'text', text: r.text }] }
+            queuedRef.current.set(m, r.id)
+            restored.push(m)
+          }
+        }
+        setThread((t) => {
+          const next = applyTail(t, identity, res, { carryUnconfirmed: carry })
+          if (restored.length === 0) return next
+          const shown = new Set(next.messages.map((m) => queuedRef.current.get(m)))
+          const missing = restored.filter((m) => !shown.has(queuedRef.current.get(m)))
+          return missing.length === 0 ? next : { ...next, messages: [...next.messages, ...missing] }
+        })
         setLoadState('ok')
         setHeldRead({ identity, pendingId: heldAtStart })
         settleHeldReload(heldAtStart)
@@ -514,7 +657,7 @@ export function ChatPanel({
         settleHeldReload(threadHeldForRef.current)
       }
     )
-  }, [api, sessionId, readCwd, accountId, nodeId, agentId, identity])
+  }, [readPage, nodeId, agentId, identity])
   loadRef.current = load
 
   // Fetch the next OLDER page and prepend it. One in flight at a time; a result that arrives
@@ -542,7 +685,7 @@ export function ChatPanel({
         })
       }
     }
-    void api.chat.readTranscript(sessionId, readCwd, accountId, nodeId, agentId, {
+    void readPage({
       before,
       maxBytes: CHAT_OLDER_PAGE_BYTES,
       thinking: true,
@@ -566,7 +709,7 @@ export function ChatPanel({
         setOlderState('error')
       }
     )
-  }, [api, sessionId, readCwd, accountId, nodeId, agentId, identity, thread.olderCursor, thread.identity])
+  }, [readPage, identity, thread.olderCursor, thread.identity])
 
   // Initial load.
   useEffect(() => {
@@ -629,11 +772,12 @@ export function ChatPanel({
     // This surface cannot read transcripts at all (relay tab): every live read would be refused.
     if (loadStateRef.current === 'unsupported' || loadStateRef.current === 'remoteUnsupported') {
       livePendingRef.current = false
+      nonceLiveRef.current = false
       return
     }
     const el = msgsRef.current
     const plan = planLiveReload({
-      working: useAgentStatus.getState().byId[nodeId]?.state === 'working',
+      working: nonceLiveRef.current || useAgentStatus.getState().byId[nodeId]?.state === 'working',
       // No layout box (collapsed node, display:none) = the paging gate; a hidden document too.
       visible: !!el && el.clientHeight > 0 && !document.hidden,
       // An older page in flight counts too: `load` cancels it, and a live read every interval
@@ -645,6 +789,7 @@ export function ChatPanel({
     switch (plan.kind) {
       case 'skip':
         livePendingRef.current = false
+        nonceLiveRef.current = false
         return
       case 'hold':
         return
@@ -658,21 +803,33 @@ export function ChatPanel({
         return
       case 'run':
         livePendingRef.current = false
+        nonceLiveRef.current = false
         load(true)
     }
   }
 
   // Every hook event for this node — same-state ones included, which no zustand selector sees (the
   // store refreshes `stateAt` in place without notifying; see `onHookEvent`). While the agent is
-  // working each one may have written to the transcript, so each asks for a tail refresh.
-  useEffect(
-    () =>
-      useAgentStatus.getState().onHookEvent(nodeId, () => {
-        livePendingRef.current = true
-        attemptLiveRef.current()
-      }),
-    [nodeId]
-  )
+  // working each one may have written to the transcript, so each asks for a tail refresh. Not for a
+  // subagent's thread: `nodeId` is its PARENT, whose events say nothing about the subagent's file.
+  useEffect(() => {
+    if (subagentAgentId !== undefined) return
+    return useAgentStatus.getState().onHookEvent(nodeId, () => {
+      livePendingRef.current = true
+      attemptLiveRef.current()
+    })
+  }, [nodeId, subagentAgentId])
+
+  // The mount site's own "the transcript grew" (`reloadNonce`): a live read, through the same plan.
+  // The value read on mount is the initial load's, so only a CHANGE asks.
+  const nonceSeenRef = useRef(reloadNonce)
+  useEffect(() => {
+    if (reloadNonce === nonceSeenRef.current) return
+    nonceSeenRef.current = reloadNonce
+    livePendingRef.current = true
+    nonceLiveRef.current = true
+    attemptLiveRef.current()
+  }, [reloadNonce])
 
   // A tab that comes back into view serves what was held while it was hidden.
   useEffect(() => {
@@ -686,9 +843,9 @@ export function ChatPanel({
   // at the edge usually misses it. A new turn does NOT cancel the schedule: a prompt sent the moment
   // the turn ended starts one at once, and cancelling there would hide the finished turn's reply
   // until the next one ended. Sessions whose hooks never report `working` never take this path —
-  // the bar's ↻ is their reload.
+  // the bar's ↻ is their reload. A subagent's thread does not either: the turn is its parent's.
   useEffect(() => {
-    if (prevState.current === 'working' && state !== 'working') {
+    if (prevState.current === 'working' && state !== 'working' && subagentAgentId === undefined) {
       load(false, false, true)
       for (const t of settleTimersRef.current) clearTimeout(t)
       const last = TURN_END_RELOAD_DELAYS_MS.length - 1
@@ -700,12 +857,71 @@ export function ChatPanel({
       )
     }
     prevState.current = state
-  }, [state, load, nodeId])
+  }, [state, load, nodeId, subagentAgentId])
 
-  // Any state change retires the optimistic working row: from here the real state speaks.
+  // Any state change retires the optimistic working row: from here the real state speaks. And a
+  // suggestion belongs to the turn that ended: the next read brings the new one.
   useEffect(() => {
     setOptimistic(false)
+    setSuggestion(null)
   }, [state])
+
+  // Right after a turn ends, read faster until Claude's suggestion is on screen (`SUGGESTION_BURST_MS`).
+  // Same gates as the regular poll, which keeps running beside it for dialogs.
+  const lastTurnStateRef = useRef(state)
+  useEffect(() => {
+    const prev = lastTurnStateRef.current
+    lastTurnStateRef.current = state
+    if (!pollScreen || !endsTurn(prev, state)) return
+    let cancelled = false
+    let inFlight = false
+    const until = Date.now() + SUGGESTION_BURST_WINDOW_MS
+    const t = setInterval(() => {
+      if (Date.now() > until) {
+        clearInterval(t)
+        return
+      }
+      const el = msgsRef.current
+      if (inFlight || el === null || el.clientHeight === 0) return
+      if (!screenPollTickAllowed({ hidden: document.hidden, focused: windowFocusHint(document) })) return
+      inFlight = true
+      void api.pty
+        .readChatScreen(nodeId, agentId)
+        .then((r) => {
+          if (cancelled || r.screen.kind === 'unknown' || r.suggestion === null) return
+          setSuggestion(r.suggestion)
+          clearInterval(t)
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          inFlight = false
+        })
+    }, SUGGESTION_BURST_MS)
+    return () => {
+      cancelled = true
+      clearInterval(t)
+    }
+  }, [pollScreen, state, api, nodeId, agentId])
+
+  useEffect(() => {
+    if (!readsRemoteSuggestion || state !== 'done') return
+    let cancelled = false
+    const read = async (): Promise<void> => {
+      const el = msgsRef.current
+      if (el === null || el.clientHeight === 0 || document.hidden) return
+      try {
+        const r = await api.pty.readChatScreen(nodeId, agentId)
+        if (!cancelled && r.screen.kind !== 'unknown') setSuggestion(r.suggestion)
+      } catch {
+        // A failed read offers nothing; the next turn reads again.
+      }
+    }
+    const timers = REMOTE_SUGGESTION_READ_DELAYS_MS.map((ms) => setTimeout(() => void read(), ms))
+    return () => {
+      cancelled = true
+      for (const t of timers) clearTimeout(t)
+    }
+  }, [readsRemoteSuggestion, state, api, nodeId, agentId])
   useEffect(() => {
     if (!optimistic) return
     const t = setTimeout(() => setOptimistic(false), CHAT_OPTIMISTIC_WORKING_MS)
@@ -729,18 +945,20 @@ export function ChatPanel({
       const el = msgsRef.current
       if (el === null || el.clientHeight === 0 || inFlight) return
       if (!screenPollTickAllowed({ hidden: document.hidden, focused: windowFocusHint(document) })) return
-      let screen: string
+      let result: ChatScreenRead
       inFlight = true
       try {
-        screen = await api.pty.capture(nodeId)
+        // One styled read answers both: who owns the keyboard, and the prompt Claude suggests next.
+        result = await api.pty.readChatScreen(nodeId, agentId)
       } catch {
         return
       } finally {
         inFlight = false
       }
       if (cancelled) return
-      const read = readClaudeScreen(screen)
+      const read = result.screen
       if (read.kind === 'unknown') return
+      setSuggestion(result.suggestion)
       if (!claudeScreenBlocksInput(read)) setScreenBlock(null)
       else if (read.kind === 'dialog') setScreenBlock({ kind: 'dialog', text: read.text, live: true })
       else setScreenBlock({ kind: 'no-prompt', text: null, live: true })
@@ -756,7 +974,7 @@ export function ChatPanel({
       window.removeEventListener('focus', onReturn)
       document.removeEventListener('visibilitychange', onReturn)
     }
-  }, [pollScreen, api, nodeId])
+  }, [pollScreen, api, nodeId, agentId])
 
   // Follow the newest message only when the user was already at the bottom or just sent; a user
   // scrolled up reading an earlier answer keeps their place. Layout effect: the jump lands before
@@ -807,20 +1025,21 @@ export function ChatPanel({
   }, [maybeLoadOlder])
 
   // The panel's box changing size — above all a collapsed node being EXPANDED (display:none → a
-  // real box). Nothing else re-runs the checks then: while hidden, follow and anchor had zero
-  // geometry to work with and paging was refused. So: a user who was following lands at the
-  // bottom, and paging resumes (a short thread fetches older right away). Guarded: jsdom and old
-  // engines have no ResizeObserver, and the panel works without it.
+  // real box), and the composer growing or being resized under it. Nothing else re-runs the checks
+  // then: while hidden, follow and anchor had zero geometry to work with and paging was refused. So:
+  // a user who was following stays at the bottom, and paging resumes (a short thread fetches older
+  // right away). Guarded: jsdom and old engines have no ResizeObserver, and the panel works without
+  // it.
   const maybeLoadOlderRef = useRef(maybeLoadOlder)
   maybeLoadOlderRef.current = maybeLoadOlder
   useEffect(() => {
     const el = msgsRef.current
     if (!el || typeof ResizeObserver === 'undefined') return
-    let hadBox = el.clientHeight > 0
+    let lastHeight = el.clientHeight
     const ro = new ResizeObserver(() => {
-      const hasBox = el.clientHeight > 0
-      if (hasBox && !hadBox && nearBottomRef.current) el.scrollTop = el.scrollHeight
-      hadBox = hasBox
+      const height = el.clientHeight
+      if (height > 0 && height !== lastHeight && nearBottomRef.current) el.scrollTop = el.scrollHeight
+      lastHeight = height
       maybeLoadOlderRef.current()
       attemptLiveRef.current() // a hook event held while the panel was hidden
     })
@@ -836,13 +1055,52 @@ export function ChatPanel({
 
   // Page Up / Page Down page the thread from anywhere in the panel, the composer included
   // (lib/chatPageKeys.ts). `contains`: a React portal's keydown bubbles here too.
-  const onPageKey = (e: KeyboardEvent<HTMLDivElement>) => {
+  const onPanelKey = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (fontZoom.onKeyDown(e)) return
     const el = msgsRef.current
     if (!el || e.defaultPrevented || !(e.target instanceof Element) || !e.currentTarget.contains(e.target)) return
+    if (
+      chatEscInterrupts({ ...e, isComposing: e.nativeEvent.isComposing }, e.target, {
+        agentId,
+        state: useAgentStatus.getState().byId[nodeId]?.state,
+        draft: input,
+        readOnly: readOnlyPanel || readonly
+      })
+    ) {
+      e.preventDefault()
+      void interrupt()
+      return
+    }
     const direction = chatPageDirection(e, e.target)
     if (direction === null) return
     e.preventDefault()
     pageChatThread(el, direction)
+  }
+
+  // Esc while the agent works (lib/chatEscInterrupt.ts). Core checks the screen for a dialog first
+  // and, when the Esc beat the reply's first token, takes the prompt Claude put back into its own
+  // input box out again: it goes into this composer instead, where the user can see and edit it.
+  const interrupt = async () => {
+    const r = await api.pty.interruptChat(nodeId, agentId, lastSentRef.current ?? undefined)
+    if (!r.sent) {
+      if (r.reason === 'dialog') {
+        const dialog = r.dialog ?? null
+        setScreenBlock({ kind: dialog === null ? 'no-prompt' : 'dialog', text: dialog, live: pollScreen })
+      }
+      const message = chatInterruptRefusalText(r.reason, chatAgentLabel(agentId, useSettings.getState().settings.customAgents))
+      window.dispatchEvent(new CustomEvent('nodeterm:toast', { detail: { kind: 'error', message } }))
+      return
+    }
+    // An Esc before the first token writes no transcript marker and fires no hook, so the state would
+    // read working until the stale sweep. The same guess an Esc typed in the terminal makes: an
+    // interrupted `done` after a short settle, healed by the turn's next hook if the guess was wrong.
+    inferInterruptAfterSettle(nodeId)
+    const restored = r.restored
+    if (restored === null) return
+    lastSentRef.current = null
+    // The bubble for that send stays: Claude still writes the prompt to the transcript (as a branch it
+    // then drops from its context), so the next read would draw it again anyway.
+    setInput((cur) => (cur.trim() === '' ? restored : `${restored}\n${cur}`))
   }
 
   const scrollToLatest = () => {
@@ -851,10 +1109,6 @@ export function ChatPanel({
     el.scrollTop = el.scrollHeight
     markFollowing(true)
   }
-
-  // The optimistic bubbles sent into the CLI's queue mid-turn, drawn as "Queued" until the transcript
-  // has them. Object identity is enough: `applyTail` carries an unconfirmed send as the same object.
-  const queuedRef = useRef(new WeakSet<ChatMessage>())
 
   const sendOnce = useCallback(async () => {
     const text = input.trim()
@@ -899,9 +1153,19 @@ export function ChatPanel({
     // Optimistic: show the prompt immediately. A live read keeps it until the transcript carries it
     // (`carryUnconfirmed`); the turn-end reload / ↻ reconcile from the transcript outright.
     setScreenBlock(null)
+    setSuggestion(null)
     justSentRef.current = true
+    lastSentRef.current = text
     const sent: ChatMessage = { role: 'user', parts: [{ kind: 'text', text }] }
-    if (mode === 'queue') queuedRef.current.add(sent)
+    if (mode === 'queue') {
+      let afterKey: number | null = null
+      for (const m of threadRef.current.messages) {
+        if (m.key !== undefined && (afterKey === null || m.key > afterKey)) afterKey = m.key
+      }
+      const id = uuid()
+      queuedRef.current.set(sent, id)
+      rememberQueuedSend(nodeId, { id, identity, text, afterKey })
+    }
     setThread((t) => ({ ...t, messages: [...t.messages, sent] }))
     setOptimistic(true)
     setInput('')
@@ -928,7 +1192,7 @@ export function ChatPanel({
       }
       commandReadTimerRef.current = setTimeout(fire, CHAT_LIVE_RELOAD_MIN_MS)
     }
-  }, [api, input, nodeId, agentId, onShowTerminal, pollScreen])
+  }, [api, input, nodeId, agentId, identity, onShowTerminal, pollScreen])
   // A send in flight. A typed send (core/typed-input.ts, claude) takes a moment — core waits for the
   // pane to show the text before it presses Enter — and the draft is only cleared once it lands, so
   // a second Enter in that window would send the same prompt twice. Ignore it instead.
@@ -983,7 +1247,8 @@ export function ChatPanel({
   // request or question lands MID-turn, and folding on it would close the run on every prompt).
   // A prompt queued meanwhile is drawn at the very end, but is not the turn's output: the tail is
   // measured before it (`isQueued`; the set gains a send before the thread does, so it is current).
-  const liveTurn = refusal === 'working' || refusal === 'dialog'
+  // A subagent's thread is live while the SUBAGENT runs; its parent's state says nothing about it.
+  const liveTurn = subagent !== undefined ? subagent.working === true : refusal === 'working' || refusal === 'dialog'
   const toolGroups = useMemo(
     () => groupToolCalls(messages, { foldTail: !liveTurn, isQueued: (m) => queuedRef.current.has(m) }),
     [messages, liveTurn]
@@ -1023,6 +1288,20 @@ export function ChatPanel({
     ) : p.kind === 'image' ? (
       // An image the user attached to the prompt (the opt-in `rich` read): a thumbnail, click to enlarge.
       <ChatImage key={key} mediaType={p.mediaType} data={p.data} />
+    ) : p.kind === 'teammate' ? (
+      // A teammate's message (the opt-in `rich` read). A message of them is drawn whole below, so a
+      // run from one teammate folds into one row; this is the part on its own.
+      <ChatTeammateMessage key={key} parts={[p]} Markdown={MarkdownText} />
+    ) : p.kind === 'interrupt' ? (
+      // The user interrupted the turn (the opt-in `rich` read). Claude saves that as a user record,
+      // but the user did not type it: drawn as Claude's own TUI line, hanging off what came before.
+      <div key={key} className="term-chat__interrupt">
+        <span className="term-chat__interrupt-hook" aria-hidden="true">⎿</span>
+        {CLAUDE_INTERRUPT_LINE}
+      </div>
+    ) : p.kind === 'tool' && p.name === BASH_COMMAND_TOOL ? (
+      // A `!` command the user ran: the TUI's `! cmd` with its output's first line under a `⎿`.
+      <ChatShellCommand key={key} arg={p.arg} result={p.result} />
     ) : p.body && !staleTodo(p, i, latestTodo) ? (
       // A plan / question / the latest todo list is the content itself, not plumbing: shown
       // expanded, in full, flowing with the thread (no inner scroll box). The answer stays under it.
@@ -1083,7 +1362,16 @@ export function ChatPanel({
   return (
     // `data-chat-node-id`: which node's chat view this is — the mics that name only a node ask it
     // (lib/chatComposerDictation.ts `dictationTargetForNode`) so a take never reaches the hidden pane.
-    <div className="term-chat nodrag nowheel" data-chat-node-id={nodeId} onKeyDown={onPageKey}>
+    // `data-chat-readonly`: no composer here, so a quote for this node does not count it as an open
+    // chat view (lib/addQuoteToNode.ts `chatOpen`).
+    <div
+      className="term-chat nodrag nowheel"
+      data-chat-node-id={nodeId}
+      data-chat-readonly={readOnlyPanel ? '' : undefined}
+      onKeyDown={onPanelKey}
+      style={fontZoom.style}
+      {...fontZoom.zoomAttr}
+    >
       <div className="term-chat__bar">
         <span>{title ?? 'Chat'}</span>
         <span className="term-chat__bar-end">
@@ -1172,6 +1460,19 @@ export function ChatPanel({
                 </Fragment>
               )
             }
+            if (m.task) {
+              // A subagent's TASK — the prompt its parent wrote, the first record of its file. Not the
+              // person's words, so not their bubble: a labelled block heading the thread.
+              return (
+                <Fragment key={key}>
+                  {divider}
+                  <div className="term-chat__msg term-chat__task">
+                    <div className="term-chat__task-title">Task</div>
+                    {m.parts.map((p, j) => (drawsAt(i, j) ? renderPart(p, i, j) : null))}
+                  </div>
+                </Fragment>
+              )
+            }
             const queued = queuedRef.current.has(m)
             return (
               <Fragment key={key}>
@@ -1181,12 +1482,18 @@ export function ChatPanel({
                     queued ? ' term-chat__msg--queued' : ''
                   }`}
                 >
-                  {m.parts.map((p, j) => {
-                    if (!drawsAt(i, j)) return null
-                    const group = toolGroups.groupAt.get(partPosition(i, j))
-                    if (group) return <ChatToolGroup key={group.key} messages={messages} group={group} renderPart={renderPart} />
-                    return renderPart(p, i, j)
-                  })}
+                  {isTeammateMessage(m) ? (
+                    // A teammate's messages (the opt-in `rich` read), drawn whole so a run from one
+                    // teammate folds into one row, as Claude Code's TUI does.
+                    <ChatTeammateMessage parts={m.parts} Markdown={MarkdownText} />
+                  ) : (
+                    m.parts.map((p, j) => {
+                      if (!drawsAt(i, j)) return null
+                      const group = toolGroups.groupAt.get(partPosition(i, j))
+                      if (group) return <ChatToolGroup key={group.key} messages={messages} group={group} renderPart={renderPart} />
+                      return renderPart(p, i, j)
+                    })
+                  )}
                   {m.role === 'user' && m.at !== undefined && (
                     <time
                       className="term-chat__time term-chat__time--user"
@@ -1226,9 +1533,10 @@ export function ChatPanel({
             </div>
           )}
         </div>
+        {quoteTarget !== null && <ChatQuoteButton containerRef={msgsRef} targetNodeId={quoteTarget} onAdd={addQuote} />}
         {!following && messages.length > 0 && (
-          // The Live chat drawer's "N new messages ↓" pill (LiveChatDrawer.tsx), plus a bare "↓" while
-          // nothing new has come in: here the thread is also read back from deep in its history.
+          // An "N new messages ↓" pill, plus a bare "↓" while nothing new has come in: the thread is
+          // also read back from deep in its history.
           <button
             type="button"
             className="confirm__btn primary term-chat__to-latest"
@@ -1242,7 +1550,7 @@ export function ChatPanel({
           </button>
         )}
       </div>
-      {!readOnly && (
+      {!readOnlyPanel && (
         <ChatComposer
           nodeId={nodeId}
           sessionId={sessionId}
@@ -1251,15 +1559,19 @@ export function ChatPanel({
           value={input}
           onChange={setInput}
           onSend={() => void send()}
-          placeholder={chatComposerPlaceholder({
-            readonly,
-            refusal,
-            agentLabel,
-            chip: mdChip,
-            answerOnCard: answerCard !== null,
-            sendMode,
-            screen: screenBlock?.live === true ? screenBlock.kind : null
-          })}
+          placeholder={
+            shownSuggestion ??
+            chatComposerPlaceholder({
+              readonly,
+              refusal,
+              agentLabel,
+              chip: mdChip,
+              answerOnCard: answerCard !== null,
+              sendMode,
+              screen: screenBlock?.live === true ? screenBlock.kind : null
+            })
+          }
+          suggestion={shownSuggestion}
           // A dialog the POLL found is also cleared by it; one a refused send found is not (a remote
           // pane is never polled), so that one leaves the draft editable for the resend.
           disabled={readonly || composerStandsDown(refusal) || screenBlock?.live === true}

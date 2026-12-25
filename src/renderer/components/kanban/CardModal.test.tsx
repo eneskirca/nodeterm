@@ -15,13 +15,19 @@ vi.mock('../../session/session', async () => {
   return {
     useSession: () => ({
       api: {
-        pty: { generateName: vi.fn(async () => ({ ok: true, message: 'AI Name' })) },
+        pty: {
+          generateName: vi.fn(async () => ({ ok: true, message: 'AI Name' })),
+          putChatDraft: vi.fn(async () => ({ put: false, reason: 'empty' })),
+          takeChatDraft: vi.fn(async () => ({ taken: false, reason: 'empty' }))
+        },
         shell: { openExternal: vi.fn(async () => {}) }
       }
     }),
     agentStatusForProject: () => defaultAgentStatus,
     useSessionRegistryVersion: () => 0,
-    useSessionStores: () => ({ agentStatus: defaultAgentStatus })
+    useSessionStores: () => ({ agentStatus: defaultAgentStatus }),
+    // The modal's subagent list is gated off for a relay / team tab; none of these cards is one.
+    isRemoteProjectId: () => false
   }
 })
 

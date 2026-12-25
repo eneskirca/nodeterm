@@ -881,6 +881,38 @@ writes (xterm.js emits each reply as its own data event, so a mixed write is a p
 the gate for the session's life (a pane app's DCS-passthrough query shows up as the same `ESC[c` and
 gets exactly one answer).
 
+**One tmux socket per host, whichever side opens the project (2026-11).** An SSH project's sessions
+live on the host's `node-terminal` socket — the SAME socket a nodeterm running ON that host uses
+(`RMT_TMUX_SOCKET === TMUX_SOCKET`, pinned by `core/remote-ssh/unified-socket.test.ts`). Both sides
+read the same `.nodeterm/project.json` and name every session `nt-<nodeId>`, so the socket was the
+only thing keeping them apart: with its own `nodeterm-rmt` socket (2026-06 → 2026-11) a canvas opened
+locally on the server and the same folder opened over SSH from a laptop were two tmux servers holding
+same-named sessions that never saw each other, and every switch of machines cold-restored into a
+fresh shell (field report; issue #1319 was the mobile half of it). The original "never collide with
+the user's own tmux" rationale is satisfied by `node-terminal` already — the user's own tmux is on
+`default`. `nodeterm-rmt` survives as `LEGACY_RMT_TMUX_SOCKET`, and **a session an older build left
+there is ADOPTED in place, never shadowed**: nothing is CREATED on it, but every remote command
+about ONE session first asks the host which socket holds that name (`sessionSocketProbe` →
+`sessionTmuxCmd`, `control-master.ts`) and targets it — attach, write, capture, pane queries, kill —
+and the warm/cold list (`remoteListSessionsArgs`) reads both sockets, so an adopted session reads
+WARM and nothing is typed into it. The first-merged unification did the opposite ("cold-restore onto
+`node-terminal`, exactly as after a host reboot") and it was wrong in a way a reboot is not: a reboot
+ENDS the old process, an upgrade does not. Measured on the reporting host, 2026-11-15, first launch
+after the upgrade: 27 nodes respawned in one second, 13 of them into a bare `claude` with no
+`--resume`, while all 27 originals kept running detached on the legacy socket. Rules that fall out:
+**a new builder for a per-session remote tmux command goes through `sessionTmuxCmd` and names the
+socket as `SESSION_SOCKET_REF`, never `RMT_TMUX_SOCKET`** (a bare constant silently misses every
+adopted session); the unified socket wins when both hold the name; the probe is stateless on purpose
+(most of these commands run for nodes we hold no live session for). It is generated shell, so it is
+run for real under `/bin/sh` against a two-socket fake tmux in `adopt-legacy-socket.realsh.test.ts`
+— keep it that way. The sweeps, the reaper and the by-name kill still list the legacy socket for
+what no node claims. Do not give the SSH path
+a socket of its own again. **Known limit, deliberately out of scope here:** hook events reach ONE
+nodeterm — the endpoint baked into the session's env at creation, or the failover winner when that
+one is dead (`agents/hooks/managed-script.ts`) — so a session two machines share shows its RUNNING /
+NEEDS YOU badge on whichever side the hook reaches; the terminal and the work are shared, the badge
+is not yet.
+
 **A tmux client is not necessarily a watcher.** `SessionInfo.clients` is a COUNT
 (`#{session_attached}`), never a boolean, because one session can hold several: the app's painter,
 the user's own `tmux -L node-terminal attach`, a second nodeterm on the same socket, and our own
@@ -1487,7 +1519,16 @@ session (you can't keep a live OS process across a reboot):
   timer (`SCROLLBACK_SNAPSHOT_MS`) + on detach/quit (`tmux capture-pane -e`). On a cold start the
   renderer reads it via `pty.readScrollback` and writes it back into xterm (with a "session
   restored" separator). Warm reattach skips it (tmux already redraws). Deleted with the node in
-  `destroySession`.
+  `destroySession`. **That emulator replay is only for the non-tmux backends.** A fresh tmux
+  client puts xterm on the alternate screen at attach, so a snapshot written into xterm is hidden
+  an instant later and cannot be scrolled back to — the feature silently did nothing on every
+  local tmux terminal for months, with every decision test green. For a local tmux cold start the
+  caller passes `PtyCreateOptions.restoreScrollback`, core stages the snapshot and chains a
+  `run-shell` onto the same `new-session` that writes it to the new **pane's tty**
+  (`scrollbackSeedTmuxArgs`), so it is ordinary pane output tmux paints and keeps as history, and
+  answers `PtyCreateResult.scrollbackSeeded` so the renderer writes nothing (`seedPaint`'s
+  `coreSeeded`). Proven against a real tmux in `scrollback-seed.realtmux.test.ts`. **SSH-project
+  and Zellij nodes are not covered yet** — they still take the hidden emulator replay.
   **The periodic capture is paced, serialized and deduplicated** (`snapshotTick`,
   `core/scrollback-cadence.ts`). A working agent's spinner keeps its session dirty forever, so the
   old tick spawned a `capture-pane -S -1500` (an ssh exec for a remote node) and rewrote up to
@@ -1769,6 +1810,8 @@ tmux's own paste-through on the outer terminal (`tty_start_tty`, gated on the ou
 pane running `sleep 30`. It never toggled across pane switches, window switches, re-attach or
 co-attach. A constant is not a signal — so `term.modes.bracketedPasteMode` cannot stand in for the
 pane's state, however tempting the symmetry with `mouseTrackingMode` looks.
+(It IS what decides whether xterm frames a USER paste, which is why an emulator that missed that
+one attach-time enable pasted unframed — see "Seeding a fresh xterm", issue #1480.)
 
 **That paragraph is about a tmux CLIENT, and the SESSION HOST is the opposite case** (issue #686).
 On Windows there is no tmux, so nothing sits between the pane's app and the host's headless
@@ -1868,6 +1911,28 @@ seed** — the cases are:
   behavior (nothing re-applied), never a guess. The recycle banner ("session restarted by another
   user") is written AFTER the joiner's seed paint for the same reason — written before the alt
   switch, it sat in a buffer nobody could see.
+
+**Bracketed paste is the fourth thing a fresh or reset emulator loses, and the one that breaks
+INPUT** (issue #1480). xterm frames a USER paste (`ESC[200~ … ESC[201~`) only while its own
+`bracketedPasteMode` is set — one rule for the paste chord, the context menu, a dropped file's path
+and `term.paste`, in `TerminalNode` and `ModalTerminal` alike — and tmux enables that mode on a
+client ONCE, at attach. An emulator that misses the enable pastes raw text, and every newline is an
+Enter to the agent in the pane. Three places lost it, and each has its own guard:
+(1) **the attach bytes were flushed at nobody** — a session id reaches the client only in
+`create()`'s answer, `flush` runs on an 8 ms timer regardless, and a warm local reattach awaits the
+stale-cwd probe AFTER the spawn (observed once in the first 12 reattaches measured, none in ~200
+after: rare, load-dependent, and certain when the probe outlasts the attach — the whole first chunk
+goes, the alternate-screen switch and the first paint with it). `holdOutputForCreate` buffers a real tmux
+client's output until the create answers; **never add an `await` between `spawnSession` and the
+answer without that hold covering it** (not for the session host: its attach is seeded from
+`ready.screen`, and held bytes would paint twice). (2) **a joiner** is told by
+`PtyCreateResult.coAttachPaste`, which is NOT tmux-gated like its neighbours: core reads the mode
+off the stream itself (`core/paste-mode-tracker.ts`), so a plain shell's joiner frames exactly when
+the shell asked and never otherwise. Write join-time modes through `coAttachModesSeq`, the one
+function both xterm owners call. (3) **`repaintResync`'s reset** carries the mode over (read off
+the emulator just before `reset()`), for every backend. None of this says what the PANE's app
+asked for — tmux decides that and strips the frame itself; programmatic writes still go through
+`paste-buffer -p`. Real-tmux proof: `test/acceptance/paste-framing.realtmux.test.ts`.
 
 xterm's own `scrollback` (`xtermScrollback(settings.tmuxScrollback)`, floored at 1000, capped at
 `XTERM_SCROLLBACK_MAX` = 10000) is kept for the sessions tmux does *not* back (a plain shell when
@@ -2920,6 +2985,16 @@ its agent status" under Hosted team relay.
   the shared mapping. Desktop and Server Edition use the same core handler; relay tabs deliberately
   do not apply this machine's gateway to another core. Mobile needs a settings/model-picker surface
   before it can expose the feature.
+  **A canvas-control `--model` (and a spawn-team role's `model`) is refused at open time ONLY on a
+  confident negative** (issue #519, `renderer/lib/modelRefusal.ts`): an agent in
+  `GATEWAY_LIST_AUTHORITATIVE` (claude, copilot; NOT codex, which ignores the `OPENAI_BASE_URL` we
+  emit, measured on 0.163.0) launching through the gateway (not subscription mode, not a relay tab
+  or SSH project, no project agent env, no global or project launch override), a finished non-empty
+  wildcard-free discovery read OF THE CURRENT saved settings (`useModelGateway.forKey`), and an id
+  absent from it AND from a fresh re-read (provider prefix, case and a one-sided snapshot date
+  tolerated; claude's own aliases always pass). Every other case passes through, as before. Never widen it to a guessed
+  list: a false refusal blocks an orchestrator, a pass-through costs one failed turn. Server
+  Edition's headless control has no catalogue and passes through.
 - **Grok** (`@xai-official/grok` 1.0.0, builtin since 2026-08) — in `AGENT_HOOK_TARGETS`,
   `RESUMABLE_AGENTS`, `RENAME_CAPABLE`, `PERMISSION_MODE_CAPABLE`, `CANVAS_CONTROL_CAPABLE`,
   `CONTEXT_LINK_CAPABLE`, `CHAT_CAPABLE`, `TRANSFER_SOURCE_CAPABLE`, `USAGE_CAPABLE`,
@@ -3125,8 +3200,25 @@ its agent status" under Hosted team relay.
 - **opencode in the ⌘M chat view** (2026-09-28, opencode 1.18.25 measured) — opencode has NO
   transcript file (SQLite since 1.18; that database also holds its account tokens and is never
   opened), so `readChatTranscript` routes `capabilityAgentId(agentId) === 'opencode'` to
-  `core/opencode-chat.ts`, which runs `opencode export <sessionId>` (argv only, no flag an older
-  yargs-strict CLI might refuse) and parses the one JSON document into claude's `ChatMessage` shape:
+  `core/opencode-chat.ts`, which runs the session export (`core/opencode-export.ts`, shared with
+  Context Link) and parses the one JSON document into claude's `ChatMessage` shape. **The export
+  has two spellings and NO single one works on both lines** (issue #1438, measured on
+  @opencode/cli 2.2.7 and opencode-ai 1.18.33): 1.x is `opencode export <id>` (argv only — a
+  yargs-strict CLI exits on an unknown flag); 2.x refuses that with usage text + `Unexpected
+  positional argument` and wants `opencode session export --standalone <id>`, which 1.x does not
+  know. 1.x's is tried first, 2.x's ONLY on that measured refusal (a timeout or a locked database
+  must not buy a second ~1.5 s spawn), and the spelling that answered is remembered per binary.
+  **`--standalone` is not optional**: without it 2.x talks to its shared background service and
+  STARTS it when it is not running — a daemon that outlives the read (the same trap as #1136) —
+  and fails outright when the service port is taken. The SSH leg of Context Link has no second
+  round trip, so it is one generated `sh -c` line (`remoteOpencodeExportCommand`) that holds the
+  first spelling's stdout back until it succeeds; it is run under a real `/bin/sh` in
+  `opencode-export.test.ts`. **The document's messages also changed shape in 2.x** — flat records
+  discriminated by `type` (`user {text}`, `assistant {content[]}`, `shell`, `compaction`, harness
+  and bookkeeping types) instead of `{info:{role}, parts[]}` — and BOTH readers
+  (`parseOpencodeExport`, `linesFromOpencodeExport`) carry a branch per shape; only the
+  user / assistant-text / completed-tool path was seen in a real 2.x export, the rest is composed
+  from the schema in the shipped binary. The mapping below is 1.x's; 2.x's is in the fixtures README:
   user/assistant text, tool chips (arg by an opencode key order, result = 3 lines / 500 units,
   `Error: …` on a failed call), `[name] message` for an errored turn, compaction/subtask chips,
   `at` from `time.created`, `model`/`effort` from the newest assistant's `modelID`/`variant`.
@@ -3548,7 +3640,19 @@ its agent status" under Hosted team relay.
   `settings` block (`claudePermissionMode`/`autoSupported`/`claudeAccounts`) so the phone can
   launch agents with the desktop's permission mode + managed accounts, and SSH slices get their
   **per-host** settings (remote CLI caps + host-matched accounts) injected via
-  `remote-status-push`'s `settingsFor` dep. `settings.customAgents` (`[{id, label, baseAgent?,
+  `remote-status-push`'s `settingsFor` dep. **`settings.claudeSessionIdFlag`** (present only as
+  `true`) is how a phone-started node gets the persisted conversation id every canvas-minted node
+  has: the phone launches `claude --session-id <uuid>` only when the HOST's own `claude --help`
+  advertised the flag (an unknown option makes claude exit), then hands that id over with the node
+  it registers — `RemoteNodeInput.agentSessionId` on `projects.registerNode`, the same key in the
+  node it writes over direct SSH — and `appendProjectNode` persists it as `data.agentSessionId`.
+  Before this a phone node had ONE route to its session (a hook event reaching this desktop), so
+  whenever none had arrived its ⌘M fell back to the markdown view, its title never adopted the
+  session name and a cold restore relaunched blank. Three writers publish the block and each must
+  answer with the probe for the machine its file describes — local claude caps in both shells, the
+  host's own probe (`core/remote-ssh/claude-session-id-probe.ts`) for an SSH slice; all three go
+  through `mirrorClaudeSessionIdFlag` and are pinned in `mirror-session-id-flag.test.ts`.
+  `settings.customAgents` (`[{id, label, baseAgent?,
   binaries}]`) lets the phone chat with a custom agent: built ONLY by `core/mirror-custom-agents.ts`
   (one definition for all three providers — local file, which relay `projects.list` also serves,
   SSH slices, Server Edition), `binaries` = `binariesFor` from the pane-owner predicate, published
@@ -4264,7 +4368,10 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
     `customTitle` (the `/rename` name) else the latest `ai-title`'s `aiTitle` (auto name). Exposed
     over `pty.readSessionName`. `TerminalNode` polls it (~4 s) **only once this node's own sessionId
     is known** and **while the title still auto-tracks** (`data.titleAuto`, default true on agent
-    nodes), and adopts it as the `title`. `term.onTitleChange` now feeds the `session` chip only.
+    nodes), and adopts it as the `title`. `term.onTitleChange` now feeds the `session` chip only,
+    through `sessionNameFromTitle` (`lib/sessionTitle.ts`): the CLI animates a spinner in its title
+    (`◐ name` / `◑ name` / `✳ name`), and an uncleaned frame is a new `session` value, so each one
+    rewrote the whole `nodeterm.agentStatus` table (loop items included).
     **A poll of an unchanged transcript reads no bytes**: the local read is gated on the resolved
     path's (size, mtime) (`titleCache`, bounded at 500, a failed tail read never cached), and the
     remote one (`main/remote-title-reader.ts`) on the remote context tail's `offsetFor` for the SAME
@@ -4351,6 +4458,16 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   a turn boundary in `assistantTurnEnds`) and fences a human paste's `<pasted_content>` span (the
   CLI's own 4-hex-id grammar only; titles keep the raw text) — all `indexOf` scans, never a
   backtracking regex (quadratic on unclosed tags); exact rules in `src/shared/chat-fixtures/README.md`.
+  **An agent team's teammate writing to the lead is one more of these** (`core/chat-teammate.ts`,
+  README rule 2b): a user record with NO `origin`, `promptSource` or `isMeta` (measured on CLI
+  2.1.285–2.1.316), the "Another Claude session sent a message:" line, one or more
+  `<teammate-message teammate_id="…">` elements (a markdown body, or an `idle_notification` JSON
+  object) and a fixed trailer. On the wire it is one `Agent message` chip; the desktop's `rich` read
+  draws a `teammate` part per element instead, as Claude Code's TUI does: an idle notification is a
+  status line ("✓ Teammate @pc-02 finished") with a one-line preview, and consecutive plain
+  messages from one teammate fold into one "N messages from @x" row (`nodes/ChatTeammate.tsx`). The
+  missing `origin` is the human guard: a person who types or pastes the same text is recorded with
+  `origin.kind:"human"` / `promptSource:"typed"` and keeps their bubble.
   **Paged reads (2026-09).** `chat.readTranscript` takes a trailing optional `page`
   (`{before?, maxBytes?}`, `shared/chat-page.ts`). Absent = the legacy 5 MB-tail read, byte for byte
   (result is exactly `{messages, found}`). Present = ONE window of at most `maxBytes` (clamped
@@ -4407,7 +4524,10 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   `renderer/lib/chatSendGate.ts`), with ONE exception: `working` for an agent in
   `INPUT_QUEUE_CAPABLE` (claude — measured: a prompt submitted mid-turn waits in Claude Code's own
   queue and reaches the model at the next tool boundary), where Enter QUEUES (`chatSendMode`) and
-  the bubble reads "Queued" until the transcript has it. Only a plain prompt queues (`canQueue`):
+  the bubble reads "Queued" until the transcript has it. The bubble is kept per node in
+  `state/chatQueued.ts` (in memory), so a panel remounted mid-turn (a project switch, the card
+  modal) draws it again; once the agent is not working the queue was delivered or pulled back
+  (Esc) and the entry is forgotten. Only a plain prompt queues (`canQueue`):
   a slash command or `!` line mid-turn is unmeasured and waits. While the agent works the textarea
   stays editable for every agent (`composerStandsDown`) — only sending is gated. Never in
   `waiting`/`blocked`:
@@ -4434,7 +4554,12 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   the dialog check `sendChatPrompt` makes is seconds old by then, and an Enter into a dialog that
   opened meanwhile would ANSWER it — the text stays in the composer and the caller hears
   `pasted-not-submitted`. The panel ignores a second Enter while a send is in flight (the draft is
-  cleared only once it lands). **"The text arrived" is read from the COMPOSER, never counted
+  cleared only once it lands). **A backslash is never typed right before a line break or the Enter**
+  (MEASURED, 2.1.319): the composer reads `\` + Enter and `\` + M-Enter alike as "new line" and eats
+  the backslash, so a `!` command's continuation lines ran as separate commands and a message ending
+  in `\` was never sent. A line's trailing backslashes are typed after its line break (Left, the
+  run, Right; `typedRecords`), and a message ending in one is submitted with Left then Enter
+  (`cursorLeftFirst`). **"The text arrived" is read from the COMPOSER, never counted
   across the screen** (`TypedSurface.draftOf` → `readClaudeDraft`, on a styled capture so the dim
   placeholder is not draft text): the draft must end with the message's tail and differ from the
   draft before typing. Typing also clears the placeholder and shortens the status line ("· ← for
@@ -4442,6 +4567,31 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   elsewhere; the screen-wide count never rose and every such send ended `pasted-not-submitted` with
   the answer sitting in the box. The screen-wide count stays only as the fallback for a poll with
   no readable input box (a draft too tall for the box reader).
+  **Esc in the chat view interrupts a running turn** (`lib/chatEscInterrupt.ts`, core
+  `PtyManager.interruptChat`, `pty:interrupt-chat`), as Esc in the terminal would. Only when ALL of:
+  the agent is in `CHAT_INTERRUPT_CAPABLE` (claude, MEASURED on 2.1.318), the state is `working`
+  (idle, two Escs open Claude's rewind picker, which fires no hook; blocked/waiting, Esc cancels the
+  dialog), and the composer is EMPTY (with a draft, Esc means "never mind"). Core reads the screen
+  first and refuses on a dialog, then sends a lone Esc through `sendPaneKeys`. An Esc before the
+  reply's first token makes Claude put the prompt back into its own input box (measured 0.05-0.11 s);
+  core takes it back out ONLY when the box holds the chat view's last send, and hands it to the
+  composer. It clears the box with Ctrl-U, never Ctrl-C: Ctrl-C clears it too but then arms
+  "Press Ctrl-C again to exit" for a few seconds. MEASURED on 2.1.319: one Ctrl-U clears one WRAPPED
+  ROW, not a whole line, and the box stops growing at about half the pane's height and scrolls, so a
+  long prompt shows only its end. So "holds the last send" accepts that end, each burst is two
+  Ctrl-Us per row on screen (`readClaudeDraftBox`) plus spares, and bursts repeat while what is left
+  ends earlier in the sent text (`endsEarlierIn`). Claude still writes such a prompt to the
+  transcript as a branch it drops from its context; the reader hides it once the re-sent prompt
+  is in the same read (`abandonedPromptUuids`: a childless prompt with a later non-tool-result
+  sibling under the same `parentUuid`). The panel also makes the terminal's interrupt guess
+  (`inferInterruptAfterSettle`), since an early Esc writes no transcript marker.
+  **An interrupt is drawn as Claude draws it, not as a user bubble.** Claude saves its marker
+  (`CLAUDE_INTERRUPT_MARKERS`, now in `shared/agents/claude-interrupt.ts`, shared with the context
+  tail) as a USER record. On the `rich` read the parser turns it into an `interrupt` part on the
+  assistant side, drawn as `⎿ Interrupted · What should Claude do instead?`, and a tool call it
+  cancelled shows "Interrupted" instead of Claude's canned "The user doesn't want to proceed…"
+  result. Without `rich` (the phone's `chat.page`, the golden fixtures) nothing changes; the iOS
+  reader owes the same treatment (@eneskirca).
   **The agent's OWN dialogs are read off the screen** (`shared/agents/claude-screen.ts`, claude
   only — `SCREEN_DIALOG_READABLE`). The folder-trust prompt, `/model` and one-time setup questions
   fire NO hook, so the state gate above reads `done` while one owns the keyboard, and a paste into
@@ -4454,6 +4604,26 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   re-reads at once; unknown focus polls), to disable the composer and show the dialog's lines; SSH and relay panes are not polled (a round trip per read) and rely
   on the send-time check. Another CLI's layout would read as a permanent dialog, so an agent joins
   the list only with its own measured reader.
+  The live box must end within `BOX_TAIL_LINES` (8) non-blank lines of the bottom, so an old box in
+  the history is not taken for it; the agent list Claude Code draws under its status lines while
+  background agents or teammates run (`● main`, `○ <name> …` rows, `↓ N more`; measured on 2.1.319)
+  does not count toward those lines (`isAgentListLine`). Before that, five agents were enough for the
+  view to say the input box was not on screen.
+  **Claude's suggested next prompt is the composer's placeholder** (`readClaudeSuggestion`,
+  `pty.readChatScreen`). A few seconds after a turn ends, and only when there is an obvious next
+  step, Claude draws a suggestion as plain DIM text on its prompt line (MEASURED on 2.1.318); → in
+  its TUI accepts it, and → in an EMPTY composer does the same here: it fills the draft with the
+  caret at the end, and nothing is sent. The poll now makes ONE styled read for both the dialog
+  check and the suggestion (a styled capture is the only way to tell dim text from a draft; a pane
+  with no styled capture still gets the dialog check from the plain one). Two other dim texts sit
+  in the same place and are refused: the fresh-session tips (always `Try "…"`) and `Press up to
+  edit queued messages`. Shown only while a message could be sent and no dialog is on screen;
+  cleared on every state change and on send. Claude draws it 1.1-2.2 s after the turn ends
+  (measured, 5 turns), and the 2 s poll added up to 2 s more, which read as a lag; so after a turn
+  ends a local pane is read every 300 ms for up to 5 s, stopping at the first suggestion
+  (`SUGGESTION_BURST_MS`, at most ~15 extra reads per turn). An SSH node is never polled, so it is
+  read twice after each turn (`REMOTE_SUGGESTION_READ_DELAYS_MS`, 2.5 s and 6 s); relay tabs offer
+  none.
   **Live progress (2026-09).** While the agent works, a `role=status` row closes the thread (the ONE
   spinner + the placeholder's own "<agent> is working…"/"waiting for an answer" sentence; optimistic
   right after a send, bounded by `CHAT_OPTIMISTIC_WORKING_MS`), and every hook event re-reads the
@@ -4544,6 +4714,41 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   terminal equivalent. Surfaces: Desktop + Server Edition identical (dictation and uploads already
   bridge — `files.saveUpload`, `speech.*`); SSH nodes upload to the host; kanban card modal shares
   ChatPanel and wires both props; relay tabs keep the panel's existing refusal; mobile N/A.
+  **Its height** (`lib/chatComposerHeight.ts`): the textarea grows with the draft until the whole
+  composer fills half the INNER space (top of `.term-chat__thread` to the bottom of the composer,
+  never the whole panel), or keeps the height the user dragged the grip on its top edge to
+  (localStorage, one value for every composer; double-click / Enter on the grip = auto again). The
+  `/` and `@` menu takes at most 240px, half the inner space and the room above the composer
+  (`completeMenuMax` → `--chat-complete-max`), so a tall box cannot push it under the panel header.
+  Heights are layout pixels: a drag divides by the canvas zoom.
+  **The draft is not component state** (`state/chatDraft.ts`): ChatPanel unmounts on every project
+  switch, and a `useState` draft was lost with it. It is keyed by node id (the canvas node and the
+  card modal share one draft) and persisted to localStorage (`nodeterm.chatDrafts`, machine-local),
+  so it survives a reload and a restart as the TUI's own input box does in tmux. Writes are
+  debounced, flushed on pagehide, and merge only this window's changes into the stored map (two
+  Server Edition tabs); bounded by age (30 days), count (50) and size (32,000 chars stays in memory
+  only). Pruned by age, not node existence: a closed project still holds its nodes.
+  **Shell mode is drawn as Claude Code's TUI draws it** (`lib/chatShellMode.ts`, claude and custom
+  agents built on it; MEASURED on 2.1.319): a draft starting with `!` — typed into an empty box or at
+  the start of existing text, the TUI's rule — shows its `!` in `--sys-pink` beside the textarea, not
+  in it, with a pink border and the TUI's own "! for shell mode" under the box; Backspace at the very
+  start leaves it. The DRAFT keeps the `!` (it is what the send types and what puts the TUI in shell
+  mode); only the display changes, and the completion/highlight stand down (the caret snapshot holds
+  the shown text, not the draft). The `!` slot is always rendered so the textarea is never remounted.
+  A `!` command in the THREAD (`nodes/ChatShellCommand.tsx`) is the TUI's `! cmd` with its output's
+  first line under a `⎿`, opening to the whole output: the reader keeps a bash-family output's lines
+  (`BASH_OUTPUT_MAX`, 16384) instead of `summarizeResult`, and gives a command that printed nothing
+  `result: ""` (chat-fixtures README rules 4-5).
+  **A draft carries across the user's own ⌘M flip** (`lib/chatDraftCarry.ts`, claude only; core
+  `putChatDraft` / `takeChatDraft`). It MOVES, never copies, so it is never sent twice: chat → terminal
+  types it unsent (`sendTyped`, `submit: false`) into an EMPTY input box only; terminal → chat takes
+  only what `readClaudeDraftLine` can read back exactly (one row, the `❯` prompt, no `[Pasted text…]`
+  placeholder — MEASURED on 2.1.319: a wrap and an M-Enter newline draw the same, and the wrap drops
+  the space at the break), clears it with Ctrl-E Ctrl-U (Ctrl-U alone keeps what is right of a moved
+  cursor), and hands it over only once the box reads empty. Anything else stays put and is named
+  (a note under the chat box, or a toast). Only the chord and the header toggle carry; the composer's
+  own flips (`onShowTerminal`: a `/model` label, an interactive built-in) never do, a picker having
+  just opened there (`chat-draft-carry-wiring.test.ts`).
   Fix-round rules (same day): the composer is its OWN component (`nodes/ChatComposer.tsx`) so the
   thread and the composer restyle independently. A label click is an explicit "go to the
   terminal", so the flip FOCUSES the xterm whatever its entry state was
@@ -4566,14 +4771,25 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   highlight or fill its "Other" field (the overlay types with `enter: false`, so nothing submits).
   **Every mic that names only a NODE** — the terminal header mic, the card modal's header mic, the
   Dock mic and the shortcut fallback (selected terminal / open card) — goes through
-  `dictationTargetForNode`: while that node's chat view is up (`.term-chat[data-chat-node-id]`) the
-  take goes to its mounted composer (the card modal's own when the modal is open for that node, so
-  a modal showing the LIVE terminal still targets it), a chat view with no composer refuses, and
-  otherwise it is the terminal as before. Every refusal says so in one `nodeterm:toast`
-  (`announceChatDictationRefusal`, naming the composer mic) instead of a silent dead key.
+  `dictationTargetForNode`: while that node's LIVE chat view is up (`LIVE_CHAT_VIEW`,
+  `.term-chat:not([data-chat-readonly])`: a read-only view never counts, here or in
+  `shortcutDictationFocus`, since a subagent card's thread carries its PARENT's id and a closed
+  transcript lies over no pane) the take goes to its mounted composer (the card modal's own when
+  the modal is open for that node, so a modal showing the LIVE terminal still targets it), a chat
+  view with no composer refuses, and otherwise it is the terminal as before. Every refusal says so
+  in one `nodeterm:toast` (`announceChatDictationRefusal`, naming the composer mic) instead of a
+  silent dead key.
 - **The composer completes `/` and `@` (2026-09-30).** Typing `/` at the START of the message (after
-  optional whitespace — every CLI measured reads `/x` mid-sentence as text) opens a menu of the
-  node's CATALOG; `@` at the start of a word opens the node's files. Arrows move, Enter/Tab ACCEPT,
+  optional whitespace) opens a menu of the node's CATALOG, and so does a `/` after whitespace anywhere
+  in the message once a character follows it (2026-11-05, matching Claude Code 2.1.318's TUI, which
+  opens its menu there too: `please use /tid`; never inside a word or path, `src/tid`). Mid-message a
+  `/name` is text the model reads (a skill it may use), not a command the CLI runs, so the
+  interactive-built-in flip (`isInteractiveBuiltin`) still looks at the start only. `@` at the start
+  of a word opens the node's files. **A known `/command` is colored, as the TUI colors it**
+  (`lib/chatComposerHighlight.ts`): a textarea cannot color part of its text, so while the draft holds
+  one the textarea's text goes transparent and a layer behind it draws the same text (same box, font,
+  padding and wrap; nothing that changes a glyph's width), and spell checking is off for that draft
+  (a textarea checks all of its text or none). A draft with no known command renders as before. Arrows move, Enter/Tab ACCEPT,
   Esc closes the menu only (CardModal's capture-phase Esc already stands aside inside
   `.term-chat__compose`). **Accepting only inserts text** (`/name ` / `@path `): nothing is typed into
   the pane, and the send is still the composer's own gated Enter (`chatSendRefusal`) — completing
@@ -4615,6 +4831,21 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
     custom-commands reference). Precedence project > user > built-in, deduped by name. Other agents'
     custom locations were not measured, so they list none — a guessed location offers commands the
     CLI does not have.
+  - **Plugins, synced skills and `skillOverrides` (claude, LOCAL nodes; `claudeLocalExtras`)**,
+    measured 2026-11-05 against Claude Code 2.1.318's own `/` menu with test settings passed by
+    `--settings`. A plugin lists `/<plugin>:<skill>` and `/<plugin>:<command>` only when it is in
+    `<configDir>/plugins/installed_plugins.json` AND `enabledPlugins["<plugin>@<marketplace>"]` is
+    `true` (user < project < local settings); a plugin only in the cache, a disabled one, or a
+    `project`/`local` install for another folder lists nothing. Files come from the install's
+    `installPath` (older cached versions are ignored), the plugin manifest's `skills` / `commands`
+    paths when it names them (a listed folder holding a SKILL.md is one skill), never a path outside
+    the plugin. claude.ai-synced skills (`<configDir>/skills/synced/<bucket>/<name>/SKILL.md`) list
+    as `/<name>`. `skillOverrides: "off"` hides a user, project or synced skill (`"<name>"`, and for a
+    synced one `"anthropic-skills:<name>"`); `name-only` and `user-invocable-only` keep it; nothing
+    hides a PLUGIN's skill that way (measured). Note that Claude Code's `/skills` menu writes to the
+    folder's `.claude/settings.local.json`, so an "off" there applies to that folder only. **SSH nodes
+    do not get any of this yet** (the remote leg reads the base roots only): a follow-up needs the
+    host's settings and `installed_plugins.json`, i.e. a second round trip.
   - **A PROJECT root follows no symlink, at any level** (`CatalogRoot.within`). A cloned repository's
     `.claude/commands/notes.md -> ~/.git-credentials` otherwise put the token-bearing first line in
     the menu and in the phone's catalog (reproduced in review, both legs). Locally entries are
@@ -4661,6 +4892,121 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
     remote (`workspaceStore.sshProjectIdForNode`), so it answers built-ins + `partial` there instead of
     reading the server's own `~/.claude`. Adopting it in nodeterm mobile is an iOS
     follow-up.
+- **Quote to chat — "Add to chat" on a selection (2026-11).** A selection in an agent's terminal or
+  ⌘M thread becomes a markdown quote for THAT agent, and nothing is ever sent: the person presses
+  Enter. Pure rules in `renderer/lib/quoteToChat.ts` (`buildQuote`, `planQuote`), effects in ONE
+  funnel, `addQuoteToNode` (`renderer/lib/addQuoteToNode.ts`, deps behind `QuoteDeps` /
+  `defaultQuoteDeps`). Every trigger goes through it, and a new place that quotes into a node must
+  too. Rules a refactor must keep:
+  - **The quote**: `stripTerminalControls` first (escape SEQUENCES whole; `sanitizeChatText` alone
+    drops only the ESC byte and would quote a colour change as `[31m`), then `sanitizeChatText`,
+    leading blank lines and trailing whitespace dropped. Not a full trim: the first line keeps its
+    indentation, so quoted code keeps its relative indent. Cut at `QUOTE_MAX_CHARS` (4,000 code
+    points; the "Quoted the first 4,000 characters" toast fires only once the quote LANDED, because
+    the app has one toast slot and a refusal must not be hidden by it), every line `> `, ending in
+    one blank line.
+  - **The leg follows what the person is looking at** (`planQuote`). The node's ⌘M view open →
+    appended to the node's chat draft (`state/chatDraft.ts`, one blank line apart) and the composer
+    focused with the caret at the end, whatever the agent is doing (a draft types nothing). The
+    terminal showing → an UNSENT paste at the agent's prompt, `pty.sendText(nodeId, quote,
+    {enter:false})` (dictation's Insert path; every backend implements it, and whether the Windows
+    session host answers `true` for it is an owed device check, (a) below), with the trailing
+    newlines STRIPPED: in an app that has not asked for bracketed paste a pasted newline reads as
+    Enter. Residual, stated: such an app also submits at every INNER newline; the agent CLIs ask for
+    bracketed paste, and tmux's `paste-buffer -p` frames it. Only a literal `true` is a landed write
+    (`pasted-not-submitted` and a rejection toast "Couldn't add the quote to the terminal."), and a
+    refused pane leg is NEVER redirected to the hidden draft: the person would not know where it went.
+  - **"Open" means a view the person can see.** `chatOpen` counts a `.term-chat` for the node that is
+    NOT `[data-chat-readonly]` (a subagent card's thread carries its parent's id; a closed
+    transcript has no composer). While a card modal is open it looks only inside `.kanban-modal`;
+    otherwise it takes the first match not on a board-covered canvas (`coveredByBoard`,
+    `lib/canvasCovered.ts`: the canvas stays mounted under the board, and a focus-mode node above it
+    still counts). `focusComposer` uses the same match, so a composer nobody can see never takes the
+    keyboard. So a quote from the card modal's terminal goes to the pane even while the canvas
+    node's ⌘M view is open under the board.
+  - **The pane leg's refusals**, each one toast with nothing typed and the draft untouched
+    (`QUOTE_REFUSAL_TEXT`): not an agent node; the CLI is not in the pane by the store's flags
+    (`agentProcessInPane`: hibernated, paused, dropped, exited); `blocked` / `waiting`, or a held
+    question / approval ticket (`held` / `pendingId`), because typed text would ANSWER the prompt;
+    then **the kernel's say, for every agent** — the same `chatPaneRefusal` call
+    (`lib/chatPaneGate.ts`, `pty.paneOwner` + the settings' custom agents) the ⌘M composer and the
+    phone make before they type. The flags are a hint, not proof: Codex and opencode announce no
+    session end, so after a `/quit` the state still reads `done`, and an agent killed without its
+    SessionEnd leaves a shell in the pane under the same flags. A quote at a shell prompt is one
+    reflexive Enter from running each `> …` line as an output redirection that creates or truncates
+    a file. A pane the kernel says the agent left is `agent-gone`; one it could not read is
+    `unverified` ("Could not confirm the agent is running in this terminal.", the composer's
+    wording), never typed. Last, for an agent
+    whose screen is readable (`SCREEN_DIALOG_READABLE`, claude), a `readChatScreen` that the
+    composer's own rule refuses (`claudeScreenBlocksInput`: `dialog`, or `no-prompt` = no input box
+    on screen). That read exists because the agent's own dialogs (folder trust, `/model`) fire no
+    hook, so the state says idle while one owns the keyboard. An unreadable SCREEN is not evidence
+    and types (the kernel has already placed the agent in the pane). `working` is allowed (typing
+    into the box while a turn runs is what a person does), and so is a non-empty box (the quote lands
+    at the cursor).
+  - **Triggers.** (1) The ⌘M thread: `ChatQuoteButton` (`nodes/ChatQuoteButton.tsx`) for a non-empty
+    selection whose anchor AND focus are inside one `.term-chat__msgs`. It is portaled to `<body>` at
+    the selection's last client rect (a fixed element inside React Flow's scaled viewport would
+    scale with it), its mousedown is prevented so the selection survives, and it hides on a
+    selection change, a scroll of the thread / inside it / of an ancestor (not an unrelated scroller:
+    a streaming xterm scrolls all the time), a wheel, a resize, a press anywhere but on the button,
+    and a focus move to anything outside the thread (both window capture). The last two exist
+    because the selection can outlive the click that leaves it: xterm's mousedown calls
+    `preventDefault()`, so clicking into another node's terminal keeps the document selection and
+    fires no selection change, and a sloppy-focus dwell moves the keyboard with no click at all. It
+    is not offered for a thread `checkVisibility()` says is not rendered or on a board-covered
+    canvas, and a `MutationObserver` on `data-nt-canvas` hides one already shown when a board opens.
+    **It owns Escape while it shows AND the keyboard is near the thread** (`escapeInScope`: inside
+    its chat panel, on the button, on `<body>`, or on an element holding the thread — a press on the
+    thread's text focuses the nearest focusable ancestor, React Flow's node wrapper on the canvas):
+    window capture, `stopImmediatePropagation`, one Escape hides it and goes no further, not to the
+    composer (whose Escape interrupts a turn) and not to the card modal, which also returns early on
+    `chatQuoteButtonShowing()` because both listen in the window capture phase and registration
+    order decides. With focus anywhere else (another node's terminal) the key is that surface's and
+    is left alone. `ChatPanel.quoteTargetNodeId`: absent = the panel's own node, `null`
+    = no button (`ClosedTranscriptDialog`). (2) The terminal: tmux clears its highlight AS it
+    copies, so the only moment the text exists here is the OSC 52 copy (`handleOsc52Write`'s
+    `notifyCopied`, after the write policy allowed it), plus the copy-on-select RELEASE for a
+    selection xterm owns (Option/Shift drag, a pane with no tmux), never `onSelectionChange` (search
+    hits and clears fire it too). Both feed `useTerminalQuote` (`terminal/useTerminalQuote.ts`), the
+    ONE glue the canvas node and the card modal's `ModalTerminal` share; TerminalNode publishes its
+    sink in a module-level `quoteSubs` beside `copySubs`, because those handlers outlive a park. It
+    offers a `QuotePill` for `QUOTE_OFFER_MS` (6 s; a newer copy replaces it) bottom-right, never on
+    the agent's bottom-left input line, clickable unlike the copy receipt, with mousedown prevented
+    so the terminal keeps the keyboard. The offer is gated AT THE COPY on `agentProcessInPane`,
+    enabled only for an agent node (the created agent, or one a hook identified) and never for a
+    hosted read-only seat, and NOT gated on `reportsOwnCopy` (claude takes a quote; only its receipt
+    stays off). `raised` is static per terminal (one notch up wherever the receipt can show), so the
+    pill never drops under the pointer when the 1.6 s receipt ends. The pill does NOT take Escape
+    (over a terminal, Escape interrupts the turn), and covering the terminal (⌘M face up, the modal's
+    `covered`) withdraws the offer. tmux sends OSC 52 to every client of the pane, so a copy in the
+    card modal also offers an invisible pill on the canvas node under the board (it expires). (3) A
+    subagent card's thread quotes to its PARENT (see **Subagent visualization**). Such a quote is
+    made on another node than its target, and when it lands in the target's pane it says so: the
+    info toast "Added to the agent's terminal." (`addQuoteToNode(…, { crossNode })`, which ChatPanel
+    passes for a subagent card's thread or a named other target; no toast for a same-node quote).
+    The canvas's `nodeterm:toast` listener draws an `info` toast as its fading info strip, beside the
+    `error` banner it always drew.
+  - **Surfaces.** Desktop and Server Edition: full (renderer plus the bridged `sendText` /
+    `readChatScreen`). SSH projects: full (pane writes ride the master). Kanban card modal: full,
+    its own ⌘M state decides the leg. Relay / team tab: the ⌘M thread reads nothing there
+    (transcript reads are refused), so there is no thread button; its OSC 52 copy is refused by
+    `osc52-policy`, so no copy-moment pill; an xterm-owned selection still offers one, and that
+    writes to the HOST's pane through the relay api, the place the person's own keys go (ruled),
+    after the host answered `pty.paneOwner` (editor-only, like `sendText`).
+    Mobile: N/A (follow-up: the phone's chat screen could offer a quote action).
+  - **Device checklist** (jsdom only so far): (a) Windows session host: `sendText(…, {enter:false})`
+    answers `true` (else every pane quote toasts a failure); (b) Claude: a multi-line pane quote
+    lands as one pasted block, nothing is submitted, and the next key continues after it; (c) the
+    thread button's place at a canvas zoom other than 100 % and under Liquid Glass (a middle-drag
+    pan, which fires no scroll or wheel event, no longer leaves it behind: the press hides it);
+    (d) the pill on a Codex node (receipt on, raised) and on a Claude node (receipt off); (e) the
+    card modal's terminal pill with the canvas node's ⌘M view open under the board → the pane;
+    (f) a relay tab's Option/Shift selection pill writes to the host's pane. No longer owed:
+    "select in A's thread, click B's pane, Escape reaches B" — the press hides the button whatever
+    the selection does, and an Escape with the keyboard outside the thread is never taken. A
+    selection change could still redraw the button while B has the keyboard (Chromium's selection
+    behaviour on that click is unmeasured); it would then not take B's Escape.
 - **Subagent visualization** (agents in `SUBAGENT_CAPABLE`) — `subagent-start`/`subagent-end`
   normalized events drive a transient `state/agentNodes.ts` store. For Claude they come from
   **Claude's own `SubagentStart`/`SubagentStop` hooks** whenever a session sends them (2026-09,
@@ -4702,6 +5048,17 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   saying one was ever launched. It costs Eco nothing either way, since an absent card and a `done`
   card are the same answer to `liveSubagents`. Renderer only: Desktop and Server Edition identical,
   Mobile N/A.
+  **An OPEN card is pinned (2026-11).** Expanding a card is reading it, so the turn boundary
+  (`clearFinishedForParent`) and `finish()`'s `autoHideFinished` drop both skip an expanded card,
+  which only turns done. Collapsing a finished card un-pins it: it goes at the NEXT boundary, or at
+  once under `autoHideFinished` (`toggleExpanded` drops it, a card the stale decay marked done
+  included, since the store cannot tell the two dones apart). Tidy (`tidyFanout`) drops every
+  `expanded` flag on purpose and follows the same rule. `clearForParent` (the parent is gone or its
+  session ended) still takes a pinned card, and `sweepStaleWorking` still only marks it done. Eco is
+  unaffected: a pinned card is `done`, and `liveSubagents` is "any card NOT done"
+  (`lib/hibernationCandidates.ts`); the bulk idle restart never reads the card store (it reads agent
+  state and `backgroundTaskAt`). The pin lives in memory like the cards: a renderer reload or an app
+  restart loses an open card. There is no cap on pinned cards: only an expanded card mounts a panel.
   (Subagents share the parent's process — no PTY.) Each card shows
   duration/tokens/tool-uses and **expands** (click) to a **live transcript**:
   `core/subagent-tail.ts` tails the subagent's own transcript file
@@ -4709,6 +5066,143 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   parent's transcript and the `agent_id`, `claudeSubagentTranscriptPath`; for a tool-path card
   matched by `tool_use_id` via the sibling `.meta.json`), read-only, formats each line (assistant
   text + tool calls + results), and streams chunks over `agent:subagent-activity` into the store.
+  That text stream is what every card but a native Claude one shows when expanded.
+  **A native Claude card reads as a conversation (2026-11).** Expanded and `chatReadable` (its
+  `agent` is the claude harness by `capabilityAgentId`, it is `native` — drawn from `SubagentStart`
+  with `subagentSignal === 'native'`, so its key IS the child's `agent_id`, a safe file-name token
+  (`isClaudeAgentId`) — and it recorded the parent's `sessionId`), the card's body is the ⌘M
+  `ChatPanel`, read-only, pointed at the subagent's own file: `subagent={{agentId: cardId,
+  working}}`, with `nodeId` / `sessionId` / `accountId` the PARENT's and `quoteTargetNodeId` the
+  parent (a selection in the thread offers "Add to chat" to the parent; the subagent has no message
+  box). Every other card (Codex, Grok, a tool-path card, no recorded session, a closed card) keeps
+  the text stream above, unchanged. Rules a refactor must keep:
+  - **The parent's identity is recorded at START** (`SubagentViz.sessionId` / `accountId` / `agent`
+    / `native`, set by `applyAgentEvent` from the event and the parent's FRESH status entry). The
+    first recorded value wins and `native` is sticky once true, so a later resume, restart or
+    account switch of the parent never repoints an open card, and a replay without the signal cannot
+    demote one. Two of those end the card instead: an in-place restart or an account switch quits
+    the parent's CLI, which fires SessionEnd, so `clearForParent` removes the card, pinned or not —
+    an opened card does not survive a parent restart. With no recorded account the card reads under
+    the parent node's own rule (`effectiveAccountId(data.accountId, observed, claudeAccounts)`,
+    TerminalNode's `accountForReads`). `core/subagent-replay.ts` now carries `subagentSignal`, so a
+    RUNNING card replayed after a reload stays native; a finished one is not replayed.
+  - **The size is a layout default, never stored**: `subagentCardSize` lays an open chat card out at
+    480 × 560 (an open text card 480 × 340, a closed one 230 × 96), and a size the person set wins.
+    A stored size is also the CLOSED size, so storing 480 × 560 on open would leave a big empty frame
+    around a closed header.
+  - **Live reads come from the CARD, never the parent.** `useSubagentReloadNonce` bumps ChatPanel's
+    `reloadNonce` when the card's `lastActivityAt` advances (subscribed outside render; at most once
+    per `CHAT_LIVE_RELOAD_MIN_MS`, with a trailing bump, through the panel's own throttle, single
+    flight and hidden-document hold), and on the working → done edge at 0 ms and at
+    `TURN_END_RELOAD_DELAYS_MS` (a stop can precede the last record). The panel skips the parent's
+    `onHookEvent` and turn-end reloads (its `nodeId` is the parent), its `liveTurn` follows
+    `subagent.working`, and as a read-only panel it does not subscribe to the parent's draft. The
+    transcript identity gains the subagent id, so the thread never merges with the parent's.
+  - The file's first record renders as a labelled **Task** block (`ChatMessage.task`), not as the
+    person's bubble. A finished card puts its report (result, then the stats line) under the thread;
+    the stats line is NOT `nodrag`, because it is the one strip left to drag the card by.
+  - Read-only views never count as an open chat view: not for a quote's `chatOpen`, not for
+    dictation (`LIVE_CHAT_VIEW`, see the ⌘M composer bullet).
+  **The read: `chat.readTranscript`'s optional 7th argument `subagent: {agentId}`** (preload,
+  ws-bridge `buildTranscriptApi`, the core handler; the relay stub still refuses). Core
+  (`readChatTranscript`) validates it first (`normalizeSubagentArg`: absent / `null` = the ordinary
+  read; anything else must carry an `isClaudeAgentId` token, or the call THROWS `Invalid subagent`)
+  and serves it only PAGED and only when the parent's agent is STATED and resolves to the claude
+  harness (`capabilityAgentId`; omitted is not assumed claude here); anything else is not found. The
+  PARENT is resolved strictly by session id (`resolveTranscript` with no cwd, so never the cwd's
+  newest session) and must be the session's OWN file (`isSessionTranscript`: the last segment is
+  `<sessionId>.jsonl`, separator-agnostic), because a stale hook-fed path naming another session
+  would put that session's `subagents/` directory in reach. The child is derived
+  (`claudeSubagentTranscriptPath`), then jailed. Locally (`core/subagent-transcript-path.ts`
+  `subagentTranscriptFor`): the child directory's realpath must equal the parent directory's
+  realpath plus `<session>/subagents`, and `lstat(child).isFile()` (no symlinked file or directory;
+  a `~/.claude` that is itself a symlink still works). Remotely (`main/remote-transcript-page.ts`):
+  the same derivation from the HOST's parent ref, jailed by the parent's own host jail (`isSafePath`
+  = `isSafeRemoteTranscriptPath` against that master's remote home, a REQUIRED dep, so a shell that
+  forgot it reads no subagent), and read with the ranged SSH reader. A remote failure is unreadable,
+  never this machine's disk, and a failed SUBAGENT read keeps the located parent ref (the child may
+  simply not exist yet). Limits, stated: the remote jail is LEXICAL (a symlink at the derived host
+  path would be followed, and planting one needs the host user's own `~/.claude`); locally the
+  `lstat` → `open` window is a same-user race (`readChatWindow` opens without `O_NOFOLLOW`).
+  **The parser** (`ChatParseOptions.subagentFile`, honoured only with `rich`, set by core in ONE
+  place: the `parse` of a read that carries `subagent`; the phone's `chat.page` never sets it, so
+  the wire format is unchanged). MEASURED on Claude Code **2.1.326** (three background subagent
+  files from a controlled run, one fork's first line, and the CLI bundle's own strings and identity
+  rule; fixture `src/shared/chat-fixtures/claude/subagent.jsonl`, hand-built from those shapes with
+  every value replaced, README "Subagent files"): every record carries `agentId`, and every
+  conversation record (`user` / `assistant` / `attachment`) also `isSidechain: true` (the
+  `api-request*` records and a fork's `fork-context-ref` do not). A background subagent's first line
+  is its task (a `user` record with string content, `parentUuid: null`); a fork's is
+  `fork-context-ref`, then the parent's replayed `Agent` call and a `[tool_result, text]` user
+  record. A person's message to a RUNNING subagent is an `attachment` `{type:'queued_command',
+  prompt, source_uuid, origin:{kind:'human'}, isMeta:true}`; to a FINISHED (revived) one it is a
+  `user` record with `isMeta:true` and `origin.kind:'human'`, wrapped in the CLI's
+  `SUBAGENT_MESSAGE_HEAD` / `_TAIL`. Neither shape reaches the parent's transcript. Readings: the
+  file's first non-meta `user` record is the task (`task: true`) when it is a sidechain record, and
+  only when the read holds byte 0 (so an unpaged caller must hand the WHOLE file); both person
+  shapes become the person's bubble, with reminder markup and the wrapper removed (head and tail
+  both exact, the CLI's own unwrap, the head alone as a fallback); one bubble per message by the
+  CLI's identity rule (`uuid`, an attachment's `source_uuid`, a user record's `sentAsUuid`), with a
+  record's ids recorded only when its bubble is DRAWN, so a form that unwraps to nothing cannot hide
+  the other form. These readings apply only to a subagent read: in a MAIN transcript an `isMeta`
+  queued attachment is a peer message. NOT measured: both forms of one message in one file (the
+  dedupe is tested on inline records only), array-content person messages (mirrored from the CLI's
+  rendering), and a duplicate split across two pages (drawn twice). A fork's replayed parent `Agent`
+  call still shows as a tool chip before the task (ruled: left in v1).
+  **Listed under the parent (2026-11).** The sessions sidebar draws one indented row per card under
+  the agent's session row, in both modes (`components/SubagentRows.tsx`: type · task on one line, a
+  working dot or a done mark); the kanban session card shows "N subagents · M working"
+  (`kanban/SubagentChip.tsx`), and the card modal a compact list. All read the same `useAgentNodes`
+  store through `subagentRowsSig` (`lib/subagentRows.ts`), never `byId`: a primitive built from the
+  raw fields in store order (id, state, start time, and the length-prefixed type and task; no regex,
+  no sort), which carries the label because the lifecycle relabels a running card under its own id.
+  The working mark is a STATIC dot, never a spinner: one infinite animation per row keeps a focused
+  window's frame loop open (#1454, **Idle energy**), and `SubagentRows.test.tsx` fails on an
+  `animation` in any rule for these rows. A row click (or a list click in the card modal, which first
+  closes the modal and `showCanvas`es; the conversation is never drawn inside the board) dispatches
+  `nodeterm:open-subagent`. Canvas's ONE listener `travelToNode`s the PARENT, which now answers
+  whether it travelled (`false` when blocked or when a reopen was declined), and only then opens
+  (never toggles shut) and selects the card, at once rather than when the travel lands, since opening
+  pins it. The camera frames the parent; on a parent that fills the screen the card can sit just out
+  of view. A parent whose eye hides its fan-out (`hideFanout`) still gets the card opened, plus an
+  info strip naming the eye (`SUBAGENT_FANOUT_HIDDEN_TEXT`, `parentHidesFanout` read before the
+  travel from the live canvas, else the owning project's stored copy); the flag is persisted node
+  data and is never written from there. **Never for a relay / team project** (sidebar rows and the
+  modal list ask `isRemoteProjectId`; the board chip gets `SessionCard.relayProject` from
+  `project.remote`): the card store is this machine's and keyed by node id, a relay tab draws no
+  cards at all (`wireRelayAgentStatus` passes `nodes = null`), and a team tab shares its node ids
+  with the handed-off SSH project. Surfaces: Desktop and Server Edition identical (renderer plus the
+  core read; the Server Edition reads locally, since it runs on its host); SSH projects read the
+  card's file on the host; Mobile N/A (no subagent cards). `src/shared/chat-fixtures/claude/` is a
+  new fixture directory the iOS repo's copy will see, with nothing to implement there (the phone
+  never sets `subagentFile`).
+  **Both lists are bounded (issue #1479, 2026-12).** One row per card with no cap left the card
+  modal's terminal 0px tall after thirty calls, and one session's rows pushed the others out of the
+  sidebar. Now the rows sit in a capped list with its own scroll (`.card-subagents__list` 132px,
+  `.ss-subagents__list` 139px) under a row that folds it; the modal also offers "Clear finished"
+  (`clearFinishedForParent`, the turn boundary's own clear: pinned cards stay). Rules: (1) the card
+  modal's terminal comes first: `.kanban-modal__body` is `flex: 1 1 200px` and `.card-subagents`
+  shrinks a thousand times faster down to its fold row, so a section added above the body must not
+  be able to take those 200px either (cap it, or let it shrink); (2) the modal's fold is decided
+  when the card opens (folded unless one is working) and never follows the state, because every
+  height change there resizes the live terminal; the sidebar's long list (more than
+  `SIDEBAR_FOLD_ABOVE` rows; shorter ones are drawn as before) does follow it; (3) a click is the
+  person's choice per node and surface for the app run (`state/subagentFold.ts`); (4) a capped
+  list opens at its first working row from layout offsets, never `scrollIntoView` (it scrolls the
+  sidebar too) and never `getBoundingClientRect` (the modal mounts mid `kanban-pop` scale).
+  The heights are held by a real-browser test (`scripts/subagent-list-layout.test.ts`, skipped
+  without Chrome); jsdom holds the structure and the CSS rules (`SubagentRows.test.tsx`).
+  **Device checklist** (jsdom only so far): (a) the 480 × 560 chat card in dark, light and Liquid
+  Glass; (b) a wheel over the thread scrolls it, not the canvas; (c) "Add to chat" from a card's
+  thread into the parent, both legs; (d) a working subagent's thread grows in the open card; (e) an
+  SSH node's card reads on the host; (f) the Server Edition forwards the 7th argument (pinned at
+  source level only); (g) one person's message written in BOTH forms draws one bubble; (h) sidebar
+  row spacing in dark, light and Liquid Glass, the chip in a crowded card title row, the modal
+  list's place; (i) dragging a finished chat card by its stats line; (j) on the Omni board, a list
+  click for a background lane switches project and frames the parent (the synchronous modal →
+  canvas hand-off is unverified); (k) a row click on a parent with hidden cards shows the info strip,
+  and the card is open once the cards are shown; (l) after a reload an open card is gone, and a
+  running one comes back native through the replay.
   **Claude's native subagent hooks** (2026-09; `CLAUDE_HOOK_EVENTS` subscribes `SubagentStart` +
   `SubagentStop` for every installer — local, managed account dirs, SSH host). MEASURED on Claude
   Code **2.1.284** in a throwaway `CLAUDE_CONFIG_DIR` (nine scenarios, print mode and the
@@ -4825,6 +5319,25 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   `src/shared/agents/__fixtures__/grok/hook-payloads.json`, pinned by
   `normalize.grok.capture.test.ts`. Remote (SSH) grok nodes get cards from the hook but no
   live tail yet (the child dir is on the host; same gap as codex).
+- **Messaging a subagent (MEASURED, not built).** On Claude Code 2.1.326 (haiku, a private tmux
+  socket, a scratch cwd, `NODETERM_*` unset, 2026-11-17) a person can message a running background
+  subagent from the TUI. With the prompt EMPTY: Down (focus enters the `⏺ main` / `◯ <type>` list
+  the footer's `↓ to manage` announces), Down again (the subagent row: "enter to view · x to stop"),
+  Enter (its view, with the composer placeholder `Message @<type>…`, the agent TYPE, not its
+  description), type, Enter. Back: Down (main) + Enter; Up from the top row only leaves the list. A
+  FINISHED subagent whose row is still listed is revived by a message (`revivedAt` in its
+  `meta.json`); the row is gone once the main turn ends. Plain Agent-tool subagents accept messages,
+  not only teammates; a foreground one could not be made (an Agent call without
+  `run_in_background` was still backgrounded, meta `requestShape:"background"`). The message is
+  recorded ONLY in the subagent's file (the two shapes the card's parser reads, above), fires NO hook
+  (not even `UserPromptSubmit`), and the main agent never learns of it: it sees only the handback
+  ("Message from @<type>") and a task notification, each costing it a turn. Hazards for anyone who
+  drives this with keys: `x` in the list STOPS the selected agent; a running subagent's view says
+  `esc to stop` (Esc likely stops it, untested); ← on an empty main prompt opens a NEW-session
+  composer (text + Enter starts a session); rows are positional and not unique (two can read
+  `general-purpose`), and their status text goes stale. So a future "Message @agent…" box in the
+  card would need a screen read before EVERY key and works only while the row is listed. The read
+  side, the person's message drawn in the card's thread, already exists.
 - **/loop, /schedule & /cron node** (agents in `RECURRING_CAPABLE`) — detected from the **tools**
   the agent invokes (robust; users often phrase it in natural language so the prompt rarely starts
   with the slash): `PreToolUse` for `Skill` (skill ∈ loop/schedule/cron), `CronCreate` (→ cron,
@@ -4837,6 +5350,29 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   cleared by a `CronDelete` `recurring`-end event or the card's own × (dismisses the card only).
   `clearForParent` (new turn) leaves the loop card's dragged position alone. Renders an ephemeral
   **LoopNode** labelled by kind, connected by an edge to the parent, plus a small header badge.
+- **Claude Remote Control toggle** (agents in `REMOTE_CONTROL_CAPABLE` — claude only) — an antenna
+  button in the terminal header, right of the context meter, and in the kanban card modal (ONE
+  component, `components/RemoteControlButton.tsx`). Green = this session is reachable from
+  claude.ai / the Claude app; a click types Claude's own `/remote-control` into the session. It
+  replaced a short-lived app-wide toolbar toggle for the PHONE RELAY, which read as unrelated to
+  any terminal. Rules a refactor must keep:
+  - **State is read from the transcript, because no hook exists** (`core/remote-control-scan.ts`,
+    fed by both context tails → `agent:remote-control` → `state/remoteControl.ts`). ON is a
+    `system`/`bridge_status` record, OFF a `local_command` record whose stdout says "Remote Control
+    disconnected"; the latest wins. **Only the `local_command` shape is measured** (2.1.325); the
+    other two strings come from the CLI's source and no live connect has been run against the
+    parser. It therefore matches exactly and degrades to OFF — it can under-report, never invent ON.
+  - **The command is one toggle with two different dialogs.** OFF→ON may show a one-time "Enable
+    Remote Control?" consent (measured) — never answered by us. ON→OFF opens a dialog whose first
+    row is "Disconnect this session"; we press Enter **only after reading the pane and finding the
+    cursor on that exact row** (`disconnectRowSelected`). A timer-based Enter would accept the
+    consent dialog whenever our state was stale. The card modal has no live write, so there the
+    dialog is left for the user.
+  - Refused while `blocked`/`waiting` (typed text ANSWERS a prompt); allowed while `working` (the
+    command is `immediate`). Hidden on relay tabs (no local tail). Server Edition: works (same core
+    helper, real bridge subscription). Mobile: N/A.
+  - Owed device checks: a real connect turns it green; a real disconnect turns it off and the
+    gated Enter fires; state after an app restart and after `--resume`.
 - **Branch conversation** — node action (`IconBranch`, Claude-only via `BRANCH_CAPABLE`): sends `/branch` into the
   existing terminal via `pty.sendText` (tmux `send-keys`) and opens a new Claude node that
   resumes the parked original with `claude --settings … -r <ORIGINAL_ID>`. The original id is
@@ -5865,6 +6401,17 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
     `clearEnv` (a one-shot recycle flag, never a launch option).
   - **Why release the client.** An invisible client would fight the viewer's window size and
     keep the session "attached" for the reaper forever.
+  - **The Enter of a releasing launch is the tmux server's (#1498).** A client released right
+    after its Enter write loses that Enter: the pty write is asynchronous and the release closes
+    the client's terminal at once (measured through a real `PtyManager`, with other panes printing:
+    71 of 120 launches answered `delivered` with the line unsubmitted). So a launch with
+    `release: true` holds the delivery's final Enter, sends it with `sendPaneKeys` once that
+    attempt's echo verified, and releases only after tmux answered; a refused answer is `cancelled`
+    (the node keeps Run now). An unverified line, or `unsupported-backend` (Zellij, the session
+    host), keeps the client's Enter and waits `ENTER_FORWARD_MAX_MS` for output after it. **Every
+    releasing caller must hand the launcher `sendPaneKeys`** (it is optional in the deps): desktop
+    main passes the `PtyManager`, the Server Edition's `team resume` names it;
+    `headless-launch-wiring.test.ts` pins both.
   - **No persistent backend** (tmux or session-host): releasing a plain shell would kill it, so the
     start fails `not-persistent`. In the normal case that happens before any spawn
     (`persistentSpawnAvailable`). In the race where the backend goes away between that probe and
@@ -6513,6 +7060,27 @@ bridges enter live state only via `appendBridgeEdges`) and the server
   after a 429 spent the budget twice. The service holds each account row's last good numbers
   (`holdLastGoodProvider`). The SSH Codex reader has no cooldown yet.
 
+- **The system account's email has one source in the renderer** (`state/systemAccount.ts`, issue
+  #1539), fed by every system usage snapshot. Never read it off a snapshot or a one-time fetch: it
+  once stayed on the previous login until a restart. A snapshot with no email clears it only when
+  `unavailable` (no usable login); `ok`/`error` without one keep it. In core, a cached read is
+  served only while `loginKey` (email + organization in the identity file) still matches, checked
+  on demand: `usage.fetch`, window focus, opening Settings → Accounts or the popover. No file poll.
+- **The system CODEX email is read on demand, from the login on disk first** (`state/systemCodexAccount.ts`,
+  `core/codex-login-on-disk.ts`). Nothing pushes it, so Settings → Accounts, the account pickers and
+  (this machine only) window focus ask again; a host is asked at most once per 30 s. Never name a
+  Codex login from `account/read` alone: the app-server answers with the login it started with, and
+  it outlives the app. The SSH leg applies the same rule on the host (relay `account-read`).
+  `{ email: null }` is an answer and clears the label; `null` is a failed read and keeps it.
+  Pickers name the login through `systemCodexDisplayFor` only: this machine's typed label
+  (`settings.systemCodexAccountLabel`), then its email; an SSH host shows its own email or
+  `System account (<host>)`, never this machine's label.
+- **A managed account's saved email follows its live login** (`state/managedAccountEmail.ts`, both
+  providers): every per-account Claude usage read, plus opening Settings → Accounts. A label follows
+  only while it is generated or equals the old email. Merge onto the current list, match id AND
+  host, skip pending accounts, and write nothing when nothing changed. A Codex usage row carries the
+  saved email, so it is not a live source.
+
 - **Remote usage** (SSH hosts, `src/core/usage/remote-claude-usage.ts`) — the source behind the
   SSH scope above. v1 excluded remote accounts, which left a user whose Claude only ever runs on a
   server staring at an empty indicator while the host had perfectly good numbers.
@@ -6815,6 +7383,22 @@ about which machine they describe. Reading + parsing is `core/session-memory.ts`
   past a grace window, so on that host its kill list was **EMPTY** — 60 `nt-` sessions, 50 attached,
   0 eligible — while 31 GB sat there. An open canvas is attached, and attached is untouchable.
   Retargeting it is a separate change with separate risk; this feature adds **sight**, not policy.
+- **The reaper's COUNT cap covers only sessions this instance owns (2026-12); only memory or pty
+  pressure may reap another nodeterm's.** The socket is shared, and a desktop's sessions on its SSH
+  host all read "detached" when the laptop sleeps, queued stations silent the longest. Ownership is
+  `ownershipFormat` (`session-budget.ts`): a session-env `SSH_CONNECTION` or
+  `NODETERM_HOOK_ENDPOINT` that is not ours; no evidence = ours. **tmux compares and prints only
+  `1`/`0`; never put an environment VALUE in the listing**: a newline in one forged a row and got an
+  ATTACHED session killed, and a C locale rewrote our own non-ASCII path. **Keep `#{l:.}` the LAST
+  column**: tmux ≥3.7 cuts a row whose formatting passes 100 ms, and inside the comparison that reads
+  as a well-formed "ours"; a row without the marker, or with a non-digit number, hides its whole
+  session from the plan and from the kill-time re-check. Keep `SSH_CONNECTION` in both
+  confs' `update-environment`, keep the hook endpoint on every local `-e`, and keep the rule a core
+  default (no shell wires it). Desktop and Server Edition alike; the Windows session host has no
+  owner column, so all of its sessions count; mobile needs no change. Two accepted limits: a server
+  started by hand from a desktop's SSH terminal shares its `SSH_CONNECTION`, so that desktop's plain
+  terminals count as ours (run it as a service); and SSH leftovers on `nodeterm-rmt` go only under
+  pressure.
 - **`ok:false` is not `ok:true` with no rows** — the rule the whole feature exists to honour, and
   every layer preserves it. A sweep fails (no tmux, unreadable process table, **no socket answered**,
   a missing or out-of-order marker in the SSH reply, a rejected call) ⇒ `ok:false` and no rows; the
@@ -6870,11 +7454,30 @@ about which machine they describe. Reading + parsing is `core/session-memory.ts`
   in one file, already in kB; `statm` reports RSS in **pages**, forcing a page-size assumption — a
   hard-coded 4096 under-reports **4×** on a 16 KiB-page arm64 kernel and **16×** on the 64 KiB-page
   enterprise arm64 builds (40 MB printed for a 640 MB session). **Do not optimise this back to
-  `statm`.** Non-Linux falls through to one `ps -eo pid,ppid,rss` call, through the same injectable
+  `statm`.** Non-Linux falls through to one `ps -eo pid,ppid,rss,comm` call, through the same injectable
   seam as tmux.
-- **`childCount` counts ALL descendants**, the agent CLI included: `pane_pid` is the pane's SHELL, so
-  a claude session with two MCP servers reports **3**. The UI therefore says "**child processes**",
-  never "MCP" — a plain `npm run dev` has children too.
+- **A row's number is the WHOLE TREE, and the line under it says how it splits.** `pane_pid` is the
+  pane's SHELL, so `childCount` counts the agent CLI too (claude with two MCP servers: **3**), and
+  `childrenMb` is the total minus a few MB of shell. The panel printed that, so "claude 1.7 GB" sat
+  over "+14 child processes 1.7 GB" and read as two sizes (field report, 2026-11-04). The line is now
+  `largestName largestMb · N other processes <the rest>`: two parts that add up to the row. It names
+  the LARGEST process, never "the agent": a tree carries no marker for which that is, a guess fails
+  on Windows' `cmd → node` shims, and the largest is what a reader wants when a total looks high. Say
+  "processes", never "MCP": a plain `npm run dev` has them too. A name is untrusted text (a process
+  can retitle itself, on an SSH host it may be another user's): `processLabel` cleans it, and cuts
+  only an ABSOLUTE path to its file name, because `npm exec @playwright/mcp@latest` is a title.
+- **The report says which measure it is in** (`SessionMemoryReport.metric`: `footprint` / `rss` /
+  `working-set`), and the panel prints it, because the three disagree enormously for one process.
+  MEASURED on a Mac: one Claude session of 7 processes is 751 MB in the panel, 751 MB in Apple's
+  `footprint -p … ` run over all seven ("Summary Footprint", shared memory counted once; 620 MB of it
+  compressed or swapped), and 148 MB as a `ps` rss sum; one idle MCP `node` is 242 MB of footprint and
+  4 MB of rss. So comparing a row with `ps`, or with `footprint <claude pid>` alone, reads as the
+  panel over-reporting by 2.7× when it is not. An SSH host is always `rss`, a macOS host included
+  (no `top` there), which is why the metric is reported rather than derived from the viewer's platform.
+- **A reading says when it was taken.** The sweep runs on open and on ⟳ only (the cadence rule below),
+  so an open panel ages. `measuredAt` is stamped on arrival by this machine's clock; the foot reads
+  "Measured 3m ago", and "Measuring…" while the old rows wait for a new reading. Its 15 s tick
+  re-renders that line and reads nothing.
 - **The cadence split follows the cost.** A **local** scope polls the pill's number every 30 s
   (`HOST_POLL_MS`, one file read, free). An **SSH** scope is **never polled**: one read on scope
   entry, one when that project's ControlMaster comes up (an SSH project is opened before its master
@@ -6932,12 +7535,11 @@ about which machine they describe. Reading + parsing is `core/session-memory.ts`
   `restartEligibility` at once; it asks on the same narrow `st?.sessionId` the node menu uses, so a
   row cannot promise what the closure would refuse.
 - **The name and the host were never the hard part — the SOCKET was.** Two nodeterm tmux sockets
-  live on one machine at once (`node-terminal` for a nodeterm running ON it, `nodeterm-rmt` for one
-  SSH-ing INTO it) and the sweep lists **both**, while the kill targeted one — so every row off the
-  other socket got "this stops its tmux session" and a kill that landed nowhere. Not exotic: a host
-  running its own `nodeterm-server` while being SSH'd into is exactly that, and the local mirror
-  (this machine's panel listing the `nodeterm-rmt` sessions another machine's nodeterm spawned here,
-  all orphans locally) is the same shape. A kill that knows only a NAME therefore goes to **every
+  can live on one machine (`node-terminal` for every nodeterm — running ON it or, since the 2026-11
+  unification, SSH-ing INTO it — and the legacy `nodeterm-rmt`, where a pre-unification build's SSH
+  projects left sessions) and the sweep lists **both**, while the kill targeted one — so every row
+  off the other socket got "this stops its tmux session" and a kill that landed nowhere. Not exotic
+  at the time: a host running its own `nodeterm-server` while being SSH'd into was exactly that. A kill that knows only a NAME therefore goes to **every
   socket that name could be on** (`KILL_TMUX_SOCKETS` → `remoteTmuxKillEverySocketArgs` /
   `localKillSockets`), which is safe because tmux's "can't find session" was already the ignored
   case, because the target is **exact** (`-t =nt-<id>`: without `=` tmux falls back to fnmatch then
@@ -6949,8 +7551,10 @@ about which machine they describe. Reading + parsing is `core/session-memory.ts`
   kill; and the unheld branch is not rare — an ordinary node-× on a node never mounted in this
   process takes it, which is the norm after an app restart — so project deletion and every ordinary
   × stay narrow rather than inheriting the panel's blast radius. The sweep and the reaper keep their own copies of
-  the socket list **on purpose**: for them the ORDER decides first-wins de-duplication, for a kill
-  it means nothing.
+  the socket list **on purpose**: for the sweep the ORDER decides first-wins de-duplication, for a
+  kill it means nothing. The reaper never de-duplicates: one `nt-<id>` can live on both sockets (an
+  older build's SSH session on `nodeterm-rmt`, the same canvas opened locally on `node-terminal`), and
+  each is judged by its own row and killed on its own socket (`ReapPlan.picked` holds rows, never names).
 - **The generated SSH shell is tested under a real `/bin/sh`** (`session-memory-remote.test.ts`
   against a fake host tree, same discipline as `remote-claude-usage.test.ts` and
   `canvas-control-shim.test.ts`) — and it is not ceremony: the plan's own script said `echo ##MEM`,
@@ -7016,106 +7620,6 @@ gap; never feed the level through `hostMemReader` /
 `MemInfo` (`planReap` shares it — that would be a new reaper trigger); a kernel CRITICAL runs the
 levers only, no reaper sweep, until that step is measured on its own (#211). A failed read is no
 information: it neither fires nor resets the held level.
-
-## Live links (Pro browser link to one terminal: watch, chat, or type)
-
-A live link shows ONE node in a plain browser — read-only, or typeable on a Control link by a viewer
-who also has its password — until it expires (≤ 24 h, or never for Unlimited) or is stopped; creating
-one is Pro and the backend is the gate. Reference: **`docs/live-links.md`**. Invariants:
-- `watchLink:*` (owner IPC) is host-only: no relay peer, hosted editors included, may create, list (a
-  view carries the secret URL), stop, kick, chat, or change a link's control (typing, password, lock).
-  The viewer protocol is `watch:*` and must never start with `watchLink:` — relay-host refuses
-  host-only channels before any policy, so it could never arrive (`src/shared/host-control.test.ts`,
-  `src/core/relay/scoped-guest-policy.test.ts`).
-- A watcher never goes through `decideAccess` (it would get the VIEW table): `watcher-policy.ts` refuses
-  every request and every cast but `watch:history` (every link), `watch:chat` (Commenter and Control
-  links) and, on a Control link only, the three controller casts `watch:unlock` / `watch:input` /
-  `watch:release`; it passes out only
-  `watch:*`, its own pty frames and `pty:size`, and takes no `interceptReq` (`watcher-policy.test.ts`,
-  `chat-cast.guard.test.ts`). The policy knows only the ROLE: "controlling" is the link host's state
-  per CONNECTION (a right password; a reconnect unlocks again, a session restart keeps it). Input from
-  a viewer that is not controlling is a breach, except within 5 s of losing control (dropped silently);
-  every loss of control goes through `loseControl`, and every chunk is re-checked (control period,
-  the record read live, the same session) before it goes.
-- A controller's input reaches the node's PANE, never a tmux CLIENT: keys as `send-keys -H` lines read
-  by `tmux source-file -` from stdin, after a mode cancel, on the exact `=nt-<id>:`; pastes as
-  `load-buffer -` + `paste-buffer -d -p -r`, so tmux frames them by the pane's real state. A byte
-  written into a client is its keyboard, and the prefix is the security boundary (`C-b s` = every
-  session on the socket, `C-b :` = tmux's command prompt). Keys never ride a paste buffer (tmux 3.7
-  vis-encodes control bytes there), and no payload ever rides argv, local or SSH. The viewer frames
-  every paste itself and sends each emulator answer as its own cast, which the host drops whole
-  (`isTerminalReport`); the contract is in `protocol.ts`. Zellij is refused (`watcherInputRoute` →
-  `none`, `nodeControlSupport` → `unsupported`). Routing: `pty-manager.control-input.test.ts`; meaning
-  on a real tmux: `pane-input.realtmux.test.ts`.
-- The Control password is a scrypt hash only (no plaintext kept or logged anywhere; every scrypt run in
-  one FIFO gate of 2; `timingSafeEqual`). Host throttles: 1 attempt per 2 s per viewer, 3 wrong end the
-  connection, 10 wrong across the link lock it (lock AND count persisted in the record, so a restart
-  resets neither; it and a new password reset the count). The lock LIFTS BY ITSELF (L2: any link
-  holder could otherwise lock control for everyone for good): 15 min for the first since the owner last
-  allowed control, doubling per lock, capped at 24 h; `lockedUntil` and `lockStep` are persisted (a
-  restart neither lifts it early nor makes it permanent; a lapsed one is lifted at launch BEFORE the host
-  is built; a lock written without `lockedUntil` still waits for the owner). Allow control again lifts
-  it at once and resets the count AND the backoff. Viewers are told `lockedForMs`; the owner's notice
-  names who tipped it (a claim). The unlock is SEALED to a per-connection X25519 key pair offered in that
-  connection's meta (`unlockKey`, `shared/watch-link/unlock-seal.ts`, L3), because every link holder can
-  derive the tunnel's keys; the client seals by itself and never sends the password in the clear on a
-  connection that offered a key; a plain unlock (an older page) is still accepted, except on a
-  connection that already sealed one. Typed input is NOT sealed (residual, docs).
-  Owner changes go by direction: narrowing (typing off, a new password) applies at once and is NEVER
-  undone by a failed or hung write — the brake must not fail open; the owner is told `'unsaved'` (holds
-  until a restart unless a later write lands; Stop ends it for good) — widening (typing on, allow again)
-  only after the write. A chunk handed to `PtyManager.controlInput` carries `isCurrent`, asked right
-  before it spawns, so it never lands after control ended; a batch holds at most 64 chunks.
-- Unlimited = `ttlSeconds: 0` → `expiresAt: null`: no expiry timer, never pruned for time. The backend
-  grants it only with no TTL cap and asks the license's liveness at host-token at most once per 24 h per
-  license (dead → 402 → the host stops minting, the view reads `refused`; keygen unreachable fails
-  open).
-  A build older than this one drops Control and unlimited records on load and its next write removes
-  them (their server rows live on with no host until they expire or Stop all).
-- Watchers are QUIET (no broadcast, not in `clientIds()`) and SELF-PACED (never paused, dropped or
-  resynced by the registry); the reaper reads `quietClientIds()` too, or it releases a session only a
-  viewer holds (`ui-sink-registry.watcher.test.ts`, `pty-reap.test.ts`).
-- Read-back (`watch:history`, `core/watch-link/history.ts`) is the agent's CONVERSATION, never the
-  terminal's history: a viewer's stream is a tmux client on the alternate screen and has nothing to
-  scroll, and copy-mode would scroll the owner's pane. The host cuts every page at `record.createdAt`
-  (a message with no time is never sent) and `readHistoryPage` cuts again on both ends; tool results and
-  thinking never travel. The read is host-chat's `page`, bound to the link's node (a viewer sends only a
-  cursor), one at a time per viewer, ≥ 500 ms apart.
-- The stream filter sees every byte, has NO length cap (a cap leaked a measured clipboard), and every
-  join resets it `midStream`, never to text mode and never on a keyframe. `captureVisible` never returns
-  history (exact `=nt-<id>:`, no `-S`; the session host answers its negotiated `captureVisible`, the
-  only route that sets `altScreen` itself; plain shell and a Zellij node get no keyframe). A
-  viewer sizes nothing: `joinOnly` + `sizeVote: false`; its own tmux client is `-E -f ignore-size,read-only`,
-  and a Zellij node never gets one (refused, never a Zellij attach — that client could type).
-- Node gone is tri-state (only ABSENT ends a link; a lost or corrupt index is never a complete read —
-  `knownNodeIdsStrict()`, which only live links call; the agent-status mirror keeps `knownNodeIds()`,
-  which ignores that flag, because a whole-process pause of its pruning was R54's mistake).
-  Link state is never canvas content, no canvas-control verb touches links, the chip is not hideable
-  (`src/renderer/lib/live-link.guard.test.ts`); both shells wire one core service, the Server Edition as
-  `unsupported` until it has a license layer (`src/main/watch-link-wiring.test.ts`).
-- `src/shared/watch-link/` is vendored byte for byte into nodeterm-web: siblings and `tweetnacl` only,
-  no Node API, type imports spelled `import type` (`isomorphism.guard.test.ts`); a change there owes the
-  web repo a re-vendor. Chat text is stripped of controls AND bidi controls there, capped by code point;
-  a NAME also loses every format character (`\p{Cf}`) and the blank letters, so look-alike names are
-  equal (L4); chat TEXT keeps only ZWJ and ZWNJ of the format characters (emoji, Persian/Indic).
-- The viewer page strips the secret fragment from the address bar after reading it (L1): kept in the
-  tab's `sessionStorage` (`nodeterm.watchLink.<linkId>`) for a reload, a Copy link button rebuilds it;
-  where storage cannot be written the fragment stays. A full link's status poll is 60 s (L6).
-- Never silent about what a viewer gets. The session host's read-only client is a negotiated
-  `watch-attach` attachment (no claim, no pause ticket, host refuses its writes, never spawns, never
-  indexed as the node's session; an older host means refused, never an ordinary attach). Where local
-  terminals are neither (tmux off or missing, Zellij, an older host) a viewer can watch only a terminal
-  the app has OPEN (there is no read-only client to spawn): the create dialog says so, and a refused join turns the chip amber `LIVE · 1
-  waiting` ("Viewers are waiting — open this terminal in nodeterm…"). The stream is the owner's tmux
-  CLIENT's output, so its session chooser or a session switch reaches viewers; the warning names it.
-  A controller's input that does not reach the pane is reported (`watch:control {controlling,
-  dropped}`, cause-neutral: the rate limit or a failed delivery, e.g. an SSH host without tmux).
-- The Live chat drawer has ONE `nodeterm:live-chat` listener (Canvas); no OS notification per chat
-  message (`control-taken` is the only link notice that raises one); a message counts as read only
-  while the window is visible and focused.
-- Stop all is the only control that reaches other machines' links: it is offered to a Pro owner even
-  with no link listed here, awaits the server and reports what it reached (`RevokeAllOutcome`) — a
-  failed or skipped server call must never look like a stop.
 
 ## Dev-server ports (the Ports chip + same-port SSH forwarding)
 
@@ -8189,6 +8693,9 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
   the viewport and casts it to the team session — so it refuses while the kanban board is up and
   while focus is in a text surface (input/textarea/contenteditable/Monaco/xterm, where Shift+1 is
   just the `!` key), and on auto-repeat (both actions animate; a held chord would restart the tween).
+  From inside a terminal the direct key is a chord the user records for the registry command
+  `canvas.fitAll`: it ships unbound and is `allowInTerminal` for that reason (issue #1399), so it
+  fires under app-first and stays with the shell under terminal-first.
   Desktop ⌘0 does NOT arrive as a keydown: the default menu's `resetZoom` accelerator wins, so
   `main/index.ts` intercepts it in `before-input-event` and forwards `app:zoom-actual-size`, which
   re-asks the same refusals. Server Edition needs no intercept (no menu; Chrome/Firefox hand ⌘0 to
@@ -8209,6 +8716,14 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
   forwarded desktop ⌘0 (resolved from focus via `data-font-zoom-node` on the xterm host) dispatch
   `nodeterm:terminal-font-zoom`; Canvas applies it (`nextTerminalFontSizeOverride`, `markDirty`).
   The toolbar / dock +/− buttons stay CANVAS zoom (they have no focused terminal to act on).
+  **The ⌘M faces zoom with it** (`terminal/useMarkdownFontZoom.ts`): with the setting on, ⌘+ / ⌘−
+  / ⌘0 in the chat view or the output view (canvas node AND card modal) step the SAME
+  `data.terminalFontSize` through the same event — before, the xterm was covered and blurred there,
+  so the chord did nothing, and a card modal's chat could not be enlarged at all. The face scales
+  `--md-font-size` by `override / settings.fontSize` (`scaledMarkdownFontSize`, clamped to the
+  Markdown range) and sets NO style for a node without an override, so an untouched node stays on
+  the global Markdown size exactly. The face root carries `FONT_ZOOM_NODE_ATTR`, so the forwarded
+  desktop ⌘0 resolves the node from the composer's focus too.
   Two review fixes: main forwards ⌘0 WITH `{meta, control}` and the renderer resets only on the
   platform chord (`forwardedResetMatches` — a mac Ctrl+0 keeps its old meaning); and under
   `terminalGpuRendering: 'shared'` a node whose size differs from the global one is held OFF the
@@ -8246,6 +8761,20 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
   losing the centre. The free-rect solve (`solveFitFrame` / `solveFitPadding`) stays where it earns
   its keep: `fitAll`, which fits EVERY node and would otherwise tuck them under the dock.
   Unknowable size or no pane ⇒ the camera **stands still**.
+  **A travel never derives its destination from a mid-flight read (issue #1401).** The animated
+  `setViewport` interpolates with a curve that pulls the zoom OUT while it pans, even between two
+  viewports of the same zoom, so for those 300ms `getZoom()` / `getViewport().zoom` is a value
+  nobody chose. A travel that KEEPS the zoom (`focusZoomToNode` off, the minimap click) used to read
+  it, so a second travel started mid-flight (fast ⌘←/→, or simply a minimap double-click: its first
+  click pans, its second goes to the node) kept the pulled-out zoom for good. Travel therefore flies
+  through `lib/cameraFlight` (`cameraFlight.flyTo`, via `flyToNodeFocus` / `flyToPoint` in
+  lib/nodeFocus) and asks `cameraFlight.restingZoom()` for the zoom to keep: the destination of the
+  flight in the air, else the live zoom. **Never call `getZoom()` in Canvas to build a destination**
+  (canvas-wiring.test pins that there is no such call). The flight recognises its own frames by the
+  `ease` it hands the engine, and `onMove` must keep calling `cameraFlight.noteMove()` FIRST: that
+  is how it learns a wheel, a pinch or another command took the camera and stops answering for a
+  zoom the user has left. Other animated commands (fit view, zoom in/out/presets, layout restore)
+  are strangers to it by design: while one of them flies, the zoom to keep is the live one.
   **ONE exception, and it is not a walk-back of that rule (issue #743): a MAXIMIZED node**
   (`isMaximized` — `data.premaxRect`, the flag `maximizeNodeToRect` writes and
   `restoreMaximizedNode` clears) is framed against the same rectangle `maximizeTargetRect` placed
@@ -9098,7 +9627,21 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
   events are stored but no card feed shows them; canvas-born nodes get no card-created; no
   card-deleted type.
   Per-column "+ New session" menus create agents/terminal/sticky nodes assigned to the column
-  (assignment written UN-pruned — the fresh node isn't in the derived list yet). The column
+  (assignment written UN-pruned — the fresh node isn't in the derived list yet).
+  **Multi-select** (2026-11, both boards): ⌘/Ctrl-click toggles a session card, Shift-click extends
+  from the last picked card in BOARD order, and while anything is selected a plain click keeps
+  picking instead of opening the modal (Esc / the bar's ✕ leave; the card menu's **Select** row is
+  the way in without a modifier). The floating `CardSelectionBar` and the right-click menu of a card
+  INSIDE a multi-card selection (`buildBulkCardMenuItems`) act on all of them — **Move to**
+  (`assignNodes`, which lands the group together and in board order at every anchor; a loop of
+  `assignNode` would reverse it at the top) and **Delete** (ONE canvas confirm: `onDeleteNodes`, or
+  `nodeterm:global-delete` with `nodeIds` from an Omni lane) — and dragging a selected card carries
+  the selection. Load-bearing: the selection is pruned against the cards ON SCREEN and callers read
+  the pruned value in the same render (`useCardSelection`), so a bulk delete can never reach a card
+  that a filter, a collapsed lane or a hidden closed column took out of sight; GitHub cards are
+  never selectable (their column is the provider's); on the Omni board a selection lives in ONE
+  lane (`selectionOwner` — two projects share no columns). Rules are pure in
+  `lib/cardSelection.ts`. No keyboard chord yet (no `board.*` registry command selects or deletes). The column
   half-pill itself: (`components/kanban/ColumnPill.tsx`, `columnForNode` in lib/kanban; rendered
   as a SIBLING of the node root — the roots are overflow:hidden — hidden for Ungrouped/dangling,
   click opens the board). Server Edition works as-is (pure renderer + workspace.save). Scope: no
@@ -9181,6 +9724,19 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
     share ONE rule, `cardBadge`, so a chip cannot select cards whose badge says something else. They
     narrow session cards only (like local labels); they AND with the label filter and OR within
     themselves.
+  - **The card's top row: the status badge never gives way** (issue #1493). `SessionCard`'s row is
+    `[kanban-card__main][kind][badge][unread]`. The badge and the unread dot are the row's own
+    children and never shrink; everything that gives way lives in `kanban-card__main` (the title,
+    96px floor) and its `kanban-card__chips` cluster, which drops below the title when it does not
+    fit beside it and may run on under the badge up to the row's width (`100cqw`; the row is a size
+    container, so a child of the row must not be `position: fixed` — the chips' menus and dialogs
+    are portals). **A new chip goes INSIDE `kanban-card__chips`, never at the row's level**: as a
+    row child that cannot shrink it pushes the badge past the card's edge again (that row was one
+    unshrinkable line, and a coordinator with a subagent and two ports showed no RUNNING / NEEDS YOU
+    at all). `SessionCard.badge-layout.test.tsx` pins the structure with the real chips,
+    `styles.kanban.test.ts` the rules; jsdom measures no layout, so a change here is checked in a
+    real browser at the 288px column with every chip on. Both boards draw this one component; the
+    canvas node header is a separate layout and was not changed.
   - **Board-log folding is a VIEW** (`lib/boardLogCollapse.ts`, `BoardLogFeed`): consecutive events
     by the same author (name AND colour) of the same type within two minutes of the run's NEWEST row
     render as one "×N" row that expands in place; the jsonl is never rewritten. The window is
@@ -9561,7 +10117,12 @@ a full-page board view is MOUNTED (mount is the signal: both board views are con
 rendered, so it cannot drift from the view state the way a recomputed `kanbanOpen` flag can, and it
 needs nothing from Canvas), and `:root[data-nt-canvas='covered'] .react-flow` overrides
 `--nt-anim-state` on that subtree alone — the variable INHERITS, so that one declaration is the
-whole gate for every animation reading it. It is not a second writer of `data-nt-window` because
+whole gate for every animation reading it. **The pinned sessions sidebar gets the same override**
+(`:root[data-nt-canvas='covered'] .sessions-sidebar`): it sits at z 12, BELOW the board, stays
+mounted and laid out there, and its working spinners and unread pulses kept the frame loop open
+under an opaque board (measured, 20 working agents: GPU 4.5 % + renderer 5.7 % → ~0 %). Anything
+else that animates under the board owes the same line; anything ABOVE it (the controls cluster,
+the pills, a pinned explorer at z 26) is on screen and must not get it. It is not a second writer of `data-nt-window` because
 the two facts are independent (a board on a focused window; an unfocused window with no board) and
 one attribute with two owners is a race over who clears it. The claim is refcounted: React can
 mount the incoming view before unmounting the outgoing one, and a plain set/clear pair would let
@@ -9571,11 +10132,27 @@ that unmount erase the live view's claim.
 not the terminals: xterm pauses only on its own GEOMETRIC IntersectionObserver, and a node under
 the board still intersects. MEASURED BEFORE the pause (dev, 12 streaming terminals): board open
 36.5 % GPU vs 0.0 % over silent terminals, and `visibility: hidden` on the canvas 35.5 % — no help.
-The number WITH the pause has not been measured. Each
+The number WITH the pause is below (a different harness, so not directly comparable). Each
 TerminalNode wraps its RenderService's `_handleIntersectionChange` so xterm is told "not
 intersecting" while `boardOpen` (Omni included) is up and the node is not the focus-mode node (the
 focus surface, z 40, sits above the board, z 25); uncovering replays the real entry through xterm's
-own resume and then `fullRepaint`. Parsing never stops, so nothing is lost. Two rules: never fold
+own resume and then `fullRepaint`. Parsing never stops, so nothing is lost. **Pausing the render
+service is not enough on its own**: three per-output xterm 5.5 paths run beside it and never ask
+whether it is paused — `CoreBrowserTerminal._syncTextArea` (every cursor move: a style/layout pass
+per frame for a hidden textarea), `Viewport.syncScrollArea` (every scroll: offsetHeight/scrollTop
+reads around writes, i.e. forced layouts) and `RenderService.handleSelectionChanged` (every scroll,
+via `SelectionService.refresh`; the DOM renderer answers it with a FULL `renderRows`, so every
+terminal without a WebGL context repainted its whole screen behind the board on every line). The
+pause holds all three while covered (an instance property shadows each, a held call is recorded)
+and replays each ONCE on uncover: the scroll area immediately, the selection with its latest range
+(RenderService keeps that range only through this call), the textarea last; a covered dispose (a
+park) replays too, the scroll area deferred. MEASURED (Server Edition, headless Chrome, 20 terminals
+streaming a status line 10×/s, board open, glass on, CSS animations held): render pause alone
+GPU 9.3 % + renderer 17.8 %, main thread 14.4 %, ~950 forced layouts per 15 s; with the three paths
+held GPU 0.4 % + renderer 3.1 %, main thread 1.5 %, zero layouts. Only the board holds them — a
+terminal that is merely off screen on the canvas still runs xterm's stock paths.
+`board-render-pause.xterm.test.ts` drives a real xterm 5.5 so a rename in an upgrade fails there
+instead of turning the hold into a silent no-op. Two rules: never fold
 the board into `reportVisible` / the WebGL budget's visibility (that verdict drives hibernation and
 the offscreen teardown — the board would put the very sessions it shows to sleep), and any other
 "is the board up" predicate must OR in `isGlobalKanbanOpen()` (`boardCoversCanvas` missed the Omni
@@ -9612,14 +10189,36 @@ infinite): an unread node stays unread until someone looks, and a wait can last 
 canvas those three kept the frame loop open indefinitely. MEASURED (46-node SSH canvas, 14 unread
 nodes, 8 waiting ropes, FOCUSED window, dev build): idle renderer+GPU **~120% → ~25%**, and pausing
 every remaining animation no longer moves it. Pausing any ONE family alone saved far less (85–104%),
-which is the first-animation step above again. Only the attention glow (and its minimap beat) and
-React Flow's animated edges (working subagent and loop edges, the driven-browser rope — see the
-`dashdraw` paragraph below) stay infinite — needs-you is the one state that must keep pulling the
-eye, and an edge animates only while its work runs — and the idle and covered gates pause all of
-them when nobody is looking. The driven-browser rope still flows (it lasts only while an agent
-drives the page).
+which is the first-animation step above again. **The board card's RUNNING chip is bounded too**
+(`.kanban-badge--running`, `nt-pulse 1.1s ease-in-out 4`, ending at the chip's own opacity 1 /
+scale 1): looping, one chip held the frame loop open for as long as its agent worked, and the
+covered gate cannot reach it because the board is what covers the canvas; under Liquid Glass every
+column's backdrop-filter ran again each frame (measured, 20 RUNNING cards, glass on: GPU 50 % →
+17.5 %). The chip mounts when the agent starts working, so each new turn pulses again;
+`settings.boardRunningPulse` off still holds it still. **So are the subagent and loop card dots,
+the sessions sidebar's unread check and the working-edge flow** (issue #1454, below). What still
+loops while focused: the attention glow, its minimap beat and the sidebar's needs-you bell
+(needs-you is the one state that must keep pulling the eye), the working node header's walking
+mascot / brand pulse (deliberate character, #1370), the sidebar's working spinner, and progress
+spinners that exist only while a task the user started runs. The idle and covered gates pause all
+of them when nobody is looking.
 `styles.animation-gate.test.ts` pins the bounded shorthands, the resting values and the keyframe
 endpoints.
+
+**Issue #1454: a focused canvas with background subagents.** Parents idle, four async subagents
+working, two unread sessions: the only running animations were four `dashdraw` edges, four
+subagent dots and two sidebar checks, and they held a FOCUSED window at ~120 frames/s (reporter:
+renderer 108 %, GPU 38 %; 64 % / 3 % with them stopped). Reproduced in the Server Edition under
+headless Chrome (4 subagents, 20 unread rows, focused): GPU 54–55 % + renderer 15–17 % on `main`,
+4–5 % + 2–3 % with the dots and check bounded and the edge flow bounded to ~4 s
+(`.react-flow__edge.animated path { animation-iteration-count: 8 }`; the dash stays, so dashed
+still means working and solid means done; the driven rope keeps its clay colour and weight).
+**Reduce Motion covered none of them** — `main` with the OS setting emulated measured 62 % + 22 %.
+It is now enforced by scan: `styles.reduced-motion.test.ts` requires every REPEATING animation in
+styles.css (infinite, or an iteration count ≥ 2) to be stopped by a
+`@media (prefers-reduced-motion: reduce)` rule that names it, or to be listed in its `EXEMPT` map
+with a reason (progress spinners, dead CSS, and four setup-tour scenes that are a stated known
+gap), and checks xyflow's edge rule separately because it lives in the vendor sheet.
 
 **React Flow's `dashdraw` is gated in `styles.css`, not by xyflow.** Every `animated` edge (working
 subagent and loop edges, the driven-browser rope) and an animated connection line run xyflow's own
@@ -9630,8 +10229,9 @@ renderer and +340 MB GPU footprint; dark 31.5 % + 29 %. With the play-state rule
 (not the shipped stylesheet) the edge fell to the no-edge baseline of that run, 0.5 % / 3.3 %; the
 shipped build has not been measured. The rule repeats xyflow's selectors verbatim (same specificity, wins on order after the
 `@import`), and `styles.animation-gate.test.ts` scans the vendor sheet for infinite animations, so an
-xyflow upgrade that adds one fails there. A FOCUSED window still pays the full per-edge cost while an
-edge works; a cheaper working-edge style is an open design call (the driven rope keeps flowing).
+xyflow upgrade that adds one fails there. A FOCUSED window used to pay the full per-edge cost for
+as long as an edge worked; since #1454 the flow runs 8 iterations (~4 s) and then holds the dash,
+and Reduce Motion stops it outright. The connection line a person is dragging keeps flowing.
 
 **The viewport is never promoted — not even while the camera moves.** A `will-change: transform`
 on `.react-flow__viewport` during pan/zoom was tried (00c9c5fc, measured 41–48% → 30–36% CPU on
@@ -9921,9 +10521,8 @@ unix-socket forward and dev-server `-L` forward over it. POSIX keeps OpenSSH unt
   reconnecting relay reads 0 buffered but refuses every send, so no backoff = a tmux capture per
   tick). Output still queued after the pause is dropped, not streamed. An empty
   capture resumes WITHOUT a repaint — unlike `ui-sink-registry`'s keep-desynced rule, staying here
-  means staying frozen. The same drain-sweep pattern as `core/ui-sink-registry.ts` (whose self-paced
-  sinks are never dropped at all); do not reintroduce a chunk-driven
-  resume. `~/.nodeterm/relay.json` is written only when its content changes or the file is missing
+  means staying frozen. The same drain-sweep pattern as `core/ui-sink-registry.ts`; do not reintroduce
+  a chunk-driven resume. `~/.nodeterm/relay.json` is written only when its content changes or the file is missing
   (`relay-advertise.ts`): the ~90 s listener cycle used to rewrite it identically (~960/day).
 - **The phone's Chat screen verbs** (`chat.page` / `chat.status` / `chat.send` / `agent.answer`,
   `host-service.ts` `handleChat` → `main/remote/host-chat.ts`, spec + exact error strings in
@@ -10204,7 +10803,12 @@ The invariants, each with its reason:
   rewritten to `(null, null)`: a small window must not shrink everyone's terminal. `joinOnly`
   asks the STRICT exact-target probe (`has-session -t =nt-<id>`), refuses when it cannot tell, and
   reattaches without `-D`. The folded probe reads a tmux error as "exists", which is the safe answer
-  for an owner and would let a viewer's `new-session -A` CREATE the session.
+  for an owner and would let a viewer's `new-session -A` CREATE the session. On the Windows session
+  host the join-only viewer rides a read-only `watch-attach` (`SESSION_HOST_WATCH`): no geometry
+  claim and no pause ticket, the host refuses its writes and resizes, it never spawns, and its
+  `Session` is `watcherClient` (never indexed as the node's session). A host without the
+  `watch-attach` feature REFUSES the viewer (`join-only`), never an ordinary attach; details:
+  `docs/windows-session-host.md`.
 - **The host key is never silently regenerated** (`host-key.ts`). Its public key IS the team's
   address (`hostId`), so a new key orphans every bookmark and sends every teammate back through
   first-join approval. Unreadable ⇒ hosting stays off with `host-key-unreadable`; only
@@ -10222,13 +10826,11 @@ The invariants, each with its reason:
   verbs are intercepted inside the relay session and never registered on the platform, so a Server
   Edition browser client cannot call them. An interceptor bypasses `access` and every jail, so each
   one judges the CALLER's own session key.
-- **LOCAL confirms have exactly four call sites on the host side:** the Team Access dialog
-  (`relay:host:confirm`), `autoApprove` for a key `team.json` pins, an owner's
-  `relay:hosted:approve`, and a live link's `autoApprove` for the ONE viewer key derived from that
-  link's own secret, read from the host's own link record (any other key is denied at once, never
-  asked — `docs/live-links.md`). The joiner side has two: the human's `relay:client:confirm`, and the
+- **LOCAL confirms have exactly three call sites on the host side:** the Team Access dialog
+  (`relay:host:confirm`), `autoApprove` for a key `team.json` pins, and an owner's
+  `relay:hosted:approve`. The joiner side has two: the human's `relay:client:confirm`, and the
   bookmark auto-confirm. The one remote confirm still arrives only on the encrypted tunnel. A new
-  local confirm is a design change; the comment in `relay-trust.ts` lists all six.
+  local confirm is a design change; the comment in `relay-trust.ts` lists all five.
 - **Nothing is served before mutual approval.** Frames that arrive between approval and open (while
   the pin is being written) are HELD, at most `HELD_FRAMES_MAX` (256), then served through the same
   checks. Refusing them would fail a new teammate's first `workspace:load`, which routinely lands
@@ -10370,8 +10972,10 @@ invariants:
   `os.homedir()`), so a hand-run `team bootstrap --adopt ~` is refused too.
 
 - **Handover ordering: nothing ends before `bootstrap` succeeded; nothing is resumed before its old
-  session is VERIFIED gone.** The kill runs on `nodeterm-rmt` ONLY (`RMT_TMUX_SOCKET`), with the
-  exact target `-t '=nt-<id>'` built only through `sessionName`, then a `has-session` per node.
+  session is VERIFIED gone.** The kill runs on the host's `node-terminal` ONLY (`RMT_TMUX_SOCKET`,
+  which is the same socket the server core resumes on since the 2026-11 unification — the kill
+  precedes the resume, which is what keeps one process per conversation), with the exact target
+  `-t '=nt-<id>'` built only through `sessionName`, then a `has-session` per node.
   `gone` needs tmux's OWN absence message: exit 1 is also a client/server protocol mismatch or a
   socket it may not open, where the kill failed too, and reading those as gone starts a second agent
   on one conversation (two CLIs appending to one transcript). `alive`/`unknown` nodes are reported
@@ -10417,7 +11021,7 @@ invariants:
   (`main/remote-ssh/share-team.ts`) is the one writer that sets it WITHOUT one: a new bookmark
   labelled `source:'ssh'`, or, for an existing bookmark with the same hostId and host key,
   `approvedAt` set on it while it keeps its token and its `source` (often `'code'`). It rides the
-  existing client bookmark auto-confirm, so it is NOT a seventh confirm site. That is sound only for
+  existing client bookmark auto-confirm, so it is NOT a sixth confirm site. That is sound only for
   its input: the join code `team bootstrap` returned over the project's own ssh channel (host key
   authenticated by `known_hosts`; `decodeJoinCode` checks hostId = hash(key) and `wss:`/loopback
   `ws:`). Main enforces that: it remembers the code each project's last SUCCESSFUL bootstrap
@@ -10633,7 +11237,7 @@ Voice-to-text input captured via microphone, turned into terminal text via on-de
 Built with **electron-builder** (config in the `package.json` `build` block: appId
 `com.nodeterm.app`, productName `nodeterm`, mac dmg+zip for arm64 **and** x64, `asarUnpack`
 node-pty, output `dist/`). The app icon is generated from the nodeterm mark by
-`scripts/make-icon.mjs` (sharp → `build/icon.png` 1024² + multi-resolution `build/icon.ico`
+`scripts/make-icon.mjs` (sharp → `build/icon.png` 1024² + the Linux set `build/icons/<N>x<N>.png`, which is what `linux.icon` points at — a lone 1024px PNG lands under a size the hicolor theme does not declare, issue #1421 — + multi-resolution `build/icon.ico`
 for Windows, both gitignored — regenerated by `make-icon`, which every dist script runs first);
 the same script hand-packs `build/icon.icns` (size-checked frames — issue #369) and `build/icon.ico`, which electron-builder embeds as-is. Scripts: `npm run make-icon`, `npm run dist`
 (local **unsigned** arm64 `.dmg` smoke test), `npm run dist:win` (unsigned x64 NSIS installer +
@@ -10994,7 +11598,8 @@ directory", exit 1) and the `&&` chain never publishes. `mkdir -p --`, `mv -f --
 fine (their `--` comes before any operand). That spelling shipped from v0.3.3 (fbc65ad8) for the
 hook endpoint and node tokens, so `setup()` returned null on every macOS SSH host — no status
 hooks, canvas control or context link there. The real-shell tests put a non-permuting chmod
-(`POSIXLY_CORRECT=1` GNU chmod) first on PATH for every mode-bearing caller.
+(`installBsdChmod`, `src/main/bsd-chmod.test-stand-in.ts`) first on PATH for every mode-bearing
+caller. A `POSIXLY_CORRECT=1` wrapper is not enough: Ubuntu 26.04's uutils chmod ignores it.
 **Canvas control and context link install as ONE chain** (`RemoteHooks.installAgentTools`): they
 merge different blocks into the same AGENTS.md / GEMINI.md, and the transaction lets only one of two
 racing writers publish a snapshot — fired side by side they lost 16–19 of 48 blocks over 8 fresh
@@ -11112,7 +11717,7 @@ What a restart MEANS, per fact — decided beside each fact, stated in its heade
 
 ## The test suite never touches a live tmux server
 
-This repo is developed from inside nodeterm, so `tmux -L node-terminal` and `-L nodeterm-rmt` are
+This repo is developed from inside nodeterm, so `tmux -L node-terminal` (and a legacy `-L nodeterm-rmt`) are
 not fixture names on a contributor's machine — they are the servers holding every terminal they have
 open. A test that binds one shares a process with the user's whole canvas, and the failure mode is
 not a red test: it is every pane printing `[server exited unexpectedly]` (issue #629).
@@ -11129,7 +11734,7 @@ inside a nodeterm terminal inherits a live client's, and production strips both 
 
 Two suites deliberately name a real socket, and both are allowlisted with their reason in
 `src/core/tmux-socket-isolation.guard.test.ts`: `agents/pane-owner.test.ts` (the production bytes
-hardcode `-L nodeterm-rmt`; re-spelling it would judge different bytes) and
+hardcode the remote socket name; re-spelling it would judge different bytes) and
 `main/remote/host-destroy-tmux.test.ts` (`PtyManager` binds `TMUX_SOCKET` itself). The latter was
 the one file that reached the live server by construction — measured, not inferred — and it now
 refuses to start unless the sandbox is in effect.

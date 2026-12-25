@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest'
 import {
+  scaledMarkdownFontSize,
   FONT_ZOOM_NODE_ATTR,
   TERMINAL_FONT_SIZE_MAX,
   TERMINAL_FONT_SIZE_MIN,
   TERMINAL_FONT_ZOOM_EVENT,
   effectiveTerminalFontSize,
+  fontZoomNoticeText,
   fontZoomTargetNodeId,
   forwardedResetMatches,
   leavesSharedGlyphAtlas,
@@ -269,5 +271,45 @@ describe('patchProjectFontSize (the store-level patch the Omni mirror applies)',
     expect(patchProjectFontSize(projects, 'p1', 'a', 15)).toBe(projects)
     expect(patchProjectFontSize(projects, 'p1', 'missing', 20)).toBe(projects)
     expect(patchProjectFontSize(projects, 'nope', 'a', 20)).toBe(projects)
+  })
+})
+
+describe('fontZoomNoticeText', () => {
+  it('names the new size on a step', () => {
+    expect(fontZoomNoticeText('increase', undefined, 14, 13)).toBe('Terminal font size 14')
+    expect(fontZoomNoticeText('decrease', 14, undefined, 13)).toBe('Terminal font size 13')
+  })
+  it('says so when the clamp refuses a step, instead of staying silent', () => {
+    expect(fontZoomNoticeText('increase', TERMINAL_FONT_SIZE_MAX, TERMINAL_FONT_SIZE_MAX, 13)).toBe(
+      `Terminal font size ${TERMINAL_FONT_SIZE_MAX} (maximum)`
+    )
+    expect(fontZoomNoticeText('decrease', TERMINAL_FONT_SIZE_MIN, TERMINAL_FONT_SIZE_MIN, 13)).toBe(
+      `Terminal font size ${TERMINAL_FONT_SIZE_MIN} (minimum)`
+    )
+  })
+  it('reports a reset to the default, and says nothing for a reset that changes nothing', () => {
+    expect(fontZoomNoticeText('reset', 20, undefined, 13)).toBe('Terminal font size reset to default (13)')
+    expect(fontZoomNoticeText('reset', undefined, undefined, 13)).toBeNull()
+  })
+})
+
+describe('scaledMarkdownFontSize', () => {
+  it('leaves the global Markdown size alone without an override', () => {
+    expect(scaledMarkdownFontSize(13, 13, undefined)).toBeUndefined()
+    expect(scaledMarkdownFontSize(13, 13, 'big')).toBeUndefined()
+    expect(scaledMarkdownFontSize(13, 13, 99)).toBeUndefined()
+  })
+  it('scales by the node size over the global terminal size, in whole pixels', () => {
+    expect(scaledMarkdownFontSize(13, 13, 16)).toBe(16)
+    expect(scaledMarkdownFontSize(16, 13, 16)).toBe(20)
+    expect(scaledMarkdownFontSize(13, 13, 10)).toBe(10)
+  })
+  it('clamps to the Markdown range', () => {
+    expect(scaledMarkdownFontSize(28, 10, 20)).toBe(28)
+    expect(scaledMarkdownFontSize(8, 28, 8)).toBe(8)
+  })
+  it('refuses an unusable global size', () => {
+    expect(scaledMarkdownFontSize(13, 0, 16)).toBeUndefined()
+    expect(scaledMarkdownFontSize(13, Number.NaN, 16)).toBeUndefined()
   })
 })

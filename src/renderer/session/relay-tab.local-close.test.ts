@@ -67,7 +67,9 @@ function open(f: ReturnType<typeof fakeLocal>, id: string) {
     relayClient: f.local.relayClient,
     hosted: true,
     addProject: () => ({ id: 'proj-1' }),
-    setActiveProject: () => {}
+    placeProjects: () => ['proj-1'],
+    setActiveProject: () => {},
+    notice: () => {}
   })
 }
 

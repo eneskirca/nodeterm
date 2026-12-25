@@ -10,9 +10,11 @@ import { AccountsSection } from './AccountsSection'
 import { useSettings } from '../../../state/settings'
 import { useSshServers } from '../../../state/sshServers'
 import { DEFAULT_SETTINGS } from '@shared/types'
+import type { SshServer } from '@shared/ssh'
 
 let root: Root
 let host: HTMLElement
+let savedServers: SshServer[]
 
 function labelInput(ariaLabel: string): HTMLInputElement {
   const el = host.querySelector<HTMLInputElement>(`input[aria-label="${ariaLabel}"]`)
@@ -29,10 +31,11 @@ function type(el: HTMLInputElement, value: string): void {
 }
 
 beforeEach(() => {
+  savedServers = []
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   ;(window as unknown as { nodeTerminal: unknown }).nodeTerminal = {
-    usage: { fetch: async () => null },
-    ssh: { list: async () => [] },
+    usage: { fetch: async () => null, onUpdate: () => () => {} },
+    ssh: { list: async () => savedServers },
     settings: { save: async () => {} },
     codexAccounts: { identity: vi.fn(async () => null), systemIdentity: vi.fn(async () => null) },
     claudeAccounts: {}
@@ -66,5 +69,22 @@ describe('AccountsSection — renaming the system logins', () => {
     type(el, 'Home codex')
     expect(useSettings.getState().settings.systemCodexAccountLabel).toBe('Home codex')
     expect(el.value).toBe('Home codex')
+  })
+
+  it("offers no name field for an SSH host's system logins: the labels belong to this machine", async () => {
+    savedServers = [{ id: 's1', host: 'box', user: 'dev', label: 'Box' } as SshServer]
+    await act(() => useSshServers.getState().hydrate())
+    act(() =>
+      useSettings.getState().update({
+        systemAccountLabel: 'Work Mac',
+        systemCodexAccountLabel: 'Home codex',
+        // A disconnected host has a panel only while it holds an account.
+        codexAccounts: [{ id: 'c2', label: 'Host', host: 'dev@box' }] as never
+      })
+    )
+    const remote = host.querySelector('section[aria-label="Accounts on dev@box"]')
+    expect(remote?.textContent).toContain('~/.codex on dev@box')
+    expect(remote?.querySelector('input[aria-label^="System"]')).toBeNull()
+    expect(host.querySelectorAll('input[aria-label="System Codex account label"]')).toHaveLength(1)
   })
 })

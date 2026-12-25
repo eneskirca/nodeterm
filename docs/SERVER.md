@@ -186,12 +186,33 @@ serves many SSH projects slowly accumulates **detached** agent sessions nobody w
 to — a field report counted 95 sessions holding 34 GB of idle `claude` processes. Every
 nodeterm-server (headless or serving) runs a **session budget** (`src/core/session-budget.ts`, the
 tmux counterpart of the renderer's WebGL budget): every 10 minutes it sweeps the local
-`node-terminal` **and** SSH-remote `nodeterm-rmt` sockets and reaps the **least-recently-active
+`node-terminal` **and** legacy SSH-remote `nodeterm-rmt` sockets and reaps the **least-recently-active
 detached** `nt-*` sessions when
 
 - host **available memory** drops below a watermark (default 10% of RAM, floor 1 GB) — the
   primary, pressure-driven trigger; or
-- the **detached session count** exceeds a cap (default 48) — the accumulation backstop.
+- the count of **this instance's own** detached sessions exceeds a cap (default: a quarter of host
+  RAM divided by a nominal session, between 8 and 48; 48 on macOS) — the accumulation backstop.
+
+**The cap covers only sessions this instance spawned.** The socket is shared: a desktop whose SSH
+project lives on this host, a phone, or a second nodeterm on the same machine keep their sessions on
+it too, and for a desktop "detached" may only mean that the laptop is asleep. Those sessions are
+neither counted nor taken by the cap, on either socket; real pressure (memory, or pty devices) can
+still reap them. A session is another instance's when its tmux environment carries an
+`SSH_CONNECTION` or a `NODETERM_HOOK_ENDPOINT` that is not this process's own. Each reap logs one
+line that names the term that fired and its figures (`reason: 2 over the cap (…)`, `reason: memory
+pressure, …`, `reason: pty pressure`).
+
+Two consequences to know:
+
+- **Run the server as a service, not by hand from a desktop's SSH terminal.** Started that way it
+  carries the same `SSH_CONNECTION` as that desktop, so the desktop's plain terminals count as the
+  server's own: the cap counts them and can reap them. (Its agent sessions are still told apart by
+  their hook endpoint.) The installer's systemd service does not have this problem.
+- **Leftover sessions on the legacy `nodeterm-rmt` socket are no longer cleaned while memory is
+  healthy.** They arrived over SSH, so they are another instance's, and only real pressure reaps
+  them. To clear abandoned ones yourself, list them with `tmux -L nodeterm-rmt ls` and end each with
+  `tmux -L nodeterm-rmt kill-session -t '=<name>'`.
 
 **Attached sessions are never touched**, a grace window (default 6 h since last activity) protects
 recent work, kills are re-verified against a fresh listing, and each sweep reaps at most a small
@@ -206,7 +227,7 @@ The reaper's counterpart for a human: `startSessionMemoryService` (`src/core/ses
 is booted here too, beside the reaper in `src/server/index.ts`, and `window.nodeTerminal.sessionMemory`
 has a **real** ws-bridge implementation (not a stub). So the browser gets the bottom-left RAM pill and
 the per-session breakdown, and both describe **the machine the server is served from**: its
-`/proc/meminfo`, its `node-terminal` / `nodeterm-rmt` tmux sockets, its process table. Full write-up:
+`/proc/meminfo`, its `node-terminal` (and legacy `nodeterm-rmt`) tmux sockets, its process table. Full write-up:
 `docs/session-memory.md`.
 
 **An SSH project's scope answers `ok:false` — "could not measure" — and that is deliberate.** The

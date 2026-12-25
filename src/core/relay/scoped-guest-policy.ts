@@ -389,6 +389,10 @@ export const SCOPED: Readonly<Record<string, Check>> = Object.freeze({
   [IPC.ptySendText]: nodeArg0,
   [IPC.ptySendChatPrompt]: nodeArg0,
   [IPC.ptySendToEmptyPrompt]: nodeArg0,
+  [IPC.ptyReadChatScreen]: nodeArg0,
+  [IPC.ptyInterruptChat]: nodeArg0,
+  [IPC.ptyPutChatDraft]: nodeArg0,
+  [IPC.ptyTakeChatDraft]: nodeArg0,
   [IPC.ptyTmuxStatus]: pass,
   [IPC.ptyPaneCommand]: nodeArg0,
   [IPC.ptyPaneCwd]: nodeArg0,
@@ -575,6 +579,7 @@ export const SCOPED_REFUSED: ReadonlySet<string> = new Set<string>([
   IPC.agentStatus,
   IPC.agentUnreadClear,
   IPC.agentSubagentActivity,
+  IPC.agentRemoteControl,
   IPC.presenceSync,
   IPC.presencePeer,
   // Hosted-team verbs: answered by the Server Edition's hosted service only, never on Team Access.
@@ -585,7 +590,12 @@ export const SCOPED_REFUSED: ReadonlySet<string> = new Set<string>([
   IPC.relayHostedDeny,
   IPC.relayHostedPeerPending,
   IPC.relayHostedPendingClosed,
-  IPC.relayHostedSharedChanged
+  IPC.relayHostedSharedChanged,
+  // A desktop host's tab-bar nudge to its SEATS (issue #1507). It is about the host's OTHER
+  // projects, so a guest bound to one project never hears it: the host addresses it only to peers
+  // served the whole workspace (whole-workspace-peers.ts), and the outbound filter drops it too
+  // (no VIEW_EVENTS entry). An event only: there is no request under this name to allow.
+  IPC.relaySeatTabsChanged
 ])
 
 function makeScope(projectId: string, deps: ScopedGuestDeps): Scope {

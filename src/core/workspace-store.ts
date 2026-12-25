@@ -50,6 +50,8 @@ import { countOpenProjects } from '../shared/project-limit'
 import { SYSTEM_NODE_COLORS } from '../shared/node-colors'
 import { codedError } from './relay/admin-error'
 import { createLaunchClaimLedger } from './launch-claim-ledger'
+import { createHostTabsFollow } from './relay/host-tabs-follow'
+import { wholeWorkspacePeers } from './relay/whole-workspace-peers'
 
 /** What `WorkspaceStore.adoptFolder` did: the project now holding the folder, and whether this call
  *  added it (`created: false` = an existing project already held the same real directory). */
@@ -359,29 +361,11 @@ export class WorkspaceStore {
   /** Optional hook fired after every load()/save() — the watcher re-syncs its watch set (Task 5). */
   onPersist?: () => void
   /**
-   * Some load in THIS run found no readable workspace.json — missing (deleted, a first run, a crash
-   * between the corrupt-file set-aside and the next write), unreadable, unparsable, or parsable but no
-   * index this build recognises (`{}`, a v3 without entries, a newer build's version) — so whatever
-   * index this run holds afterwards may have been rebuilt from NOTHING: the renderer's unconditional
-   * boot save writes an EMPTY index over the set-aside file while every project's own
-   * `.nodeterm/project.json` still holds its nodes. `knownNodeIdsStrict` then answers undefined for
-   * the rest of the run (controller ruling R44): a live link would otherwise read every node as gone
-   * and be revoked server-side a second after launch — irreversibly. The cost: a live link's node-gone
-   * waits for the next launch with a readable index (links still end at their expiry).
-   *
-   * Live links ONLY (R64/M2): `knownNodeIds`, which the agent-status mirror prunes identities with,
-   * does not read this flag. A mirror entry pruned against an index rebuilt from nothing costs one
-   * hook event to restore; the flag lasts for the whole PROCESS, and a Server Edition started on a
-   * fresh data dir runs for weeks — R54's first version switched the mirror's pruning off for all of
-   * them, so the phone kept listing deleted sessions for up to the 30-day identity TTL.
-   */
-  private indexRebuiltThisRun = false
-  /**
    * What the most recent `loadInner` found at the index path: `read` (a shape this build builds a
    * workspace from, empty or not), `absent` (no file — a first run), or `unreadable` (the file is
    * there but could not be read, did not parse, or is a shape this build does not recognise, such
-   * as a newer build's). Unlike `indexRebuiltThisRun` it describes the LAST load, not the run, so a
-   * caller about to write a fresh index can ask whether doing so would replace one it never read
+   * as a newer build's). It describes the LAST load, so a caller about to write a fresh index can
+   * ask whether doing so would replace one it never read
    * (`adoptFolder`, which loads without sidelining and so leaves no backup behind).
    */
   private indexReadState: 'read' | 'absent' | 'unreadable' = 'absent'
@@ -396,6 +380,14 @@ export class WorkspaceStore {
   private pendingAdoptions = new Set<string>()
   /** Exactly-once claim of renderer-delivered held launches across viewers (#1173). */
   private readonly launchClaims = createLaunchClaimLedger()
+  /** Nudges the relay peers served this core's whole workspace when a renderer save changed which
+   *  projects a seat has tabs for (issue #1507, relay/host-tabs-follow.ts). Addressed one by one
+   *  (`sendTo`), never broadcast. Inert wherever no such peer exists — the Server Edition serves
+   *  every relay peer under a policy, so its list is always empty. */
+  private readonly hostTabsFollow = createHostTabsFollow({
+    peers: () => wholeWorkspacePeers.ids(),
+    tell: (id) => platform().sendTo(id, IPC.relaySeatTabsChanged)
+  })
   /** The content authority, when this process runs one (Server Edition hosting a team). */
   private contentAuthority: ContentAuthorityHooks | null = null
 
@@ -486,7 +478,6 @@ export class WorkspaceStore {
       raw = await fs.readFile(this.indexPath, 'utf-8')
     } catch (err) {
       this.indexReadState = (err as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'absent' : 'unreadable'
-      this.indexRebuiltThisRun = true // R44: see the field
       // No index. Usually a first run — but it is also what a crash BETWEEN the sideline rename
       // below and the next index write leaves behind, and that case owes the user the note. Only
       // this branch pays for the readdir, and only for a load that may touch disk anyway.
@@ -498,7 +489,6 @@ export class WorkspaceStore {
       parsed = JSON.parse(raw)
     } catch {
       this.indexReadState = 'unreadable'
-      this.indexRebuiltThisRun = true // R44: see the field
       // Same rule as a corrupt project.json: sideline the only copy so the boot flow's
       // unconditional save cannot replace it with an empty index. Read-only callers must not
       // mutate the disk (sideline: false).
@@ -522,16 +512,14 @@ export class WorkspaceStore {
         return built
       } catch (e) {
         this.indexReadState = 'unreadable'
-        this.indexRebuiltThisRun = true // R44: an index we could not build is not a read of it
         throw e
       }
     }
     // v1/v2: assemble in memory now; the first save() performs the actual migration.
     const legacy = migrateLegacy(parsed)
     // PARSED, but no index this build recognises (`{}`, `null`, `[]`, a v2 without its projects list,
-    // a v3 without entries, a newer build's version): the run's index is rebuilt from nothing exactly
-    // as for an unparsable file (R44 / re-review NEW-1). A readable EMPTY v2/v3 index is not this.
-    if (legacy === EMPTY_WORKSPACE) this.indexRebuiltThisRun = true
+    // a v3 without entries, a newer build's version): read as unreadable. A readable EMPTY v2/v3
+    // index is not this.
     this.indexReadState = legacy === EMPTY_WORKSPACE ? 'unreadable' : 'read'
     if (legacy.projects.length) this.pendingV2Backup = raw
     return legacy
@@ -1261,8 +1249,13 @@ export class WorkspaceStore {
    * before the enqueue: an await ahead of it would let a later save overtake this one.
    */
   private saveFromRenderer(workspace: Workspace, localOnly: boolean): Promise<void> {
-    const run = this.saveChain.then(async () =>
-      this.saveNow(this.pendingAdoptions.size ? await this.withPendingAdoptions(workspace) : workspace, localOnly))
+    const run = this.saveChain.then(async () => {
+      const saved = this.pendingAdoptions.size ? await this.withPendingAdoptions(workspace) : workspace
+      await this.saveNow(saved, localOnly)
+      // Only once the save has landed: a seat answers the nudge by loading the workspace, and must
+      // then read this save, not the one before it.
+      this.hostTabsFollow.saved(saved)
+    })
     this.saveChain = run.catch(() => {})
     return run
   }
@@ -2493,9 +2486,8 @@ export class WorkspaceStore {
    * the entry by its identity TTL alone. Same three-entry-kind scan as `findNode`.
    * Consequence: ONE permanently unavailable local ref or one never-cached SSH project turns
    * existence pruning off for EVERY project, leaving only the 30-day identity TTL.
-   * It does NOT read `indexRebuiltThisRun` (R64/M2): for the mirror an index rebuilt from nothing is
-   * an answer, because a wrongly pruned identity costs one hook event to restore. Live links, whose
-   * "gone" is an irreversible revoke, ask `knownNodeIdsStrict`.
+   * An index rebuilt from nothing is an answer here: a wrongly pruned identity costs one hook event
+   * to restore.
    * Parses through `parsedLastWritten`, so a mirror flush re-parses no unchanged project.json.
    */
   knownNodeIds(): Set<string> | undefined {
@@ -2516,17 +2508,6 @@ export class WorkspaceStore {
       for (const n of nodes) if (n && typeof n.id === 'string') ids.add(n.id)
     }
     return ids
-  }
-
-  /**
-   * `knownNodeIds`, for a caller whose "not in any project" is IRREVERSIBLE — a live link, which a node
-   * gone ends and revokes server-side (R40). Also undefined for the rest of a run whose index was
-   * rebuilt from nothing (`indexRebuiltThisRun`, R44): an empty index written over a lost
-   * workspace.json is not a read of the projects it lost.
-   */
-  knownNodeIdsStrict(): Set<string> | undefined {
-    if (this.indexRebuiltThisRun) return undefined
-    return this.knownNodeIds()
   }
 
   /**
