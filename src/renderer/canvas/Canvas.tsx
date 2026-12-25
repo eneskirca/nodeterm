@@ -246,8 +246,7 @@ import {
 import { planSetProjectFolder } from '../lib/setProjectFolder'
 import { moveProjectToAppData, moveProjectToFolder, type ProjectStorageMoveDeps } from '../lib/projectStorageMove'
 import { effectiveAccountId, observationIsRemote, type ObservationOrigin } from '../lib/accountChip'
-import { reopenVariants } from '../lib/reopenVariants'
-import { modelsForAgent, type GatewayModel } from '@shared/agents/model-gateway'
+import type { GatewayModel } from '@shared/agents/model-gateway'
 import { useModelGateway } from '../state/modelGateway'
 import { confirmUnknownModel, modelCheckApplies } from '../lib/modelRefusal'
 import { viewportAtZoom } from '../lib/zoomReset'
@@ -756,7 +755,7 @@ import {
 } from '../lib/closedHistory'
 import { projectSwitchHint } from '../lib/projectSwitchHint'
 import { uuid } from '../lib/uuid'
-import { CANVAS_LAYOUTS_CAP, findLayoutByName, type CanvasLayout } from '@shared/canvas-layout'
+import { findLayoutByName, type CanvasLayout } from '@shared/canvas-layout'
 import { applyLayout, captureLayout } from '../lib/canvasLayout'
 import {
   deleteLayoutMessage,
@@ -891,16 +890,11 @@ import {
   isWaivableVerb,
   waiveChoices,
   waivedNotice,
-  CONTROL_REQUEST_TIMEOUT_MS,
   type ConfirmWaiveChoice
 } from '@shared/control-confirm'
 import { useControlConfirm } from '../state/controlConfirm'
 import { controlConfirmDecision, waiveControlConfirmForProject } from '../state/controlConfirmGate'
-import {
-  bulkCloseMessage,
-  parseCloseTargets,
-  CLOSE_BULK_MAX
-} from '../lib/closeTargets'
+import { bulkCloseMessage, parseCloseTargets } from '../lib/closeTargets'
 import {
   canvasSyncTarget,
   followGoverned,
@@ -912,7 +906,6 @@ import {
 import {
   applyCanvasMutation,
   applyMutationToFlow,
-  agentLaunchOverride,
   claudeLaunchCommand,
   toggleCollapsed,
   endMaximizeOnUserGeometry,
@@ -991,8 +984,7 @@ import {
   isBusyState,
   registerActiveCanvasAccountMover
 } from '../lib/accountRemoval'
-import type { CodexAccount } from '@shared/codex-account'
-import { refreshSystemCodexFor, useSystemCodexAccount } from '../state/systemCodexAccount'
+import { refreshSystemCodexFor, systemCodexDisplayFor } from '../state/systemCodexAccount'
 import { kanbanSessionsFrom, toKanbanSession } from './toKanbanSession'
 import { boardVerbReply } from '../lib/boardVerb'
 import type { TeamStation } from '../lib/teamProgress'
@@ -2094,7 +2086,6 @@ export function Canvas() {
     zoomIn,
     zoomOut,
     screenToFlowPosition,
-    setCenter,
     getZoom,
     getInternalNode,
     getNodes,
@@ -11331,11 +11322,7 @@ export function Canvas() {
       // This menu is already built when the answer lands, so a login that changed while the window
       // kept focus shows in the next one.
       if (codexAccountsHere.length > 0) refreshSystemCodexFor(codexHostKey, connectedProjectIdForHost)
-      const codexSystemLabel = systemAccountDisplayOn(
-        codexHostKey,
-        { email: useSystemCodexAccount.getState().email },
-        codexHostKey ? useSystemCodexAccount.getState().remoteEmails[codexHostKey] : undefined
-      )
+      const codexSystemLabel = systemCodexDisplayFor(codexHostKey)
       const itemForBuiltin = (aid: (typeof BUILTIN_AGENT_IDS)[number]): MenuItem => {
         // Claude gets an account picker submenu when ≥1 account exists. The System row is an
         // EXPLICIT pick (`null`), never "no pick": before that distinction, clicking the row

@@ -13,6 +13,7 @@ import { useSession } from '../session/session'
 import type { CanvasNode } from '../state/workspace'
 import { tooLargeSize, formatBytes } from '@shared/fsLimits'
 import { MaximizeButton } from './MaximizeButton'
+import { ContentGuardHost } from './useContentGuard'
 
 /**
  * A Monaco diff editor node for a changed file. Staged diff = HEAD vs index;
@@ -173,7 +174,9 @@ export function DiffNode({ id, data, selected }: NodeProps<CanvasNode>) {
       ) : (
         // `nokey`: keeps React Flow's key handling (arrow-key node move, key-press hooks) out of
         // Monaco, whose EditContext input React Flow does not recognise as one (#930).
-        <div className="editor-node__body nodrag nowheel nokey" ref={bodyRef} />
+        <ContentGuardHost className="editor-node__body">
+          <div className="editor-node__monaco nodrag nowheel nokey" ref={bodyRef} />
+        </ContentGuardHost>
       )}
     </div>
     {/* Sibling of the root, not a child: under Liquid Glass the root has a backdrop-filter,

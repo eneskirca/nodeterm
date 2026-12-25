@@ -2075,6 +2075,17 @@ number: change the table in that one module, never in one emulator.
   class the same way and no per-element opt-out can reach it); hoisting it to the whole NODE would
   additionally take wheel-zoom-to-cursor away over every node, which is exactly where a
   `wheelZoom` user aims.
+- **Every node body that takes the wheel has the terminal's hover guard** (issue #1390):
+  `nodes/useHoverDwell.ts` owns the timing for all of them (`panHoverDelay`, click to focus, the
+  zoom-modifier wait) and `ContentGuardHost` (`nodes/useContentGuard.tsx`) puts the overlay over
+  everything that is not a terminal. An embedded page is another document, so its wheel never reaches
+  the canvas and only an element in front of it can let a pan through. A new `nowheel` surface in a
+  node goes inside a `ContentGuardHost`, and no ANCESTOR of the host may be `nowheel` / `nodrag`, or
+  the guard's own wheel and drag are swallowed (`useContentGuard.test.tsx` checks every node kind).
+  Exceptions: the ⌘M view of a terminal has no guard. `BrowserSurface` gets it only through
+  `guardWheel`: the kanban card modal shows the same surface with no canvas to pan. A click on the
+  guard lowers it; content in our own document also receives the click, an embedded page only the
+  keyboard focus.
 - **FitAddon reads the host's computed size, not its content rect.** The absolute, inset
   canvas host uses `box-sizing: content-box` so its padding is excluded from that size
   (#671). Its outer hit/plate rect still fills the body. The board modal instead keeps
@@ -7091,6 +7102,9 @@ bridges enter live state only via `appendBridgeEdges`) and the server
   Codex login from `account/read` alone: the app-server answers with the login it started with, and
   it outlives the app. The SSH leg applies the same rule on the host (relay `account-read`).
   `{ email: null }` is an answer and clears the label; `null` is a failed read and keeps it.
+  Pickers name the login through `systemCodexDisplayFor` only: this machine's typed label
+  (`settings.systemCodexAccountLabel`), then its email; an SSH host shows its own email or
+  `System account (<host>)`, never this machine's label.
 - **A managed account's saved email follows its live login** (`state/managedAccountEmail.ts`, both
   providers): every per-account Claude usage read, plus opening Settings → Accounts. A label follows
   only while it is generated or equals the old email. Merge onto the current list, match id AND
@@ -9921,6 +9935,15 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
   `dialog.showErrorBox` for a locked keyring is app-modal, unparented, and raised from the relay
   RECONNECT TIMER; the honest fix routes it to a non-modal in-app surface and owes a macOS check
   that a sheet on a background window does not activate.
+- **No window call may change the app's process type on macOS** (issue #1470). In Electron,
+  `win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })` is not a window-only call: it
+  runs `Browser::DockHide()` and turns the WHOLE APP into a UI element (no Dock tile, no menu bar,
+  no ⌘Tab entry) unless `skipTransformProcessType: true` is passed. The Notch HUD made that call on
+  every launch and the tile was won back with `app.dock.show()`; a hide-then-show pair is what put
+  the app in the Dock twice (#1305), and `app.dock.isVisible()` cannot see a hide from the same
+  run-loop turn, so the repair cannot be trusted. The HUD is a `type: 'panel'` window (joins every
+  Space and full-screen Spaces by its window class) and passes the flag; `notch-hud.dock.test.ts`
+  fails if the hide comes back. `dock-presence.ts` is a net, not the mechanism.
 - **Window geometry is REMEMBERED** (`main/window-state.ts`, `<userData>/window-state.json`) — size,
   position and maximized state, restored at the next launch. Before this the window opened at a
   hard-coded 1400x900 every time, on every platform, so a user who works maximized re-maximized it
