@@ -7323,7 +7323,10 @@ about which machine they describe. Reading + parsing is `core/session-memory.ts`
   `ownershipFormat` (`session-budget.ts`): a session-env `SSH_CONNECTION` or
   `NODETERM_HOOK_ENDPOINT` that is not ours; no evidence = ours. **tmux compares and prints only
   `1`/`0`; never put an environment VALUE in the listing**: a newline in one forged a row and got an
-  ATTACHED session killed, and a C locale rewrote our own non-ASCII path. Keep `SSH_CONNECTION` in both
+  ATTACHED session killed, and a C locale rewrote our own non-ASCII path. **Keep `#{l:.}` the LAST
+  column**: tmux ≥3.7 cuts a row whose formatting passes 100 ms, and inside the comparison that reads
+  as a well-formed "ours"; a row without the marker, or with a non-digit number, hides its whole
+  session from the plan and from the kill-time re-check. Keep `SSH_CONNECTION` in both
   confs' `update-environment`, keep the hook endpoint on every local `-e`, and keep the rule a core
   default (no shell wires it). Desktop and Server Edition alike; the Windows session host has no
   owner column, so all of its sessions count; mobile needs no change. Two accepted limits: a server

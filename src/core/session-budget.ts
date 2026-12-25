@@ -460,27 +460,38 @@ export function planReapWithReason(
  * session whose windows carried distinct stamps.
  *
  * An optional fifth column is the ownership verdict (`ownershipFormat`): `1` ours, `0` another
- * nodeterm's. Any other value or field count is a format we do not understand.
+ * nodeterm's; an optional sixth is `END_MARKER`. Any other value or field count is a format we do not
+ * understand.
  *
  * One line is one real window only because no column can carry free text: tmux escapes control
  * characters in session names, and everything else here is a number. Keep it that way.
  *
- * Tolerant in the same direction as before — a malformed line is skipped, never thrown on — and
- * that tolerance is a safety property here: a session whose rows all fail to parse is absent from
- * the result entirely, so it can never become a kill candidate.
+ * **A row can arrive UNFINISHED.** tmux 3.7b and 3.8 stop expanding a format 100 ms after they began
+ * it, so a server that stalls mid-row prints only the row's start (measured). Every number must
+ * therefore be digits: `Number('')` is 0, which read a missing clock as "silent since 1970".
+ *
+ * Tolerant in one direction only: a malformed line is never thrown on, and it removes its SESSION
+ * from the result, other windows included. The window that could not be read may be the busy one, so
+ * the silent ones prove nothing. An absent session is not counted, not planned and, at the kill-time
+ * re-verify, not killed.
  */
 export function parseSessionList(stdout: string): SessionInfo[] {
   const bySession = new Map<string, SessionInfo>()
+  const unreadable = new Set<string>()
   for (const line of stdout.split('\n')) {
     const parts = line.trim().split('|')
-    if (parts.length !== 4 && parts.length !== 5) continue
-    if (parts.length === 5 && parts[4] !== '0' && parts[4] !== '1') continue
-    const attached = Number(parts[1])
-    const activity = Number(parts[2])
-    const output = Number(parts[3])
-    if (!parts[0] || !Number.isFinite(attached) || !Number.isFinite(activity) || !Number.isFinite(output)) {
+    const [, , , , verdict, end] = parts
+    if (
+      parts.length < 4 ||
+      parts.length > 6 ||
+      !parts.slice(1, 4).every((n) => /^\d+$/.test(n)) ||
+      (verdict !== undefined && verdict !== '0' && verdict !== '1') ||
+      (end !== undefined && end !== END_MARKER)
+    ) {
+      unreadable.add(parts[0])
       continue
     }
+    const [attached, activity, output] = parts.slice(1, 4).map(Number)
     const prev = bySession.get(parts[0])
     if (prev) {
       // Most recent output across the session's windows wins; the session-scope fields are
@@ -490,13 +501,32 @@ export function parseSessionList(stdout: string): SessionInfo[] {
     }
     bySession.set(parts[0], {
       name: parts[0],
-      clients: Math.max(0, attached),
+      clients: attached,
       activitySec: activity,
       outputSec: output,
       ...(parts[4] === '0' ? { foreign: true } : {})
     })
   }
-  return [...bySession.values()]
+  return [...bySession.values()].filter((s) => !unreadable.has(s.name))
+}
+
+/**
+ * The listing's last column, printed by a format of its own (`#{l:.}`) so that tmux prints it only
+ * while the row is still inside its time limit. The limit never un-expires, so a marker that is
+ * there proves everything before it was expanded in time.
+ *
+ * Needed because an expired limit does not always leave a gap: inside `ownershipFormat` both sides
+ * of a comparison become empty strings, which are EQUAL, and the verdict prints as a well-formed `1`
+ * for a session that belongs to another nodeterm (measured on both builds).
+ */
+const END_MARKER = '.'
+
+/**
+ * A row cut before even its name (a blank line). It may be the busy window of ANY session listed, so
+ * the listing as a whole is no evidence that something is idle. A healthy row always has a name.
+ */
+function hasNamelessRow(stdout: string): boolean {
+  return stdout.replace(/\n$/, '').split('\n').some((line) => line === '' || line.startsWith('|'))
 }
 
 /**
@@ -634,8 +664,8 @@ function defaultOwnHookEndpoint(): string | null {
 
 /**
  * Periodic reaper over the injectable seams. Failure rules (CLAUDE.md: a failed read is never
- * evidence of absence): a socket whose `list-sessions` fails contributes NO candidates — only a
- * successful listing can put a session on the kill list, and the kill is re-verified against a
+ * evidence of absence): a socket whose listing fails, or lost a row's name, contributes NO candidates
+ * — only a successful listing can put a session on the kill list, and the kill is re-verified against a
  * FRESH listing at kill time (a session that got attached between plan and kill is spared).
  */
 export function createSessionReaper(opts: SessionReaperOpts): SessionReaper {
@@ -664,13 +694,14 @@ export function createSessionReaper(opts: SessionReaperOpts): SessionReaper {
   // endpoint is only known once the platform is booted.
   const listFmt = (): string =>
     '#{session_name}|#{session_attached}|#{session_activity}|#{window_activity}|' +
-    ownershipFormat({ sshConnection: env.SSH_CONNECTION, hookEndpoint: ownHookEndpoint() })
+    ownershipFormat({ sshConnection: env.SSH_CONNECTION, hookEndpoint: ownHookEndpoint() }) +
+    `|#{l:${END_MARKER}}`
 
   const listSocket = async (bin: string, socket: string): Promise<SessionInfo[] | null> => {
     try {
-      const listed = parseSessionList(
-        await exec(bin, ['-L', socket, 'list-windows', '-a', '-F', listFmt()])
-      )
+      const stdout = await exec(bin, ['-L', socket, 'list-windows', '-a', '-F', listFmt()])
+      if (hasNamelessRow(stdout)) return null
+      const listed = parseSessionList(stdout)
       // Our own shadows are subtracted from tmux's client COUNT here, at the one place every
       // listing comes through, so the plan and the kill-time re-verify can never disagree about it
       // (a shadow attached between the two would otherwise resurrect the exemption). Re-read each
