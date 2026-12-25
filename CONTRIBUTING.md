@@ -936,6 +936,9 @@ that name: a remote spawn pays or voids its own entry first (`claimPendingRemote
 payer goes through the same in-flight guard. Write the debt before the kill is sent, not after it
 failed (`requestRemoteKill`): a late write lands after a respawn already settled the name. And an exit code is an answer only when the process
 produced one: a child killed by a timeout has none (`sshRunExitCode`), so never default it to `1`.
+Any new one-shot ssh child that can go out once per node belongs in the shared `sshChildGate`
+(`core/remote-ssh/ssh-child-gate.ts`), with its timeout inside the gated call: a stock host refuses
+the surplus of a burst.
 
 **Server Edition sign-in rules are load-bearing** (security audit 2026-10; see CLAUDE.md →
 Server Edition sign-in). A login attempt reserves its rate-limit slot before its body is read and

@@ -129,3 +129,9 @@ export class SshChildGate {
     else this.active.set(key, n)
   }
 }
+
+/** One concurrency budget per ControlMaster, shared by every ssh exec child that goes through a
+ *  gate in this process: main's runner (`initSshProject`) and the kill a respawn owes
+ *  (`PtyManager.settleOwedKillBeforeSpawn`). In core, and one instance, because a limit held in two
+ *  places is two limits; module-level so a manager rebuilt in a test does not hand a host two. */
+export const sshChildGate = new SshChildGate()

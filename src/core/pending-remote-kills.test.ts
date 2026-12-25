@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { promises as fs } from 'fs'
 import os from 'os'
 import path from 'path'
@@ -11,9 +11,22 @@ import {
   recordPendingRemoteKill,
   settlePendingRemoteKills,
   claimPendingRemoteKill,
+  requestRemoteKill,
   remoteKillOwed,
   PENDING_REMOTE_KILL_MAX
 } from './pending-remote-kills'
+
+const disk = vi.hoisted(() => ({ full: false }))
+vi.mock('./fs-atomic', async (importOriginal) => {
+  const real = await importOriginal<typeof import('./fs-atomic')>()
+  return {
+    ...real,
+    writeFileAtomic: async (...args: Parameters<typeof real.writeFileAtomic>) => {
+      if (disk.full) throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' })
+      return real.writeFileAtomic(...args)
+    }
+  }
+})
 
 const HOST = 'deploy@h1.test'
 
@@ -283,6 +296,80 @@ describe('pending remote kills', () => {
       expect(await remoteKillOwed(HOST, 'nt-a')).toBe(true)
       expect(await remoteKillOwed('root@h2.test', 'nt-a')).toBe(false)
       expect(await remoteKillOwed(HOST, 'nt-zzz')).toBe(false)
+    })
+  })
+
+  describe('a kill the host refused to carry', () => {
+    const debt = { reason: 'delivery-failed' as const }
+
+    it('keeps the request and tells the respawn not to start', async () => {
+      await recordPendingRemoteKill({ hostKey: HOST, session: 'nt-a', reason: 'not-connected' })
+      expect(await claimPendingRemoteKill(HOST, 'nt-a', async () => 'refused')).toBe('refused')
+      expect((await pendingRemoteKillsFor(HOST)).map((e) => e.session)).toEqual(['nt-a'])
+      expect(await drainPendingRemoteKills(HOST, async () => 'refused')).toEqual({ settled: [], owed: 1 })
+      expect(await claimPendingRemoteKill(HOST, 'nt-a', async () => true)).toBe('paid')
+    })
+
+    it('counts the same when the respawn only waited for somebody else to send it', async () => {
+      const sent = requestRemoteKill(HOST, 'nt-a', debt, async () => {
+        await new Promise((r) => setTimeout(r, 20))
+        return 'refused'
+      })
+      const own = vi.fn(async () => true)
+      expect(await claimPendingRemoteKill(HOST, 'nt-a', own)).toBe('refused')
+      expect(await sent).toBe('refused')
+      expect(own).not.toHaveBeenCalled()
+      expect((await pendingRemoteKillsFor(HOST)).map((e) => e.session)).toEqual(['nt-a'])
+    })
+
+    it('a kill that was never to be owed does not hold its node back', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const sent = requestRemoteKill(HOST, 'nt-a', null, async () => {
+        await new Promise((r) => setTimeout(r, 20))
+        return 'refused'
+      })
+      expect(await claimPendingRemoteKill(HOST, 'nt-a', async () => true)).toBe('voided')
+      await sent
+    })
+  })
+
+  describe('the list cannot be rewritten (a full disk) while a respawn settles its name', () => {
+    beforeEach(() => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    })
+    afterEach(() => {
+      disk.full = false
+      vi.restoreAllMocks()
+    })
+    const laterConnectKills = async (): Promise<string[]> => {
+      const killed: string[] = []
+      await drainPendingRemoteKills(HOST, async (s) => (killed.push(s), true))
+      return killed
+    }
+
+    it.each([
+      [true, 'paid'],
+      [false, 'voided']
+    ] as const)('kill answered %s: the outcome is %s, and no later connect ends the new session', async (answer, outcome) => {
+      await recordPendingRemoteKill({ hostKey: HOST, session: 'nt-a', reason: 'not-connected' })
+      disk.full = true
+      expect(await claimPendingRemoteKill(HOST, 'nt-a', async () => answer)).toBe(outcome)
+      expect(await laterConnectKills()).toEqual([])
+      disk.full = false
+      expect(await laterConnectKills()).toEqual([])
+      // The next write that works drops it from the file too, so a restart does not bring it back.
+      await recordPendingRemoteKill({ hostKey: HOST, session: 'nt-b', reason: 'not-connected' })
+      const onDisk = JSON.parse(await fs.readFile(file(), 'utf8')) as { session: string }[]
+      expect(onDisk.map((e) => e.session)).toEqual(['nt-b'])
+    })
+
+    it('a NEW request for that name is not skipped with the old one', async () => {
+      await recordPendingRemoteKill({ hostKey: HOST, session: 'nt-a', reason: 'not-connected' })
+      disk.full = true
+      await claimPendingRemoteKill(HOST, 'nt-a', async () => true)
+      await recordPendingRemoteKill({ hostKey: HOST, session: 'nt-a', reason: 'not-connected' })
+      disk.full = false
+      expect(await laterConnectKills()).toEqual(['nt-a'])
     })
   })
 })

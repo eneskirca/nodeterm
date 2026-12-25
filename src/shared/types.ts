@@ -478,8 +478,15 @@ export interface PtyCreateResult {
    * `'new-only'`: `PtyCreateOptions.newOnly` was set (a relay guest's create for a node it
    * introduced) and a session already exists under this node's name, or its existence could not be
    * checked. Nothing was joined or started, and the existing session was left untouched.
+   *
+   * `'end-refused'`: a kill was still owed for this node's old remote session and the host refused
+   * to carry it (its `MaxSessions` is used up). Nothing was started, so the node does not come back
+   * on the session the user ended; the request is kept and the next create tries again.
+   *
+   * `'ended'`: this same client ended the node while the create was waiting on the host. (Another
+   * client's delete answers `closed`.)
    */
-  unavailable?: 'ssh' | 'codex-account' | 'join-only' | 'held-elsewhere' | 'new-only'
+  unavailable?: 'ssh' | 'codex-account' | 'join-only' | 'held-elsewhere' | 'new-only' | 'end-refused' | 'ended'
   /**
    * Core already put the persisted scrollback (and the "session restored" separator) into the new
    * tmux pane — see `PtyCreateOptions.restoreScrollback`. The caller must NOT replay the snapshot

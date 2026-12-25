@@ -191,6 +191,20 @@ describe('relay attach routes by this machine’s records, never to a local shel
       expect(await owed()).toEqual([])
     })
 
+    it('a kill the host refused keeps the phone out, says why, and keeps the request', async () => {
+      const { m, events, owe, owed } = await setup(() =>
+        Object.assign(new Error('mux'), { code: 255, stderr: 'Session open refused by peer' })
+      )
+      await owe()
+      expect(await m.prepareRelayAttach(SSH_NODE, { cols: 80, rows: 24 })).toMatchObject({
+        kind: 'refused',
+        reason: 'end-refused',
+        message: expect.stringContaining('still running')
+      })
+      expect(events).toEqual(['kill'])
+      expect(await owed()).toEqual([SESSION])
+    })
+
     it('a session this process already holds is joined, never ended', async () => {
       const { m, events, owe } = await setup(() => undefined)
       const first = await m.prepareRelayAttach(SSH_NODE, { cols: 80, rows: 24 })

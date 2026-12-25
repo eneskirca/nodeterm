@@ -22,6 +22,7 @@ import { fakePlatform, type FakePlatform } from './platform-fake'
 import { IPC } from '../shared/ipc'
 import type { PtyCreateOptions, PtyCreateResult } from '../shared/types'
 import { pendingRemoteKillsFor, recordPendingRemoteKill } from './pending-remote-kills'
+import { sshChildGate, SSH_CHILD_CONCURRENCY } from './remote-ssh/ssh-child-gate'
 
 const events: string[] = []
 
@@ -73,6 +74,10 @@ describe('a remote spawn settles the kill owed for its own name first', () => {
   let manager: import('./pty-manager').PtyManager
   /** What the host answers a `kill-session` with; `null` = it ran and killed the session. */
   let killFails: (() => unknown) | null
+  /** Kill children running right now, and what holds each one open (`null` = answers at once). */
+  let killsRunning: number
+  let killWait: (() => Promise<void>) | null
+  let killEnvs: Array<NodeJS.ProcessEnv | undefined>
   let invalidated: string[]
   let killTimeouts: Array<number | undefined>
   /** One ControlPath per test: the remote spawn gate is a module singleton keyed by it, and the
@@ -84,6 +89,9 @@ describe('a remote spawn settles the kill owed for its own name first', () => {
     controlPath = `/tmp/nt-test-cm-respawn-debt-${++serial}`
     events.length = 0
     killFails = null
+    killsRunning = 0
+    killWait = null
+    killEnvs = []
     invalidated = []
     killTimeouts = []
     dir = await fs.mkdtemp(path.join(os.tmpdir(), 'nt-respawn-debt-'))
@@ -96,8 +104,15 @@ describe('a remote spawn settles the kill owed for its own name first', () => {
         if (command.includes('kill-session')) {
           killTimeouts.push((opts as { timeout?: number } | undefined)?.timeout)
           events.push(`kill ${command.includes(`=${SESSION}`) ? SESSION : command}`)
-          const error = killFails?.()
-          if (error) throw error
+          killEnvs.push((opts as { env?: NodeJS.ProcessEnv } | undefined)?.env)
+          killsRunning++
+          try {
+            const error = killFails?.()
+            await killWait?.()
+            if (error) throw error
+          } finally {
+            killsRunning--
+          }
         }
         return { stdout: '', stderr: '' }
       }
@@ -209,5 +224,149 @@ describe('a remote spawn settles the kill owed for its own name first', () => {
     expect(await manager.remoteSessionConfirmed(NODE, remote)).toBe(true)
     await owe()
     expect(await manager.remoteSessionConfirmed(NODE, remote)).toBe(false)
+  })
+
+  // A stock sshd allows 10 sessions on one connection, and a reopened project settles every node in
+  // the same tick. Measured against a real one before the queue: 40 nodes at once, 6 kills refused
+  // ("Session open refused by peer"), 6 nodes back on the sessions the user had ended.
+  const REFUSED = (): unknown =>
+    Object.assign(new Error('Command failed'), {
+      code: 255,
+      stderr: 'mux_client_request_session: session request failed: Session open refused by peer\r\n'
+    })
+  const ids = (n: number): string[] => Array.from({ length: n }, (_, i) => `burst-${serial}-${i}`)
+
+  it('a project of nodes reopened at once never overruns the host: every old session is ended', async () => {
+    const nodes = ids(SSH_CHILD_CONCURRENCY * 4)
+    for (const id of nodes)
+      await recordPendingRemoteKill({ hostKey: HOST, session: `nt-${id}`, reason: 'not-connected' })
+    let most = 0
+    killWait = () => new Promise((r) => setTimeout(r, 5))
+    killFails = () => {
+      most = Math.max(most, killsRunning)
+      return killsRunning > 10 ? REFUSED() : null
+    }
+
+    // Only the settling is under test; the terminals themselves are paced by their own gate.
+    const internals = manager as unknown as {
+      settleOwedKillBeforeSpawn: (r: object, id: string) => Promise<boolean>
+    }
+    const started = await Promise.all(
+      nodes.map((id) => internals.settleOwedKillBeforeSpawn({ controlPath, conn: CONN }, id))
+    )
+
+    expect(started.every(Boolean)).toBe(true)
+    expect(events).toHaveLength(nodes.length)
+    expect(most).toBe(SSH_CHILD_CONCURRENCY)
+    expect(await pendingRemoteKillsFor(HOST)).toEqual([])
+  })
+
+  it("waits in the SAME queue as main's ssh children, and its timeout starts only when it leaves it", async () => {
+    await owe()
+    let free!: () => void
+    const held = new Promise<void>((r) => (free = r))
+    const args = ['-o', `ControlPath=${controlPath}`]
+    const others = Array.from({ length: SSH_CHILD_CONCURRENCY }, () => sshChildGate.run(args, () => held))
+    const created = create()
+    await vi.waitFor(() => expect(sshChildGate.queued(controlPath)).toBe(1))
+    // The 6 s belong to the child, and there is no child yet.
+    expect(events).toEqual([])
+    expect(killTimeouts).toEqual([])
+    free()
+    await Promise.all(others)
+    await created
+    expect(events).toEqual([`kill ${SESSION}`, 'freshness read', 'spawn /usr/bin/ssh'])
+    expect(killTimeouts).toEqual([6_000])
+  })
+
+  it('a REFUSED kill is not silence: nothing starts, the request is kept, and the next try honours it', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    await owe()
+    killFails = REFUSED
+
+    expect(await create()).toEqual({ sessionId: '', fresh: false, unavailable: 'end-refused' })
+    expect(events).toEqual([`kill ${SESSION}`])
+    expect((await pendingRemoteKillsFor(HOST)).map((e) => e.session)).toEqual([SESSION])
+    expect(warn.mock.calls.filter(([l]) => String(l).includes('was dropped'))).toEqual([])
+    expect(warn.mock.calls.filter(([l]) => String(l).includes('was not started'))).toHaveLength(1)
+
+    killFails = null
+    events.length = 0
+    expect((await create()).unavailable).toBeUndefined()
+    expect(events).toEqual([`kill ${SESSION}`, 'freshness read', 'spawn /usr/bin/ssh'])
+    expect(await pendingRemoteKillsFor(HOST)).toEqual([])
+  })
+
+  it("the kill's own login uses the app's ssh agent, like the terminal's does", async () => {
+    vi.stubEnv('NODETERM_APP_AGENT_SOCK', '/tmp/app-agent.sock')
+    try {
+      await owe()
+      await create()
+      expect(killEnvs.map((e) => e?.SSH_AUTH_SOCK)).toEqual(['/tmp/app-agent.sock'])
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  describe('the node is ended while its create is still waiting on the host', () => {
+    let release: () => void
+    const endBy = async (client: number): Promise<void> => {
+      manager.setRemoteNodeOwner(() => ({
+        projectId: 'p1',
+        hostKey: HOST,
+        remote: { conn: CONN as never, controlPath }
+      }))
+      void fake.handlers[IPC.ptyDestroy](client, NODE)
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    beforeEach(async () => {
+      await owe()
+      const wait = new Promise<void>((r) => (release = r))
+      killWait = () => wait
+    })
+
+    it('nothing is started: that end already went out, and nothing would close a new session', async () => {
+      const created = create()
+      await vi.waitFor(() => expect(events).toContain(`kill ${SESSION}`))
+      await endBy(1)
+      release()
+      expect(await created).toEqual({ sessionId: '', fresh: false, unavailable: 'ended' })
+      expect(events.filter((e) => e.startsWith('spawn'))).toEqual([])
+    })
+
+    it("another client's delete says who, as it does for a create that comes after it", async () => {
+      const created = create()
+      await vi.waitFor(() => expect(events).toContain(`kill ${SESSION}`))
+      await endBy(2)
+      release()
+      expect(await created).toEqual({ sessionId: '', fresh: false, closed: { by: 2 } })
+      expect(events.filter((e) => e.startsWith('spawn'))).toEqual([])
+    })
+
+    it('an end during the freshness read counts too, and its spawn slot is given back', async () => {
+      release()
+      const internals = manager as unknown as { remoteSessionVerdict: () => Promise<string> }
+      let read!: () => void
+      const reading = new Promise<void>((r) => (read = r))
+      vi.spyOn(internals, 'remoteSessionVerdict').mockImplementation(async () => {
+        events.push('freshness read')
+        await reading
+        return 'absent'
+      })
+      const created = create()
+      await vi.waitFor(() => expect(events).toContain('freshness read'))
+      await endBy(1)
+      read()
+      expect((await created).unavailable).toBe('ended')
+      const { remotePtySpawnGate } = await import('./remote-ssh/pty-spawn-gate')
+      expect(remotePtySpawnGate.inFlight(controlPath)).toBe(0)
+    })
+
+    it('an undo after the delete still restores the node', async () => {
+      release()
+      await endBy(1)
+      expect((await create()).unavailable).toBeUndefined()
+      expect(events.at(-1)).toBe('spawn /usr/bin/ssh')
+    })
   })
 })

@@ -1103,6 +1103,11 @@ Lifecycle, by intent:
   VOIDS the entry. Drain and spawn share one in-flight payment per `(host, name)`, and an owed
   name is refused both EARLY joins (`remoteSessionConfirmed`, the relay's `still-connecting`). The
   phone's attach never passes through `spawnNew`: `prepareRelayAttach` settles on its own.
+  That kill goes through the one `sshChildGate` (core, shared with main's runner), and its 6 s start
+  when it leaves the queue: sent all at once by a reopened project (measured, stock sshd, 40 nodes),
+  6 were refused and 6 nodes came back on their OLD sessions. **A REFUSED kill is not silence**
+  (`sshSessionRefused` → `KillAnswer` `'refused'`): it never ran and never will, so the entry is
+  KEPT and the node does NOT start (`unavailable: 'end-refused'`, Try again); only silence voids.
   **A debt is written BEFORE its kill is sent, never after** (`requestRemoteKill`): a late write
   lands after a respawn already settled the name, and ends that new session at a later connect.
   (The node delete still writes late; every spawn waits on `ending` first.) A caller whose nodes

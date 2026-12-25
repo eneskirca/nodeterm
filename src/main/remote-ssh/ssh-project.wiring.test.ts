@@ -74,6 +74,28 @@ describe('the ssh child runner', () => {
   )
 })
 
+describe('a child the host turned away', () => {
+  const line = 'mux_client_request_session: session request failed: Session open refused by peer'
+  it.skipIf(process.platform === 'win32')('is reported as refused, unless its own login worked', async () => {
+    h.sshPath = path.join(dir, 'fake-ssh')
+    await fs.writeFile(h.sshPath, `#!/bin/sh\necho '${line}' >&2\nexit "$1"\n`, { mode: 0o755 })
+    const mgr = initSshProject(saved)
+    expect(await mgr.sshRun(['255'])).toEqual({ code: 255, stdout: '', refused: true })
+    expect(await mgr.sshRun(['0'])).toEqual({ code: 0, stdout: '' })
+  })
+  it('is reported as refused by the in-process runner too', async () => {
+    h.native = true
+    h.nativeRun = async () => ({
+      code: 255,
+      signal: null,
+      timedOut: false,
+      stdout: Buffer.alloc(0),
+      stderr: Buffer.from('ssh: channel open failed: the server refused more sessions (MaxSessions)\n')
+    })
+    expect(await initSshProject(saved).sshRun(['x'])).toEqual({ code: 255, stdout: '', refused: true })
+  })
+})
+
 describe('the in-process runner (Windows)', () => {
   const answer = (r: { code: number | null; timedOut: boolean }) => {
     h.nativeRun = async () => ({ signal: null, stdout: Buffer.from('out'), stderr: Buffer.alloc(0), ...r })

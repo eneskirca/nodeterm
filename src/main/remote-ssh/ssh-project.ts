@@ -33,7 +33,7 @@ import { removeAtomic, renameAtomic } from '../../core/fs-atomic'
 import { findExecutableSync, shellPathNow } from '../../core/exec-path'
 import { isSafeRemoteHome } from '../../core/remote-safety'
 import { SSH_RUN_NO_EXIT_STATUS, sshRunExitCode } from './ssh-run-exit'
-import { drainPendingRemoteKills, recordPendingRemoteKill, requestRemoteKill } from '../../core/pending-remote-kills'
+import { drainPendingRemoteKills, recordPendingRemoteKill, requestRemoteKill, type KillAnswer } from '../../core/pending-remote-kills'
 import { mediaCachePruneList, remoteMediaCacheName } from '../../core/remote-ssh/media-cache'
 import { allowMediaPath } from '../media-protocol'
 import { remoteAccountConfigDir, isSupportedClaudeVersion } from '../../core/claude-accounts-core'
@@ -49,13 +49,14 @@ import {
   checkMasterArgs,
   masterRoundTripArgs,
   remoteTmuxKillArgs,
+  sshSessionRefused,
   remoteTmuxKillEverySocketArgs,
   childArgs,
   scpArgs,
   scpDownArgs,
   RMT_TMUX_SOCKET
 } from '../../core/remote-ssh/control-master'
-import { SshChildGate } from '../../core/remote-ssh/ssh-child-gate'
+import { sshChildGate } from '../../core/remote-ssh/ssh-child-gate'
 import { claudeVersionProbeCommand, parseClaudeVersionProbe } from '../../core/remote-ssh/claude-version-probe'
 import { codexNoDaemonProbeCommand, parseCodexNoDaemonProbe } from '../../core/remote-ssh/codex-no-daemon-probe'
 import {
@@ -117,8 +118,13 @@ interface Runners {
   }
   /** Run a one-shot ssh, resolving its stdout + exit code; optional stdin written to the child.
    *  `timeoutMs` (default 15 s) bounds the child; only a caller whose remote command legitimately
-   *  runs longer passes more (Share with team's verbs, up to 75 s for resume). */
-  run: (args: string[], stdin?: string, timeoutMs?: number) => Promise<{ code: number; stdout: string }>
+   *  runs longer passes more (Share with team's verbs, up to 75 s for resume). `refused`: the host
+   *  turned the child away before it ran anything (`sshSessionRefused`). */
+  run: (
+    args: string[],
+    stdin?: string,
+    timeoutMs?: number
+  ) => Promise<{ code: number; stdout: string; refused?: boolean }>
   /** Run a one-shot ssh with a hard timeout, OUTSIDE the per-master child gate, and say only
    *  whether it finished in time. Used by the wake-from-sleep liveness probe: after a sleep the
    *  gate is often full of children hung on the dead master, and a probe queued behind them would
@@ -462,6 +468,11 @@ function scpBin(): string {
   return found ?? 'scp'
 }
 
+/** What a kill's ssh child came back with. tmux's own 0 (killed) and 1 ("can't find session") are the
+ *  only proof; a refusal keeps its own name, so a respawn waiting on this kill holds back. */
+const killAnswer = (r: { code: number; refused?: boolean }): KillAnswer =>
+  r.code === 0 || r.code === 1 ? true : r.refused ? 'refused' : false
+
 export class SshProjectManager {
   private conns = new Map<string, Conn>()
   private remoteHooks: RemoteHooks
@@ -769,8 +780,7 @@ export class SshProjectManager {
     const c = this.conns.get(projectId)
     if (!c) return
     await drainPendingRemoteKills(sshHostKey(c.conn), async (session) => {
-      const { code } = await this.r.run(remoteTmuxKillArgs(c.conn, c.controlPath, session))
-      return code === 0 || code === 1
+      return killAnswer(await this.r.run(remoteTmuxKillArgs(c.conn, c.controlPath, session)))
     })
   }
 
@@ -1594,11 +1604,7 @@ export class SshProjectManager {
     const everySocket = opts?.everySocket === true
     // tmux's own 0 (killed) and 1 ("can't find session") are ANSWERS. ssh's 255, a 127, a timeout
     // and a runner that rejects are not: the session is still running and nobody was told.
-    const answered = (args: string[]): Promise<boolean> =>
-      this.r.run(args).then(
-        ({ code }) => code === 0 || code === 1,
-        () => false
-      )
+    const answered = (args: string[]): Promise<KillAnswer> => this.r.run(args).then(killAnswer, () => false)
     const hostKey = sshHostKey(c.conn)
     // Recorded before it is sent and never after, and ordered against a respawn of the same name:
     // see `requestRemoteKill`. Every name is reserved in this tick, before the first await.
@@ -1610,14 +1616,15 @@ export class SshProjectManager {
             ? remoteTmuxKillEverySocketArgs(c.conn, c.controlPath, session)
             : [remoteTmuxKillArgs(c.conn, c.controlPath, session)]
           // Every socket is still attempted; the NAME is owed if any one of them did not answer.
-          return (await Promise.all(runs.map(answered))).every(Boolean)
+          const answers = await Promise.all(runs.map(answered))
+          return answers.find((a) => a === false) ?? answers.find((a) => a === 'refused') ?? true
         })
       )
     )
-    const lost = delivered.filter((ok) => !ok).length
+    const lost = delivered.filter((a) => a !== true).length
     if (lost)
       console.warn(
-        `[ssh-project] ${lost} remote session kill(s) on ${hostKey} got no answer` +
+        `[ssh-project] ${lost} remote session kill(s) on ${hostKey} got no answer or were refused` +
           (owe ? '; owed until that host reconnects or the node starts again' : '')
       )
   }
@@ -2971,12 +2978,6 @@ export function resolvePassphrasePrompt(requestId: string, value: string | null)
   pendingPassphrasePrompts.delete(requestId)
 }
 
-/** One concurrency budget per ControlMaster, shared by every ssh exec child this process runs
- *  (the manager's own commands and every `sshRun` caller — transcript reads, remote git, the
- *  board-log poll, the session-memory sweep). Module-level so a manager rebuilt in a test does
- *  not hand a host two budgets. */
-const sshChildGate = new SshChildGate()
-
 /** In-process listeners for every project status event (beside the renderer push). Used by the
  *  dev-port forward registry to forget a disconnected project's forwards. */
 const sshStatusListeners = new Set<(e: SshProjectStatusEvent) => void>()
@@ -3111,9 +3112,10 @@ export function initSshProject(
             // mux clients on a ControlMaster.
             runSshArgv(nativeMux(), args, { stdin, timeoutMs: timeoutMs ?? 15000 }).then((r) => ({
               code: r.timedOut ? SSH_RUN_NO_EXIT_STATUS : (r.code ?? SSH_RUN_NO_EXIT_STATUS),
-              stdout: r.stdout.toString('utf-8')
+              stdout: r.stdout.toString('utf-8'),
+              ...(sshSessionRefused(r.code, r.stderr) ? { refused: true } : {})
             }))
-          : new Promise<{ code: number; stdout: string }>((resolve) => {
+          : new Promise<{ code: number; stdout: string; refused?: boolean }>((resolve) => {
           // 16 MB ceiling: remote transcript reads pull up to REMOTE_TRANSCRIPT_CAP (5 MB) via
           // RemoteFile; the default 1 MB maxBuffer would kill the child and silently break the
           // remote context meter / subagent transcript / content search for large transcripts.
@@ -3126,8 +3128,14 @@ export function initSshProject(
             ssh,
             args,
             { timeout: timeoutMs ?? 15000, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, ...appSshAgent.env() } },
-            (err, stdout) =>
-              resolve({ code: sshRunExitCode(err), stdout: stdout ?? '' })
+            (err, stdout, stderr) => {
+              const code = sshRunExitCode(err)
+              resolve({
+                code,
+                stdout: stdout ?? '',
+                ...(sshSessionRefused(code, stderr) ? { refused: true } : {})
+              })
+            }
           )
           if (stdin !== undefined) {
             // ssh can die before draining stdin (unreachable host, bad option, instant auth

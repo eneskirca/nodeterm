@@ -232,10 +232,10 @@ describe('SshProjectManager.killSessions against a respawn of the same name', ()
     mgr: SshProjectManager
     commands: string[]
     sent: (n: number) => Promise<void>
-    answer: (code: number) => void
+    answer: (code: number, extra?: { refused: true }) => void
   } {
     const commands: string[] = []
-    const pending: Array<(r: { code: number; stdout: string }) => void> = []
+    const pending: Array<(r: { code: number; stdout: string; refused?: boolean }) => void> = []
     const mgr = new SshProjectManager({
       run: (args: string[]) => {
         commands.push(args.at(-1) ?? '')
@@ -251,7 +251,7 @@ describe('SshProjectManager.killSessions against a respawn of the same name', ()
       mgr,
       commands,
       sent: (n) => vi.waitFor(() => expect(commands.length).toBeGreaterThanOrEqual(n)),
-      answer: (code) => pending.splice(0).forEach((resolve) => resolve({ code, stdout: '' }))
+      answer: (code, extra) => pending.splice(0).forEach((resolve) => resolve({ code, stdout: '', ...extra }))
     }
   }
   const settle = (mgr: SshProjectManager): Promise<void> =>
@@ -325,6 +325,41 @@ describe('SshProjectManager.killSessions against a respawn of the same name', ()
     expect(await owedNames()).toEqual(['nt-a'])
     expect(await claimPendingRemoteKill(HOST, 'nt-a', async () => true)).toBe('paid')
     expect(await owedNames()).toEqual([])
+  })
+
+  it.each(['killSessions', 'the connect-time payment'])(
+    'a respawn that waited for %s learns the host REFUSED it, and the request stays',
+    async (sender) => {
+      const { mgr, sent, answer } = hangingManager()
+      if (sender !== 'killSessions')
+        await recordPendingRemoteKill({ hostKey: HOST, session: 'nt-a', reason: 'not-connected' })
+      const kill = sender === 'killSessions' ? mgr.killSessions('p1', ['a']) : settle(mgr)
+      await sent(1)
+      const claim = claimPendingRemoteKill(HOST, 'nt-a', async () => true)
+      await new Promise((r) => setTimeout(r, 20))
+      answer(255, { refused: true })
+      await kill
+      expect(await claim).toBe('refused')
+      expect(await owedNames()).toEqual(['nt-a'])
+    }
+  )
+
+  it('every-socket: one refused and one unanswered is unanswered, because that one may still land', async () => {
+    const runs: string[] = []
+    const mgr = new SshProjectManager({
+      run: async (args: string[]) => {
+        runs.push(args.at(-1) ?? '')
+        await new Promise((r) => setTimeout(r, 20))
+        return args.at(-1)?.includes('nodeterm-rmt')
+          ? { code: 124, stdout: '' }
+          : { code: 255, stdout: '', refused: true }
+      }
+    } as never)
+    ;(mgr as unknown as { conns: Map<string, unknown> }).conns.set('p1', { conn, controlPath: '/s.sock' })
+    const kill = mgr.killSessions('p1', ['a'], { everySocket: true })
+    expect(await claimPendingRemoteKill(HOST, 'nt-a', async () => true)).toBe('voided')
+    await kill
+    expect(runs).toHaveLength(2)
   })
 
   it('the request is on file before the kill is sent, so quitting in between loses nothing', async () => {
