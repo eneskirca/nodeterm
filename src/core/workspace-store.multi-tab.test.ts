@@ -295,6 +295,47 @@ describe('an index that changed on disk behind the store\'s back', () => {
   })
 })
 
+describe('the cost of a stale tab', () => {
+  const keptLines = (): string[] =>
+    vi.mocked(console.warn).mock.calls.map((c) => String(c[0])).filter((l) => l.includes('never loaded'))
+
+  it('is logged once per change of what was kept, not on every save', async () => {
+    const a = await load(TAB_A)
+    const b = await load(TAB_B)
+    await save(TAB_B, ws([...b.projects, project('p3')]))
+    for (let i = 0; i < 4; i++) await save(TAB_A, a)
+    expect(keptLines()).toHaveLength(1)
+    expect(keptLines()[0]).toContain('p3')
+
+    await save(TAB_B, ws([...b.projects, project('p3'), project('p4')]))
+    for (let i = 0; i < 4; i++) await save(TAB_A, a)
+    expect(keptLines()).toHaveLength(2)
+    expect(keptLines()[1]).toContain('p4')
+
+    // A reload hands the tab everything; falling behind again is a new event.
+    const again = await load(TAB_A)
+    await save(TAB_A, again)
+    expect(keptLines()).toHaveLength(2)
+    await save(TAB_B, ws([...again.projects, project('p5')]))
+    await save(TAB_A, again)
+    await save(TAB_A, again)
+    expect(keptLines()).toHaveLength(3)
+  })
+
+  it('reads only the projects the tab does not hold', async () => {
+    const a = await load(TAB_A)
+    const b = await load(TAB_B)
+    await save(TAB_B, ws([...b.projects, project('p3')]))
+    const read = vi.spyOn(fs, 'readFile')
+    await save(TAB_A, a)
+    const files = read.mock.calls.map((c) => String(c[0]))
+    read.mockRestore()
+    expect(files).toContain(dataFile('p3'))
+    expect(files).not.toContain(dataFile('p1'))
+    expect(files).not.toContain(dataFile('p2'))
+  })
+})
+
 describe('the desktop: one window, one client id across reloads', () => {
   const WINDOW = 1
 

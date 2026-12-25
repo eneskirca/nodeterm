@@ -392,6 +392,9 @@ export class WorkspaceStore {
    * knows nothing, which only ever keeps entries.
    */
   private knownBySender = new Map<number, Set<string>>()
+  /** Per renderer, the kept-project list its last "omitted … kept" log line named (`forgetKnown`
+   *  drops it with the renderer's `knownBySender` entry, so it is bounded the same way). */
+  private keptLogged = new Map<number, string>()
   /** Exactly-once claim of renderer-delivered held launches across viewers (#1173). */
   private readonly launchClaims = createLaunchClaimLedger()
   /** Nudges the relay peers served this core's whole workspace when a renderer save changed which
@@ -426,7 +429,7 @@ export class WorkspaceStore {
       // load it asks its own core for: one that only read the list would be recorded as holding
       // projects its store never had, and its next save would drop them. The boot load is the one
       // such call (pinned in renderer/lib/savePersistence.test.ts).
-      this.knownBySender.delete(senderId)
+      this.forgetKnown(senderId)
       const workspace = await this.load()
       if (platform().isOwnerClient?.(senderId) !== false) {
         this.rememberKnown(senderId, workspace.projects.map((p) => p.id))
@@ -493,7 +496,7 @@ export class WorkspaceStore {
     return result
   }
 
-  private async loadInner(sideline: boolean): Promise<Workspace> {
+  private async loadInner(sideline: boolean, only?: ReadonlySet<string>): Promise<Workspace> {
     // Read-only loads (sideline: false — the relay blob path) must not mutate the disk, so the
     // litter sweep rides the same flag as the corrupt-file sideline.
     if (sideline) await sweepForeignTempFiles(this.indexPath)
@@ -539,7 +542,10 @@ export class WorkspaceStore {
     // and throw (`index.entries is not iterable`); now it falls through, like any unrecognised shape.
     if (anyParsed?.version === 3 && Array.isArray(anyParsed.entries) && anyParsed.entries.every(isObjectEntry)) {
       try {
-        const built = await this.loadV3(parsed as WorkspaceIndexV3, sideline)
+        const index = parsed as WorkspaceIndexV3
+        // `only` (the keep rule's read, on a scratch store): build just those entries, so a stale
+        // tab's every save does not read every project file of the workspace.
+        const built = await this.loadV3(only ? { ...index, entries: index.entries.filter((e) => only.has(e.id)) } : index, sideline)
         this.indexReadState = 'read'
         return built
       } catch (e) {
@@ -1305,8 +1311,13 @@ export class WorkspaceStore {
     this.knownBySender.delete(senderId)
     this.knownBySender.set(senderId, set)
     while (this.knownBySender.size > KNOWN_SENDERS_MAX) {
-      this.knownBySender.delete(this.knownBySender.keys().next().value as number)
+      this.forgetKnown(this.knownBySender.keys().next().value as number)
     }
+  }
+
+  private forgetKnown(senderId: number): void {
+    this.knownBySender.delete(senderId)
+    this.keptLogged.delete(senderId)
   }
 
   /**
@@ -1346,7 +1357,7 @@ export class WorkspaceStore {
     let stored: Workspace
     let missing: Project[]
     try {
-      stored = await new WorkspaceStore(this.remoteIO).loadInner(false)
+      stored = await new WorkspaceStore(this.remoteIO).loadInner(false, want)
       missing = stored.projects.filter((p) => want.has(p.id))
       if (missing.length < want.size) {
         // The index on disk no longer names every one of them: it was deleted, replaced by an older
@@ -1358,7 +1369,8 @@ export class WorkspaceStore {
         // sweep removed their data files: the only copy of every cwd-less canvas, and no
         // `.pre-empty` copy either, because a save that carries one project empties nothing.
         const have = new Set(missing.map((p) => p.id))
-        const own = await new WorkspaceStore(this.remoteIO).loadV3(structuredClone(index), false)
+        const rest = index.entries.filter((e) => want.has(e.id) && !have.has(e.id))
+        const own = await new WorkspaceStore(this.remoteIO).loadV3(structuredClone({ ...index, entries: rest }), false)
         missing = [...missing, ...own.projects.filter((p) => want.has(p.id) && !have.has(p.id))]
         if (!stored.activeProjectId) stored = { ...stored, activeProjectId: own.activeProjectId }
       }
@@ -1366,9 +1378,15 @@ export class WorkspaceStore {
       // The index cannot be read, so nothing can be carried — and nothing may be dropped either.
       throw Object.assign(new Error(`a save omitted projects its client never loaded, and the index could not be re-read to keep them: ${String(err)}`), { code: 'E_SAVE_UNSPOKEN' })
     }
-    const kept = missing.filter((p) => !known.has(p.id))
-    if (kept.length) {
-      console.warn(`[workspace] save from client ${senderId ?? '?'} omitted ${kept.length} project(s) it never loaded (${kept.map((p) => p.id).join(', ')}); kept`)
+    const kept = missing.filter((p) => !known.has(p.id)).map((p) => p.id)
+    // Once per change of the list, not per save: a tab left open for days keeps the same projects
+    // on every autosave. An in-process save has no client to remember, and omits only in a race.
+    const list = kept.join(', ')
+    if (kept.length && (senderId === undefined || this.keptLogged.get(senderId) !== list)) {
+      // Only beside a live `knownBySender` entry, which is what bounds this map (`forgetKnown`).
+      if (senderId !== undefined && this.knownBySender.has(senderId)) this.keptLogged.set(senderId, list)
+      const who = senderId === undefined ? 'an in-process save' : `save from client ${senderId}`
+      console.warn(`[workspace] ${who} omitted ${kept.length} project(s) it never loaded (${list}); kept`)
     }
     if (!missing.length) return { workspace, kept: new Set() }
     // A client holding none of the projects (or none it names as active) has no camera to keep:
