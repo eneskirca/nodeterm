@@ -819,8 +819,10 @@ export function RunBar({ nodeId, config, autoStart, simulator, browser: browserP
     (entry && !entry.supported ? entry.reason : null)
 
   return (
-    <div ref={barRef} className={`run-bar nodrag nowheel${showTerminal ? '' : ' run-bar--compact'}${panelOpen ? ' run-bar--sim' : ''}`}>
-      <div className="run-bar__row">
+    // `nodrag nowheel` sit on the control rows, not here: the preview under them has a hover guard,
+    // whose wheel and drag belong to the canvas, and an ancestor's class would take them back.
+    <div ref={barRef} className={`run-bar${showTerminal ? '' : ' run-bar--compact'}${panelOpen ? ' run-bar--sim' : ''}`}>
+      <div className="run-bar__row nodrag nowheel">
         <select
           className="run-bar__select run-bar__select--folder"
           value={config.projectDir}
@@ -908,7 +910,7 @@ export function RunBar({ nodeId, config, autoStart, simulator, browser: browserP
         </button>
       </div>
 
-      <div className="run-bar__row">
+      <div className="run-bar__row nodrag nowheel">
         {running ? (
           <button type="button" className="run-bar__btn run-bar__btn--stop" title="Stop (Ctrl+C)" disabled={!!busy} onClick={() => void stop()}>
             <span className="run-bar__stop-glyph" aria-hidden /> Stop
@@ -1013,7 +1015,7 @@ export function RunBar({ nodeId, config, autoStart, simulator, browser: browserP
       </div>
 
       {showTerminal && (
-        <div className="run-bar__row">
+        <div className="run-bar__row nodrag nowheel">
           <input
             className="run-bar__args"
             placeholder="Extra arguments, e.g. --dart-define=API_BASE_URL=http://localhost:8081/api/"
@@ -1043,7 +1045,7 @@ export function RunBar({ nodeId, config, autoStart, simulator, browser: browserP
       )}
 
       {(note || blocker) && (
-        <div className={`run-bar__note run-bar__note--${note?.kind ?? 'error'}`}>{note?.text ?? blocker}</div>
+        <div className={`run-bar__note nodrag nowheel run-bar__note--${note?.kind ?? 'error'}`}>{note?.text ?? blocker}</div>
       )}
 
       {browserPanel && (
@@ -1052,6 +1054,7 @@ export function RunBar({ nodeId, config, autoStart, simulator, browser: browserP
             <BrowserSurface
               nodeId={`${nodeId}.web`}
               url={browserPanel.url ?? ''}
+              guardWheel
               onUrlChange={onBrowserUrl}
               onTitleChange={ignoreTitle}
               blank={

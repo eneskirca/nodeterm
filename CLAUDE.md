@@ -2056,6 +2056,17 @@ number: change the table in that one module, never in one emulator.
   class the same way and no per-element opt-out can reach it); hoisting it to the whole NODE would
   additionally take wheel-zoom-to-cursor away over every node, which is exactly where a
   `wheelZoom` user aims.
+- **Every node body that takes the wheel has the terminal's hover guard** (issue #1390):
+  `nodes/useHoverDwell.ts` owns the timing for all of them (`panHoverDelay`, click to focus, the
+  zoom-modifier wait) and `ContentGuardHost` (`nodes/useContentGuard.tsx`) puts the overlay over
+  everything that is not a terminal. An embedded page is another document, so its wheel never reaches
+  the canvas and only an element in front of it can let a pan through. A new `nowheel` surface in a
+  node goes inside a `ContentGuardHost`, and no ANCESTOR of the host may be `nowheel` / `nodrag`, or
+  the guard's own wheel and drag are swallowed (`useContentGuard.test.tsx` checks every node kind).
+  Exceptions: the ⌘M view of a terminal has no guard. `BrowserSurface` gets it only through
+  `guardWheel`: the kanban card modal shows the same surface with no canvas to pan. A click on the
+  guard lowers it; content in our own document also receives the click, an embedded page only the
+  keyboard focus.
 - **FitAddon reads the host's computed size, not its content rect.** The absolute, inset
   canvas host uses `box-sizing: content-box` so its padding is excluded from that size
   (#671). Its outer hit/plate rect still fills the body. The board modal instead keeps

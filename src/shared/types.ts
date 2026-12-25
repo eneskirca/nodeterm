@@ -2094,7 +2094,8 @@ export interface Settings {
    *  the folder; see `Project.storeInAppData`). A folder that already has a project.json is adopted
    *  as it is, in its folder, whatever this says. Existing projects move from the tab menu. */
   newProjectStorage: import('./project-storage').NewProjectStorage
-  /** ms to dwell over a terminal before it takes pointer focus (pan-across guard). */
+  /** ms to dwell over a node's content before it takes the pointer: a pan that only crosses the node
+   *  keeps going until then (`useHoverDwell`; a terminal also takes the keyboard). */
   panHoverDelay: number
   /** Issue #757. Whether a terminal node's keyboard focus follows the POINTER (the long-standing
    *  behaviour and the default): a `panHoverDelay` dwell takes it and leaving the node gives it
