@@ -85,7 +85,7 @@ import {
   applyLiveOptions,
   xtermOptionsFromSettings,
   SHIFT_ENTER_SEQ,
-  CO_ATTACH_MOUSE_SEQ,
+  coAttachModesSeq,
   CO_ATTACH_ALT_SCREEN_SEQ
 } from '../../terminal/terminal-config'
 import { useXtermVisualSettings } from '../../terminal/useXtermVisualSettings'
@@ -699,10 +699,14 @@ export function ModalTerminal({
         term.write(cursorPlacementSeq(res.cursor))
       }
 
-      // Co-attach joiners miss the mouse-tracking mode tmux only sends at its own attach, so the
-      // wheel can't scroll tmux history until a keystroke wakes it. Enable it here (see
-      // CO_ATTACH_MOUSE_SEQ). Painting content first, then the modes, keeps the seed untouched.
-      if (res.coAttachMouse) term.write(CO_ATTACH_MOUSE_SEQ)
+      // Co-attach joiners miss the modes the stream set before they subscribed: the mouse
+      // tracking tmux only sends at its own attach (the wheel can't scroll tmux history until a
+      // keystroke wakes it) and bracketed paste (a multi-line paste goes out unframed and submits
+      // line by line — issue #1480; the modal is nearly always a joiner, so here that was most pastes).
+      // Enable what core says is on (see `coAttachModesSeq`). Painting content first, then the
+      // modes, keeps the seed untouched.
+      const joinModes = coAttachModesSeq(res)
+      if (joinModes) term.write(joinModes)
 
       const ro = new ResizeObserver(() => {
         fit.fit()

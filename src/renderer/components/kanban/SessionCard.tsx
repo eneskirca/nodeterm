@@ -181,36 +181,46 @@ export const SessionCard = memo(function SessionCard({
       }}
       title="Open card"
     >
+      {/* The top row has two parts (issue #1493). `kanban-card__main` holds what GIVES WAY: the
+          title, and the chips in one cluster that drops below the title when it no longer fits
+          beside it. The status badge and the unread dot are the row's own children, after it, and
+          never shrink — so a card with every chip still says RUNNING / NEEDS YOU in full. A chip
+          added here goes INSIDE `kanban-card__chips`; at the row's level it would push the badge
+          off the card again. */}
       <div className="kanban-card__row">
-        <span className="kanban-card__nodedot" style={{ background: session.color }} />
-        <NodeIconView icon={session.icon} size={14} className="kanban-card__icon" />
-        <span className="kanban-card__title">{session.title}</span>
-        {session.kind === 'terminal' && onOpenIssue && (
-          <IssueRefChip issueRef={session.issueRef} onOpen={onOpenIssue} />
-        )}
-        {session.kind === 'terminal' && team && team.length > 0 && onTravel && (
-          <TeamProgressChip stations={team} onTravel={onTravel} statusStore={statusStore} />
-        )}
-        {/* The node's subagent cards, counted (nothing while it has none); the modal lists them. */}
-        {session.kind === 'terminal' && !relayProject && <SubagentChip nodeId={session.id} />}
-        {session.kind === 'terminal' && session.pendingLaunch && (
-          <QueuedLaunchChip
-            nodeId={session.id}
-            pending={session.pendingLaunch}
-            firstOpen={session.launchFirstOpen}
-            onRun={onRunQueued ? () => onRunQueued(session.id) : undefined}
-          />
-        )}
-        {/* The canvas node header's Ports chip — one component, so the two views of a session
-            cannot disagree. It stops its own clicks, so opening it never opens the card. */}
-        {session.kind === 'terminal' && ports && onOpenPort && (
-          <PortsChip
-            nodeId={session.id}
-            projectId={ports.projectId}
-            remote={ports.remote}
-            onOpenUrl={(url) => onOpenPort(session.id, url)}
-          />
-        )}
+        <div className="kanban-card__main">
+          <span className="kanban-card__nodedot" style={{ background: session.color }} />
+          <NodeIconView icon={session.icon} size={14} className="kanban-card__icon" />
+          <span className="kanban-card__title">{session.title}</span>
+          {session.kind === 'terminal' && (
+            <span className="kanban-card__chips">
+              {onOpenIssue && <IssueRefChip issueRef={session.issueRef} onOpen={onOpenIssue} />}
+              {team && team.length > 0 && onTravel && (
+                <TeamProgressChip stations={team} onTravel={onTravel} statusStore={statusStore} />
+              )}
+              {/* The node's subagent cards, counted (nothing while it has none); the modal lists them. */}
+              {!relayProject && <SubagentChip nodeId={session.id} />}
+              {session.pendingLaunch && (
+                <QueuedLaunchChip
+                  nodeId={session.id}
+                  pending={session.pendingLaunch}
+                  firstOpen={session.launchFirstOpen}
+                  onRun={onRunQueued ? () => onRunQueued(session.id) : undefined}
+                />
+              )}
+              {/* The canvas node header's Ports chip — one component, so the two views of a session
+                  cannot disagree. It stops its own clicks, so opening it never opens the card. */}
+              {ports && onOpenPort && (
+                <PortsChip
+                  nodeId={session.id}
+                  projectId={ports.projectId}
+                  remote={ports.remote}
+                  onOpenUrl={(url) => onOpenPort(session.id, url)}
+                />
+              )}
+            </span>
+          )}
+        </div>
         {session.kind === 'sticky' && <span className="kanban-card__kind">note</span>}
         {session.kind === 'browser' && <span className="kanban-card__kind">web</span>}
         {badge === 'dropped' && (

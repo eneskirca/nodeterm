@@ -50,6 +50,8 @@ import { countOpenProjects } from '../shared/project-limit'
 import { SYSTEM_NODE_COLORS } from '../shared/node-colors'
 import { codedError } from './relay/admin-error'
 import { createLaunchClaimLedger } from './launch-claim-ledger'
+import { createHostTabsFollow } from './relay/host-tabs-follow'
+import { wholeWorkspacePeers } from './relay/whole-workspace-peers'
 
 /** What `WorkspaceStore.adoptFolder` did: the project now holding the folder, and whether this call
  *  added it (`created: false` = an existing project already held the same real directory). */
@@ -392,6 +394,14 @@ export class WorkspaceStore {
   private knownBySender = new Map<number, Set<string>>()
   /** Exactly-once claim of renderer-delivered held launches across viewers (#1173). */
   private readonly launchClaims = createLaunchClaimLedger()
+  /** Nudges the relay peers served this core's whole workspace when a renderer save changed which
+   *  projects a seat has tabs for (issue #1507, relay/host-tabs-follow.ts). Addressed one by one
+   *  (`sendTo`), never broadcast. Inert wherever no such peer exists — the Server Edition serves
+   *  every relay peer under a policy, so its list is always empty. */
+  private readonly hostTabsFollow = createHostTabsFollow({
+    peers: () => wholeWorkspacePeers.ids(),
+    tell: (id) => platform().sendTo(id, IPC.relaySeatTabsChanged)
+  })
   /** The content authority, when this process runs one (Server Edition hosting a team). */
   private contentAuthority: ContentAuthorityHooks | null = null
 
@@ -1280,7 +1290,11 @@ export class WorkspaceStore {
     if (senderId !== undefined) this.rememberKnown(senderId, known)
     const run = this.saveChain.then(async () => {
       const { workspace: merged, kept } = await this.withUnspokenProjects(workspace, known, senderId)
-      return this.saveNow(merged, localOnly, kept)
+      await this.saveNow(merged, localOnly, kept)
+      // Only once the save has landed: a seat answers the nudge by loading the workspace, and must
+      // then read this save, not the one before it. `merged`, not what the renderer sent: a load
+      // answers with every project the save kept, so that is what a seat would open.
+      this.hostTabsFollow.saved(merged)
     })
     this.saveChain = run.catch(() => {})
     return run

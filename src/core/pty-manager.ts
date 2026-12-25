@@ -154,6 +154,7 @@ import { terminateWindowsProcessTree } from '../session-host/windows-process-tre
 import { NESTED_AGENT_ENV_STRIP } from './nested-agent-env'
 import { effectiveSize, type PtySize } from './pty-size'
 import { DaReplyGate, DA_REPLY_TTL_OTHER_MS, DA_REPLY_TTL_TMUX_MS } from './da-reply-gate'
+import { PasteModeTracker } from './paste-mode-tracker'
 import { machOArch, archMismatch } from './macho-arch'
 import {
   writeScrollback,
@@ -806,6 +807,12 @@ function isSessionHostWatch(options: PtyCreateOptions): boolean {
   return (options as SessionHostWatchOptions)[SESSION_HOST_WATCH] === true
 }
 
+/** The session one `spawnNew` is holding the output of, if any — see `holdOutputForCreate`. */
+interface CreateHold {
+  sessionId?: string
+  session?: Session
+}
+
 interface Session {
   proc: pty.IPty
   nativeWindowsPane?: NativeWindowsPane
@@ -865,6 +872,15 @@ interface Session {
   buf: string[]
   bufBytes: number
   flushTimer: ReturnType<typeof setTimeout> | null
+  /**
+   * `spawnNew` is still working on the create that spawned this session, so the creating client
+   * has not been told the session id and CANNOT be listening on `pty:data:<id>` yet. Output is
+   * buffered and not flushed until the create answers (`holdOutputForCreate`). See there.
+   */
+  heldForCreate?: boolean
+  /** What this pty's output stream has told its terminal about bracketed paste — handed to a view
+   *  that subscribes mid-stream (`PtyCreateResult.coAttachPaste`, paste-mode-tracker.ts). */
+  pasteMode: PasteModeTracker
   /** Node id this session PERSISTS under (only when tmux-backed / remote) — it gates scrollback
    *  snapshots and tmux kill/capture, so it must stay conditional. See `nodeId` above. */
   persistKey?: string
@@ -2833,7 +2849,14 @@ export class PtyManager {
           persistent
         }
       : { sessionId: existingId, fresh: false, coAttachMouse, coAttachAltScreen, tmuxClient, persistent }
-    if (resized) return Promise.resolve(base) // tmux is redrawing this client — do not paint twice
+    // The joiner's emulator is new and never saw the stream enable bracketed paste — tmux writes
+    // `ESC[?2004h` to a client once, at attach, and a plain shell writes it at a prompt the joiner
+    // was not there for — so it would paste raw text, one Enter per line (issue #1480). Read at
+    // ANSWER time, after the capture below: output arriving while we wait is still in this answer.
+    // No tmux gate on purpose: the tracker is the stream's own word, right for every backend.
+    const withPasteMode = (result: PtyCreateResult): PtyCreateResult =>
+      existing.pasteMode.enabled ? { ...result, coAttachPaste: true } : result
+    if (resized) return Promise.resolve(withPasteMode(base)) // tmux is redrawing this client — do not paint twice
     // An empty capture (plain shell — no tmux to capture; a tmux/ssh blip) is OMITTED, never sent
     // as '': the renderer must not reset a terminal for nothing. A plain-shell joiner therefore
     // still lands on a blank-but-live screen — there is no source of truth for its past output,
@@ -2847,7 +2870,7 @@ export class PtyManager {
       this.captureForResync(existingId).catch(() => ''),
       this.paneCursor(existingId).catch(() => undefined)
     ]).then(([screen, cursor]) =>
-      screen ? { ...base, screen, ...(cursor ? { cursor } : {}) } : base
+      withPasteMode(screen ? { ...base, screen, ...(cursor ? { cursor } : {}) } : base)
     )
   }
 
@@ -2917,6 +2940,64 @@ export class PtyManager {
 
   /** Spawn a brand-new session for this client (the non-co-attach path). */
   private async spawnNew(clientId: ClientId, options: PtyCreateOptions): Promise<PtyCreateResult> {
+    const hold: CreateHold = {}
+    try {
+      return await this.spawnNewHeld(clientId, options, hold)
+    } finally {
+      // On EVERY way out — an answer, a refusal, a throw — or a held session would never flush.
+      this.releaseCreateHold(hold)
+    }
+  }
+
+  /**
+   * HOLD A NEW TMUX CLIENT'S OUTPUT UNTIL ITS CREATE HAS ANSWERED (issue #1480).
+   *
+   * The session id is minted by `spawnSession`, and the creating client learns it only from the
+   * create's ANSWER — until then it has no `pty:data:<id>` listener, and an event pushed at a
+   * channel nobody listens on is dropped (Electron IPC and the WebSocket bridge alike). `flush`
+   * runs on an 8 ms timer regardless. So any `await` between the spawn and the answer opens a
+   * window in which the client's attach output is flushed at nobody, and a warm local reattach
+   * has one: the stale-cwd probe, a tmux subprocess that takes about as long as the attach itself.
+   * Observed unprovoked on tmux 3.4: one warm reattach of the first 12 measured lost its ENTIRE
+   * first chunk (806 bytes); about 200 later attempts lost none. So it is rare and load-dependent
+   * — and certain whenever the probe outlasts the attach, which is how the tests reproduce it.
+   *
+   * What is in that chunk is everything tmux tells a client once and never again: the alternate
+   * screen switch, mouse tracking, the first paint — and `ESC[?2004h`, without which the emulator
+   * pastes unframed and every newline of a multi-line paste is an Enter to the agent in the pane
+   * (the reported symptom: intermittent, and "more likely after the node was parked or offscreen",
+   * because a remount after the park window and an offscreen revive are both warm reattaches).
+   *
+   * Only for a real tmux client, the one case that is a painter: its stream IS the screen. A
+   * session-host attach is seeded from `ready.screen` instead, and holding its early bytes would
+   * paint them a second time on top of that seed. With no `await` after the spawn (a fresh spawn, a
+   * remote attach) the hold is set and released in the same tick and changes nothing.
+   */
+  private holdOutputForCreate(hold: CreateHold, sessionId: string, session: Session | undefined): void {
+    if (!session || !session.tmuxBacked || session.sessionHost) return
+    session.heldForCreate = true
+    hold.sessionId = sessionId
+    hold.session = session
+  }
+
+  /** The create answered (or failed): let the held output go. The flush is armed on the ordinary
+   *  timer, so it runs after the answer has been posted and reaches a client that is listening. */
+  private releaseCreateHold(hold: CreateHold): void {
+    const { sessionId, session } = hold
+    if (!session || sessionId === undefined) return
+    session.heldForCreate = false
+    // A spawn that was rolled back or refused has no session left to flush.
+    if (this.sessions.get(sessionId) !== session) return
+    if (session.buf.length > 0 && !session.flushTimer) {
+      session.flushTimer = setTimeout(() => this.flush(sessionId, session), FLUSH_MS)
+    }
+  }
+
+  private async spawnNewHeld(
+    clientId: ClientId,
+    options: PtyCreateOptions,
+    hold: CreateHold
+  ): Promise<PtyCreateResult> {
     const refused = this.spawnRefusal(options)
     if (refused) return { sessionId: '', fresh: false, unavailable: refused }
     // A tmux-backed session is "fresh" (cold start) when no live session exists to reattach to
@@ -3123,6 +3204,8 @@ export class PtyManager {
       throw err
     }
     const spawned = this.sessions.get(sessionId)
+    // Before the first `await` below: from here until this create answers, nobody can be listening.
+    this.holdOutputForCreate(hold, sessionId, spawned)
     if (spawnSlot) releaseSpawnSlotOnOutput(spawned, spawnSlot)
     // PANE OWNERSHIP (agent messaging, PR #237 fix round 2): record the OWNING project of a pane
     // this process just GENUINELY spawned. Gated on `fresh` — an attach/co-attach to a session
@@ -5104,6 +5187,7 @@ export class PtyManager {
       buf: [],
       bufBytes: 0,
       flushTimer: null,
+      pasteMode: new PasteModeTracker(),
       persistKey: persisted ? options.persistKey : undefined,
       sshRemote: remote,
       outputSinceSnapshot: true, // capture the initial screen on the first tick
@@ -5170,6 +5254,7 @@ export class PtyManager {
       // or leak bytes into a replacement that happens to reuse the same node id.
       if (this.sessions.get(sessionId) !== session) return
       session.daReplies.noteOutput(data, Date.now())
+      session.pasteMode.note(data)
       session.nativeWindowsPane?.recordOutput(data)
       this.queueData(sessionId, session, data)
     })
@@ -5443,6 +5528,9 @@ export class PtyManager {
     session.outputSinceSnapshot = true
     session.buf.push(data)
     session.bufBytes += data.length
+    // Nobody can be listening yet — a flush now would be thrown away (`holdOutputForCreate`).
+    // `releaseCreateHold` arms the flush the moment the create answers.
+    if (session.heldForCreate) return
     if (session.bufBytes >= MAX_BUF_BYTES) {
       this.flush(sessionId, session)
     } else if (!session.flushTimer) {
