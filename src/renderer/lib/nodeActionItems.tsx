@@ -46,12 +46,11 @@ import { drivingNodeIds, useBrowserLease } from '../state/browserLease'
 import type { ModelDiscoveryStatus } from '../state/modelGateway'
 import { useSettings } from '../state/settings'
 import { useSystemAccount } from '../state/systemAccount'
-import { refreshSystemCodexFor, useSystemCodexAccount } from '../state/systemCodexAccount'
+import { refreshSystemCodexFor, systemCodexDisplayFor } from '../state/systemCodexAccount'
 import {
   addSelectionToGroup,
   canToggleCollapse,
   selectedRootIds,
-  systemAccountDisplay,
   systemAccountDisplayOn,
   type CanvasNode
 } from '../state/workspace'
@@ -880,9 +879,7 @@ export function buildAccountSwitchRows(nodeId: string, ctx: NodeActionCtx): Menu
           const currentAccountId = (n?.data.accountId as string | undefined) || undefined
           // The system row names ITS machine: an SSH node's is the host's own `~/.codex`, whose
           // login this machine's system email says nothing about.
-          const systemCodexLabel = hostKey
-            ? (useSystemCodexAccount.getState().remoteEmails[hostKey] ?? `System account (${hostKey})`)
-            : systemAccountDisplay(undefined, useSystemCodexAccount.getState().email)
+          const systemCodexLabel = systemCodexDisplayFor(hostKey)
           const row = (id: string | undefined, label: string): MenuItem => {
             const isCurrent = (id || undefined) === currentAccountId
             const sel = codexAccountSelectable(id, onMachine, ctx.connectedProjectIdForHost)

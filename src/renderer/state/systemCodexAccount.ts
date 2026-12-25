@@ -10,6 +10,8 @@
 // failed, which says nothing about the login, so a known email stays.
 
 import { create } from 'zustand'
+import { useSettings } from './settings'
+import { systemAccountDisplayOn } from './workspace'
 
 interface SystemCodexAccountState {
   /** This machine's system Codex login email, or null (unknown / not logged in). */
@@ -81,4 +83,19 @@ export function refreshSystemCodexFor(
   if (!hostKey) return useSystemCodexAccount.getState().refresh()
   const projectId = connectedProjectIdForHost(hostKey)
   if (projectId) useSystemCodexAccount.getState().refreshRemote(hostKey, projectId)
+}
+
+/**
+ * The system Codex login's name on the machine a picker launches on: the ONE rule every picker
+ * uses, and the same one the Claude system row follows. This machine: the label typed in
+ * Settings → Accounts, else the login email, else "System account". A host (`hostKey`): its own
+ * email, else the generic name tagged with the host; never this machine's label or email.
+ */
+export function systemCodexDisplayFor(hostKey: string | undefined): string {
+  const { email, remoteEmails } = useSystemCodexAccount.getState()
+  return systemAccountDisplayOn(
+    hostKey,
+    { label: useSettings.getState().settings.systemCodexAccountLabel, email },
+    hostKey ? remoteEmails[hostKey] : undefined
+  )
 }

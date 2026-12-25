@@ -91,8 +91,7 @@ const GOLDEN_TEMPLATES = [
   'Pause ${agents.length} sessions',
   'Quits this CLI and resumes the same session as ${variant.label}.',
   'Restarts the terminal session and resumes this conversation with ${model.id}.',
-  'Switch model (${currentModel})',
-  'System account (${hostKey})'
+  'Switch model (${currentModel})'
 ]
 
 const GOLDEN_HIDE_IDS = [
