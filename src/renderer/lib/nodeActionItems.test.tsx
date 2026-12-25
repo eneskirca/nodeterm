@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_SETTINGS } from '@shared/types'
 import type { MenuItem } from '../components/ContextMenu'
 import { useAgentStatus } from '../state/agentStatus'
 import { useSettings } from '../state/settings'
+import { useSystemCodexAccount } from '../state/systemCodexAccount'
 import type { CanvasNode } from '../state/workspace'
 import {
   BOARD_NODE_ACTION_IDS,
@@ -454,5 +455,85 @@ describe('board allowlist carries the session sections', () => {
     const mod = await import('./nodeActionItems')
     expect(mod.BOARD_MODAL_ACTION_IDS).toEqual(['restart', 'switch-model', 'switch-account', 'pause'])
     for (const id of mod.BOARD_MODAL_ACTION_IDS) expect(BOARD_NODE_ACTION_IDS).toContain(id)
+  })
+})
+
+describe('buildNodeActionItems — the system row of "Switch Codex account" follows a re-login', () => {
+  it('asks the machine the node runs on when the menu is built, and only that one', async () => {
+    const systemIdentity = vi.fn(async (ctx?: { projectId?: string }) => ({
+      email: ctx ? 'host@example.com' : 'local@example.com'
+    }))
+    window.nodeTerminal = { codexAccounts: { systemIdentity } } as unknown as typeof window.nodeTerminal
+    useSettings.setState({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        codexAccounts: [
+          { id: 'c1', label: 'Local' },
+          { id: 'c2', label: 'Host', host: 'dev@box' }
+        ]
+      }
+    })
+    const ssh = { server: 1, host: 'box', user: 'dev' }
+    const nodes = [term('l', { agentId: 'codex' }), term('r', { agentId: 'codex', ssh })]
+    const ctx = fakeCtx(nodes, { connectedProjectIdForHost: (h) => (h === 'dev@box' ? 'p1' : undefined) })
+
+    // Neither a menu without the row, nor a host that is not connected, reads anything.
+    buildNodeActionItems(['t'], undefined, fakeCtx([term('t')]))
+    buildNodeActionItems(['r'], undefined, fakeCtx(nodes))
+    expect(systemIdentity).not.toHaveBeenCalled()
+
+    buildNodeActionItems(['r'], undefined, ctx)
+    expect(systemIdentity.mock.calls).toEqual([[{ projectId: 'p1' }]])
+    buildNodeActionItems(['l'], undefined, ctx)
+    expect(systemIdentity.mock.calls).toEqual([[{ projectId: 'p1' }], []])
+    await vi.waitFor(() => {
+      expect(row(buildNodeActionItems(['r'], undefined, ctx), '✓ host@example.com')).toBeTruthy()
+      expect(row(buildNodeActionItems(['l'], undefined, ctx), '✓ local@example.com')).toBeTruthy()
+    })
+  })
+})
+
+describe('buildNodeActionItems — the Codex system account row', () => {
+  const ssh = { server: 1, host: 'box', user: 'dev' }
+  const nodes = [term('l', { agentId: 'codex' }), term('r', { agentId: 'codex', ssh })]
+  const setup = (systemCodexAccountLabel: string, email: string | null, hostEmail?: string): void => {
+    // Building the menu asks for the login again; a failed read (null) keeps what is set here.
+    window.nodeTerminal = {
+      codexAccounts: { systemIdentity: async () => null }
+    } as unknown as typeof window.nodeTerminal
+    useSystemCodexAccount.setState({ email, remoteEmails: hostEmail ? { 'dev@box': hostEmail } : {} })
+    useSettings.setState({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        systemCodexAccountLabel,
+        codexAccounts: [
+          { id: 'c1', label: 'Local' },
+          { id: 'c2', label: 'Host', host: 'dev@box' }
+        ]
+      }
+    })
+  }
+  /** The node has no managed account, so the system row is the submenu's first and ticked one. */
+  const systemRow = (id: string): string => {
+    const sub = row(buildNodeActionItems([id], undefined, fakeCtx(nodes)), 'Switch Codex account')
+    if (sub?.type !== 'submenu') throw new Error('no Switch Codex account submenu')
+    return top(sub.children)[0]
+  }
+  afterEach(() => useSystemCodexAccount.setState({ email: null, remoteEmails: {} }))
+
+  it('on this machine: the typed label, else the email, else the generic name', () => {
+    setup('Home codex', 'local@example.com')
+    expect(systemRow('l')).toBe('✓ Home codex')
+    setup('  ', 'local@example.com')
+    expect(systemRow('l')).toBe('✓ local@example.com')
+    setup('', null)
+    expect(systemRow('l')).toBe('✓ System account')
+  })
+
+  it("on an SSH host: the host's own email or name, never this machine's label or email", () => {
+    setup('Home codex', 'local@example.com', 'host@example.com')
+    expect(systemRow('r')).toBe('✓ host@example.com')
+    setup('Home codex', 'local@example.com')
+    expect(systemRow('r')).toBe('✓ System account (dev@box)')
   })
 })

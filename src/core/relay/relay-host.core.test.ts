@@ -2,6 +2,7 @@
 import { describe, it, expect, vi } from 'vitest'
 import { connectRelayHost, killRelayHostsByPeerKey, HELD_FRAMES_MAX, type PeerAttach, type RelayHostSession } from './relay-host'
 import { connectRelayClient } from './relay-client'
+import { wholeWorkspacePeers } from './whole-workspace-peers'
 import { transportPair } from './transport-pair'
 import { genKeyPair, publicKeyToB64 } from './e2ee'
 import { connectRelay } from './relay-socket'
@@ -766,5 +767,52 @@ describe('core relay host — a session it already closed is not a dead socket',
     await vi.waitFor(() => expect(peers[1].frames.some((f) => f.includes('"op":"leave"'))).toBe(true))
     peers[1].client.close()
     expect(threw).toEqual([])
+  })
+})
+
+// #1507 live follow: the host nudges a seat when its tab bar changes. Only a peer that is served the
+// host's WHOLE workspace may hear about the host's other projects, so the list the nudge is sent to
+// is kept here, where the session's scope and policy are decided.
+describe('core relay host — which peers are served the whole workspace', () => {
+  const openId = async (t: ReturnType<typeof open>): Promise<number> => {
+    await vi.waitFor(() => expect(t.opened.sort()).toEqual(['host', 'peer']))
+    return t.hostSession.clientId() as number
+  }
+
+  it('lists an unscoped session under no policy while it is open, and not once this host closes it', async () => {
+    const t = open({ autoApprove: () => true }, true)
+    const id = await openId(t)
+    expect(wholeWorkspacePeers.ids()).toContain(id)
+    t.hostSession.close()
+    expect(wholeWorkspacePeers.ids()).not.toContain(id)
+  })
+
+  it('unlists a peer whose socket drops', async () => {
+    const t = open({ autoApprove: () => true }, true)
+    const id = await openId(t)
+    expect(wholeWorkspacePeers.ids()).toContain(id)
+    t.client.close()
+    expect(wholeWorkspacePeers.ids()).not.toContain(id)
+  })
+
+  it('never lists a session bound to one project', async () => {
+    const t = open({ autoApprove: () => true, sharedProjectId: 'p1' }, true)
+    await openId(t)
+    expect(wholeWorkspacePeers.ids()).toEqual([])
+    t.hostSession.close()
+  })
+
+  it('never lists a session served under a per-session policy, whatever the policy allows', async () => {
+    const t = open({ autoApprove: () => true, hooks: {} }, true)
+    await openId(t)
+    expect(wholeWorkspacePeers.ids()).toEqual([])
+    t.hostSession.close()
+  })
+
+  it('lists nobody before mutual approval', async () => {
+    const t = open()
+    await vi.waitFor(() => expect(t.hostSession.sas()).not.toBeNull())
+    expect(wholeWorkspacePeers.ids()).toEqual([])
+    t.hostSession.close()
   })
 })

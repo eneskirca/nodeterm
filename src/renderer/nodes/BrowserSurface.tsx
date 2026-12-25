@@ -5,12 +5,13 @@ import { BrowserStartPage } from './BrowserStartPage'
 import { useBrowserHistory } from '../state/browserHistory'
 import { useDiscardWhenHidden, webviewAudible } from './useDiscardWhenHidden'
 import { DiscardedPlate } from './DiscardedPlate'
-import { reloadWebview, type ReloadableWebview } from './webviewReload'
+import { reloadWebview } from './webviewReload'
 import { describeLoadFailure, isReportableFailure, type WebviewLoadFailure } from './webviewError'
 import { WebviewErrorPlate } from './WebviewErrorPlate'
 import { WebviewLoadingBar } from './WebviewLoadingBar'
 import { WebviewZoomControls } from '../components/WebviewZoomControls'
 import type { ZoomableWebview } from '@shared/webview-zoom'
+import { ContentGuardHost } from './useContentGuard'
 
 // Minimal typing for the Electron <webview> element methods/events we use.
 type WebviewEl = HTMLElement & ZoomableWebview & {
@@ -54,6 +55,13 @@ interface BrowserSurfaceProps {
    * nothing and keeps the plate-and-restore behavior unchanged.
    */
   onGuestDiscarded?: () => void
+  /**
+   * Put the hover guard over the page (`useContentGuard`, #1390). The page's wheel events never reach
+   * the canvas, so without it a pan stops at the page's edge. Set where the surface sits ON the
+   * canvas; the kanban card modal leaves it off, having no canvas to pan. Constant for a mount: a
+   * flip would move the `<webview>` in the DOM and kill its guest.
+   */
+  guardWheel?: boolean
 }
 
 /**
@@ -70,6 +78,7 @@ export function BrowserSurface({
   onUrlChange,
   onTitleChange,
   onGuestDiscarded,
+  guardWheel,
   blank
 }: BrowserSurfaceProps) {
   const ref = useRef<WebviewEl | null>(null)
@@ -273,6 +282,42 @@ export function BrowserSurface({
     else setSrc(safe)
   }
 
+  const view = (
+    <div className="browser-node__view nodrag nowheel">
+      {/* The element is UNMOUNTED while discarded — that is what ends the guest process; an
+          emptied `src` attribute does not (Electron ignores a src mutation to nothing). */}
+      {!discarded && (
+        // eslint-disable-next-line react/no-unknown-property
+        <webview
+          ref={ref as unknown as React.Ref<HTMLElement>}
+          src={src || undefined}
+          partition={partition || undefined}
+          allowpopups={true}
+          style={{ width: '100%', height: '100%' }}
+        />
+      )}
+      {!src && !discarded && blank}
+      {!src && !discarded && !blank && (
+        <BrowserStartPage
+          onNavigate={(u) => {
+            // A navigation with an initiator: whatever it navigates to is not a restore echo.
+            restoringNavRef.current = null
+            setSrc(u)
+            setAddress(u)
+            locationRef.current = u
+            setNotice('')
+          }}
+        />
+      )}
+      {discarded && <DiscardedPlate />}
+      {failure && !discarded && (
+        <WebviewErrorPlate failure={failure} onRetry={() => reloadWebview(ref.current, false)} />
+      )}
+      {loading && <WebviewLoadingBar />}
+      {notice && <div className="browser-node__error">{notice}</div>}
+    </div>
+  )
+
   return (
     <div className="browser-surface" ref={rootRef}>
       <div className="browser-node__toolbar nodrag">
@@ -301,39 +346,7 @@ export function BrowserSurface({
         />
         <WebviewZoomControls target={ref} disabled={discarded || !src} />
       </div>
-      <div className="browser-node__view nodrag nowheel">
-        {/* The element is UNMOUNTED while discarded — that is what ends the guest process; an
-            emptied `src` attribute does not (Electron ignores a src mutation to nothing). */}
-        {!discarded && (
-          // eslint-disable-next-line react/no-unknown-property
-          <webview
-            ref={ref as unknown as React.Ref<HTMLElement>}
-            src={src || undefined}
-            partition={partition || undefined}
-            allowpopups={true}
-            style={{ width: '100%', height: '100%' }}
-          />
-        )}
-        {!src && !discarded && blank}
-        {!src && !discarded && !blank && (
-          <BrowserStartPage
-            onNavigate={(u) => {
-              // A navigation with an initiator: whatever it navigates to is not a restore echo.
-              restoringNavRef.current = null
-              setSrc(u)
-              setAddress(u)
-              locationRef.current = u
-              setNotice('')
-            }}
-          />
-        )}
-        {discarded && <DiscardedPlate />}
-        {failure && !discarded && (
-          <WebviewErrorPlate failure={failure} onRetry={() => reloadWebview(ref.current, false)} />
-        )}
-        {loading && <WebviewLoadingBar />}
-        {notice && <div className="browser-node__error">{notice}</div>}
-      </div>
+      {guardWheel ? <ContentGuardHost>{view}</ContentGuardHost> : view}
     </div>
   )
 }

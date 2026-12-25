@@ -14,6 +14,7 @@ import {
 import { useSettings } from '../../../state/settings'
 import { useSystemAccount } from '../../../state/systemAccount'
 import { useSystemCodexAccount } from '../../../state/systemCodexAccount'
+import { refreshLocalManagedEmails, refreshRemoteCodexEmails } from '../../../state/managedAccountEmail'
 import { isAccountLoginNode } from '../../../state/workspace'
 import { NODE_COLOR_SECTIONS } from '@shared/node-colors'
 import { useProjects } from '../../../state/projects'
@@ -439,15 +440,18 @@ export function AccountsSection({ isActive }: { isActive: boolean }): React.JSX.
   const accounts = useSettings((s) => s.settings.claudeAccounts)
   const codexAccounts = useSettings((s) => s.settings.codexAccounts)
   const systemLabelSetting = useSettings((s) => s.settings.systemAccountLabel)
+  const systemCodexLabelSetting = useSettings((s) => s.settings.systemCodexAccountLabel)
   const systemEmail = useSystemAccount((s) => s.email)
   // Asked again each time the section is opened, so a `claude /login` done since shows here at once.
   useEffect(() => {
     useSystemAccount.getState().ensure()
-    if (isActive) useSystemAccount.getState().refresh()
+    if (!isActive) return
+    useSystemAccount.getState().refresh()
+    refreshLocalManagedEmails()
   }, [isActive])
   const systemCodexEmail = useSystemCodexAccount((s) => s.email)
   const remoteSystemCodexEmails = useSystemCodexAccount((s) => s.remoteEmails)
-  useEffect(() => useSystemCodexAccount.getState().ensure(), [])
+  useEffect(() => useSystemCodexAccount.getState().refresh(), [isActive])
   const sshServers = useSshServers((s) => s.servers)
   useEffect(() => {
     void useSshServers.getState().hydrate?.()
@@ -497,13 +501,6 @@ export function AccountsSection({ isActive }: { isActive: boolean }): React.JSX.
       return next
     })
 
-  // The open project whose SSH host matches a remote account. Undefined for local accounts, or when
-  // no such project is open.
-  const projectIdForHost = (host?: string): string | undefined => {
-    if (!host) return undefined
-    return useProjects.getState().projects.find((p) => p.ssh && sshHostKey(p.ssh.server) === host)?.id
-  }
-
   // A remote account can only be created, logged into or deleted over a CONNECTED matching-host
   // project (live ControlMaster in useSshConn). Undefined ⇒ that host is not reachable right now,
   // and every remote action is disabled — never quietly run against this machine instead.
@@ -537,14 +534,16 @@ export function AccountsSection({ isActive }: { isActive: boolean }): React.JSX.
     )
   const hiddenMachines = claudeGroups.length - machines.length
 
-  // Discover the system Codex identity of every CONNECTED remote target, once per host. A host with
+  // Read the system Codex identity of every CONNECTED remote target when the section opens and when
+  // a host connects (the store bounds it to one read per host in 30 s). A host with
   // no live connection is skipped (and never fabricated — its panel simply shows no system email).
   useEffect(() => {
     if (!isActive) return
     for (const [host] of remoteTargets) {
       const projectId = connectedProjectIdForHost(host)
-      if (projectId) useSystemCodexAccount.getState().ensureRemote(host, projectId)
+      if (projectId) useSystemCodexAccount.getState().refreshRemote(host, projectId)
     }
+    refreshRemoteCodexEmails(connectedProjectIdForHost)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isActive, remoteTargets.map(([h]) => h).join('|'), sshByProject])
 
@@ -1280,6 +1279,7 @@ export function AccountsSection({ isActive }: { isActive: boolean }): React.JSX.
                         <Input
                           className="w-56"
                           placeholder="System account"
+                          aria-label="System Claude account label"
                           value={systemLabelSetting}
                           onChange={(e) =>
                             useSettings.getState().update({ systemAccountLabel: e.target.value })
@@ -1306,7 +1306,25 @@ export function AccountsSection({ isActive }: { isActive: boolean }): React.JSX.
                   error={addErrors[addKey('codex', host)]}
                 >
                   <SystemAccountRow
-                    name={<span className="text-[13px] text-text">System account</span>}
+                    name={
+                      m.remote ? (
+                        <span className="text-[13px] text-text">System account</span>
+                      ) : (
+                        // Same deal as the Claude row: `~/.codex` has no account record, so its
+                        // display label lives in settings (empty = default).
+                        <Input
+                          className="w-56"
+                          placeholder="System account"
+                          aria-label="System Codex account label"
+                          value={systemCodexLabelSetting}
+                          onChange={(e) =>
+                            useSettings
+                              .getState()
+                              .update({ systemCodexAccountLabel: e.target.value })
+                          }
+                        />
+                      )
+                    }
                     detail={codexSystemEmail ?? (m.remote ? `~/.codex on ${host}` : '~/.codex')}
                   />
                   {m.codex.map((a) => codexRow(a, false))}

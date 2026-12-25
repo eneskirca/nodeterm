@@ -1085,7 +1085,10 @@ export async function startServer(
                 paneCommand: (k) => ptyManager.paneCommand(k),
                 writeHeadless: (k, d) => ptyManager.writeHeadless(k, d),
                 onOutput: (k, cb) => ptyManager.onOutput(k, cb),
-                releaseHeadless: (k) => ptyManager.releaseHeadless(k)
+                releaseHeadless: (k) => ptyManager.releaseHeadless(k),
+                // This launch RELEASES its client, so its Enter must be the tmux server's (#1498):
+                // without this the launcher falls back to a client-written Enter and a 1 s wait.
+                sendPaneKeys: (k, d) => ptyManager.sendPaneKeys(k, d)
               },
               { ptyOptions: localNodePtyOptions(project, node, { cols: HEADLESS_COLS, rows: HEADLESS_ROWS }), command, release: true, requirePersistent: true }
             )

@@ -492,6 +492,13 @@ export const EDITOR_ONLY: ReadonlySet<string> = new Set<string>([
   IPC.relayHostedPeerPending,
   IPC.relayHostedPendingClosed,
   IPC.relayHostedSharedChanged,
+  // A DESKTOP host's tab-bar nudge to its Team Access seats (issue #1507, renderer `buildSeatApi`).
+  // Never a hosted team's: the host addresses it only to peers it serves its whole workspace to
+  // (whole-workspace-peers.ts), and every hosted member is served under this policy, so none is on
+  // that list — an Editor included, whose outbound filter would otherwise pass it. It has no
+  // VIEW_EVENTS entry, so a viewer or commenter is refused it here as well. Listed so the guard
+  // sees a decision, not a gap.
+  IPC.relaySeatTabsChanged,
   // Server→client events (see the doc comment): what a non-editor receives is VIEW_EVENTS.
   IPC.workspaceMigrated,
   IPC.workspaceCorruptRecovered,

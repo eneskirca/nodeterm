@@ -9,7 +9,7 @@
 // trusts the TypeScript type: `sanitize*` re-validates at runtime and an unrecognised value falls
 // back to the default, never to a guess.
 
-/** Which side of the primary display the capsule sits on. `center` is the historical layout. */
+/** Which side of the HUD's display the capsule sits on. `center` is the historical layout. */
 export type NotchAlign = 'left' | 'center' | 'right'
 export const NOTCH_ALIGNS: readonly NotchAlign[] = ['left', 'center', 'right']
 export const NOTCH_ALIGN_DEFAULT: NotchAlign = 'center'

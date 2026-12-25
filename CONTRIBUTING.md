@@ -302,6 +302,16 @@ anything else. Board-level fields survive every transform — `pullLinks` is one
   never shared (`core/relay/share-root.ts`). A UI that hides an option is convenience; the policy in
   `core/relay/` is the gate. See "Remote access" and "Hosted team relay" in `CLAUDE.md`.
 
+- **An event about the host's OTHER projects is addressed, never broadcast.** `broadcast` reaches
+  every relay peer, and the outbound filters are not a net under it: a hosted Editor's filter passes
+  every event (`filterOutboundEvent`). Send to `wholeWorkspacePeers.ids()`
+  (`core/relay/whole-workspace-peers.ts` — open, bound to no project, under no per-session policy)
+  with `sendTo`, and keep the payload empty when the peer can re-ask through a request that is
+  already scoped: the tab-bar nudge (`relay:seat:tabs-changed`) carries nothing and the seat reloads
+  the workspace. A new channel named in a relay api builder must be classified in BOTH
+  `access-policy.ts` and `scoped-guest-policy.ts`; add the builder to the guards' `BUILDERS` lists
+  or they never see it. See "Following the host's tab bar" in `docs/remote-sessions.md`.
+
 - **Branch labels describe a checkout on one core.** Share existing status reads through
   `renderer/state/gitBranches.ts`; do not cache a branch forever by project id or copy a project
   branch onto worktree nodes. Source, Sessions and worktree headers consume the same observations,
@@ -400,6 +410,10 @@ anything else. Board-level fields survive every transform — `pullLinks` is one
   one layer up: do not "fix" a routing question by moving `nowheel` outward, because a second
   consumer reads the class and no per-element opt-out can reach it. Deep version: CLAUDE.md §
   Terminal node lifecycle.
+
+- **A node body that scrolls (`nowheel`) goes inside a `ContentGuardHost`** (`nodes/useContentGuard.tsx`,
+  issue #1390), or a canvas pan stops dead at its edge. `useContentGuard.test.tsx` fails on a node
+  kind that has the one without the other.
 
 - **The node colour palette is ONE list, and it is also the control boundary.**
   `src/shared/node-colors.ts` is what every picker draws and what `nodeterm color --color C`

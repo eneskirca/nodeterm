@@ -12,6 +12,7 @@ import { useSession } from '../session/session'
 import { useHostedReadOnly } from '../state/hostedTeams'
 import { MaximizeButton, useNodeMaximize } from './MaximizeButton'
 import type { WhiteboardEditorControl } from '../whiteboard/WhiteboardEditor'
+import { ContentGuardHost } from './useContentGuard'
 
 // Excalidraw (~1.7 MB of JS + CSS) loads the first time a board is opened for editing, never at
 // startup and never for a board that is only being looked at. The asset path must be set before
@@ -386,25 +387,27 @@ export function WhiteboardNode({ id, data, selected, positionAbsoluteX, position
             </button>
           </Tooltip>
         </div>
-        <div
-          ref={bodyRef}
-          className="whiteboard-node__body nodrag nowheel"
-          onDoubleClick={() => void start('edit')}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') void start('edit')
-          }}
-          tabIndex={0}
-          role="button"
-          aria-label="Open whiteboard for drawing"
-        >
-          {loadState === 'unreadable' ? (
-            <span className="whiteboard-node__hint">This board could not be read here</span>
-          ) : thumb ? (
-            <img className="whiteboard-node__thumb" src={pngDataUrl(thumb)} alt="" draggable={false} />
-          ) : loadState === 'ready' ? (
-            <span className="whiteboard-node__hint">Double-click to draw</span>
-          ) : null}
-        </div>
+        <ContentGuardHost>
+          <div
+            ref={bodyRef}
+            className="whiteboard-node__body nodrag nowheel"
+            onDoubleClick={() => void start('edit')}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') void start('edit')
+            }}
+            tabIndex={0}
+            role="button"
+            aria-label="Open whiteboard for drawing"
+          >
+            {loadState === 'unreadable' ? (
+              <span className="whiteboard-node__hint">This board could not be read here</span>
+            ) : thumb ? (
+              <img className="whiteboard-node__thumb" src={pngDataUrl(thumb)} alt="" draggable={false} />
+            ) : loadState === 'ready' ? (
+              <span className="whiteboard-node__hint">Double-click to draw</span>
+            ) : null}
+          </div>
+        </ContentGuardHost>
       </div>
       <NodeResizer
         minWidth={NODE_MIN_SIZES.whiteboard.width}

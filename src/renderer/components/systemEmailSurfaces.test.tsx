@@ -6,8 +6,11 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { DEFAULT_SETTINGS, type ClaudeUsage } from '@shared/types'
 import { useSettings } from '../state/settings'
+import { useProjects } from '../state/projects'
+import { useSshConn } from '../state/sshConn'
 import { useSystemAccount } from '../state/systemAccount'
 import { AccountsSection } from './settings/sections/AccountsSection'
+import { AccountChip, useAccountChip } from './AccountChip'
 import { UsageIndicator } from './UsageIndicator'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -81,4 +84,56 @@ it('follows a push with no usage indicator on screen', async () => {
   expect(host.textContent).toContain('a@example.com')
   await act(async () => push(snap('b@example.com')))
   expect(host.textContent).toContain('b@example.com')
+})
+
+it('a managed account that the popover reads as another login is saved, and its chip follows', async () => {
+  useSettings.setState({
+    settings: {
+      ...DEFAULT_SETTINGS,
+      claudeAccounts: [{ id: 'm', label: 'a@example.com', email: 'a@example.com', createdAt: 1 }]
+    }
+  })
+  const Chip = (): React.JSX.Element | null => <AccountChip chip={useAccountChip('m', undefined)} />
+  await act(async () => root.render(<><UsageIndicator /><Chip /></>))
+  expect(host.querySelector('[title*="a@example.com"]')).toBeTruthy()
+  current = snap('b@example.com')
+  await act(async () => host.querySelector<HTMLButtonElement>('.usage-pill')!.click())
+  expect(useSettings.getState().settings.claudeAccounts).toEqual([
+    { id: 'm', label: 'b@example.com', email: 'b@example.com', createdAt: 1 }
+  ])
+  expect(host.querySelector('[title*="a@example.com"]')).toBeNull()
+  expect(host.querySelector('[title*="b@example.com"]')).toBeTruthy()
+})
+
+it('on an SSH project, the host’s usage rows update that host’s managed account', async () => {
+  const server = { id: 's1', host: 'box', user: 'dev', label: 'Box' }
+  const rows = [
+    { hostKey: 'dev@box', accountId: 'm', label: 'Work', usage: snap('b@example.com') },
+    { hostKey: 'dev@box', accountId: null, label: 'System', usage: snap('host@example.com') }
+  ]
+  Object.assign(window.nodeTerminal.usage, { remote: async () => rows })
+  useSettings.setState({
+    settings: {
+      ...DEFAULT_SETTINGS,
+      claudeAccounts: [
+        { id: 'm', label: 'Work', email: 'a@example.com', host: 'dev@box', createdAt: 1 },
+        { id: 'l', label: 'Local', email: 'a@example.com', createdAt: 1 }
+      ]
+    }
+  })
+  const before = useProjects.getState()
+  useProjects.setState({
+    projects: [{ id: 'p1', name: 'box', nodes: [], ssh: { server, remoteCwd: '/srv' } } as never],
+    activeProjectId: 'p1'
+  })
+  useSshConn.setState({ byProject: { p1: {} } as never })
+  try {
+    await act(async () => root.render(<UsageIndicator />))
+    expect(useSettings.getState().settings.claudeAccounts.map((a) => a.email)).toEqual([
+      'b@example.com', 'a@example.com'
+    ])
+  } finally {
+    useSshConn.setState({ byProject: {} })
+    useProjects.setState({ projects: before.projects, activeProjectId: before.activeProjectId })
+  }
 })

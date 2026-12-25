@@ -14,7 +14,13 @@ import {
 } from './agents/hook-endpoint-failover-sh'
 import { codexSandboxGuidanceLines } from './context-link-core'
 import { NODE_TOKEN_READ_SH } from './agents/node-token-sh'
-import { AGENT_CONFIG, AGENT_HOOK_TARGETS, BUILTIN_AGENT_IDS, MODEL_SWITCH_CAPABLE } from '@shared/agents/config'
+import {
+  AGENT_CONFIG,
+  AGENT_HOOK_TARGETS,
+  BUILTIN_AGENT_IDS,
+  GATEWAY_LIST_AUTHORITATIVE,
+  MODEL_SWITCH_CAPABLE
+} from '@shared/agents/config'
 import { shimCommand, shimFence, windowsShimNoteLines, type ShimDialect } from '@shared/agents/shim-invocation'
 import { RETRYABLE } from './agents/agent-message-decide'
 import { FANOUT_PER_TURN, PAIR_MIN_INTERVAL_MS } from './agents/agent-message-flow'
@@ -833,6 +839,8 @@ const CC_END = '<!-- nodeterm:manage-canvas:end -->'
 const MODEL_FLAG_AGENTS = ((labels: string[]) => `${labels.slice(0, -1).join(', ')} and ${labels[labels.length - 1]}`)(
   MODEL_SWITCH_CAPABLE.map((id) => AGENT_CONFIG[id].label)
 )
+// Whose `--model` can be REFUSED at open time, from the list the check itself reads.
+const MODEL_REFUSAL_AGENTS = GATEWAY_LIST_AUTHORITATIVE.map((id) => AGENT_CONFIG[id].label).join(' or ')
 
 /** The two markers, for the SSH freshness probe, which must find the block exactly where the
  *  merge below would. */
@@ -977,8 +985,12 @@ export function buildCanvasControlInstructions(shimPath: string): string {
     '  default. Use it to keep a cheap station cheap: a node whose whole job is editing a README',
     `  does not need the model you give the node rewriting a test suite. Honoured by ${MODEL_FLAG_AGENTS}`,
     '  (and custom agents based on them); any other agent ignores it and launches',
-    '  exactly as it would without the flag. The id is passed to the CLI as-is, so a name that',
-    '  agent does not recognise fails inside the session, not at open time — name a model you know.',
+    `  exactly as it would without the flag. For ${MODEL_REFUSAL_AGENTS} launching through your model`,
+    '  gateway, an id its model list does not contain is REFUSED at open time and the reply names the',
+    '  list (nothing opens; use an id from it or drop `--model`, never retry the same id). Everywhere',
+    '  else (no gateway, subscription mode, any other or custom agent, an SSH project, a custom launch',
+    '  command, the Server Edition) the id goes to the CLI as-is and an unknown name fails inside the',
+    '  session on its first turn — name a model you know.',
     ...issueBindingDocLines(),
     ...afterPrDocLines(),
     ...afterHandoverDocLines(),
@@ -1567,9 +1579,14 @@ Verbs:
   need the model you give the station rewriting a 1000-line test suite, and without this flag
   every station you open runs on the same one. Honoured by ${MODEL_FLAG_AGENTS} (and custom
   agents declaring one of those as their base); every other agent IGNORES it and launches exactly
-  as it would have — the flag is never an error, so a mixed fan-out needs no special-casing. The
-  id goes to the CLI verbatim: an unknown name fails inside the session on its first turn, not at
-  open time, so name a model you know that CLI accepts rather than guessing.
+  as it would have, so a mixed fan-out needs no special-casing. For ${MODEL_REFUSAL_AGENTS}
+  launching through your model gateway, an id its model list does not contain is REFUSED at open
+  time and the reply names the list: nothing opens; use an id from that list or drop \`--model\`,
+  and never retry the same id. Everywhere else (no gateway configured, subscription mode, any other
+  or custom agent, an SSH project, a custom launch command, the Server Edition) the id goes to the
+  CLI verbatim and an unknown name fails inside the session on its first turn, so name a model you
+  know that CLI accepts rather than guessing. The same check applies to each spawn-team role's
+  \`model\`.
 ${issueBindingDocLines().join('\n')}
 ${afterPrDocLines().join('\n')}
 ${afterHandoverDocLines().join('\n')}

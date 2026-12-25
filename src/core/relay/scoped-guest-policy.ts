@@ -590,7 +590,12 @@ export const SCOPED_REFUSED: ReadonlySet<string> = new Set<string>([
   IPC.relayHostedDeny,
   IPC.relayHostedPeerPending,
   IPC.relayHostedPendingClosed,
-  IPC.relayHostedSharedChanged
+  IPC.relayHostedSharedChanged,
+  // A desktop host's tab-bar nudge to its SEATS (issue #1507). It is about the host's OTHER
+  // projects, so a guest bound to one project never hears it: the host addresses it only to peers
+  // served the whole workspace (whole-workspace-peers.ts), and the outbound filter drops it too
+  // (no VIEW_EVENTS entry). An event only: there is no request under this name to allow.
+  IPC.relaySeatTabsChanged
 ])
 
 function makeScope(projectId: string, deps: ScopedGuestDeps): Scope {
