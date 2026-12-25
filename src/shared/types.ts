@@ -2489,7 +2489,7 @@ export interface Settings {
    *  `auxiliaryTopLeftArea`), so the capsule has to assume one — this is the knob that makes it sit
    *  flush on YOUR Mac. Bigger = the capsule sits further left. */
   notchWidth: number
-  /** Which side of the primary display the capsule sits on. `center` (default) hugs the physical
+  /** Which side of its display the capsule sits on. `center` (default) hugs the physical
    *  notch; `left` / `right` draw a floating pill at that edge. Re-validated at use
    *  (`sanitizeNotchAlign`, shared/notch-hud.ts): an unknown string means `center`. */
   notchAlign: NotchAlign
