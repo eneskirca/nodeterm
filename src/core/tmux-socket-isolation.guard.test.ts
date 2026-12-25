@@ -110,6 +110,12 @@ const REAL_SOCKET_ALLOWED = new Map<string, string>([
       'exact target; its own per-run unique nt-sxt<pid>… sessions, killed by exact target, never the server'
   ],
   [
+    'test/acceptance/paste-framing.realtmux.test.ts',
+    'drives a real PtyManager (which binds TMUX_SOCKET itself) with real tmux clients to prove a ' +
+      'paste reaches the pane framed from every view; its own per-run unique nt-pf<pid>… sessions, ' +
+      'killed by exact target, never the server'
+  ],
+  [
     'src/core/headless-launch.realtmux.test.ts',
     'drives a real PtyManager (which binds TMUX_SOCKET itself) through a headless launch, to read who ' +
       'types the Enter and when the client is released; its own per-run unique nt-hlr<pid>… sessions, ' +

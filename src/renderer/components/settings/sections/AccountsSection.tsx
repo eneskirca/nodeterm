@@ -14,6 +14,7 @@ import {
 import { useSettings } from '../../../state/settings'
 import { useSystemAccount } from '../../../state/systemAccount'
 import { useSystemCodexAccount } from '../../../state/systemCodexAccount'
+import { refreshLocalManagedEmails, refreshRemoteCodexEmails } from '../../../state/managedAccountEmail'
 import { isAccountLoginNode } from '../../../state/workspace'
 import { NODE_COLOR_SECTIONS } from '@shared/node-colors'
 import { useProjects } from '../../../state/projects'
@@ -440,10 +441,16 @@ export function AccountsSection({ isActive }: { isActive: boolean }): React.JSX.
   const codexAccounts = useSettings((s) => s.settings.codexAccounts)
   const systemLabelSetting = useSettings((s) => s.settings.systemAccountLabel)
   const systemEmail = useSystemAccount((s) => s.email)
-  useEffect(() => useSystemAccount.getState().ensure(), [])
+  // Asked again each time the section is opened, so a `claude /login` done since shows here at once.
+  useEffect(() => {
+    useSystemAccount.getState().ensure()
+    if (!isActive) return
+    useSystemAccount.getState().refresh()
+    refreshLocalManagedEmails()
+  }, [isActive])
   const systemCodexEmail = useSystemCodexAccount((s) => s.email)
   const remoteSystemCodexEmails = useSystemCodexAccount((s) => s.remoteEmails)
-  useEffect(() => useSystemCodexAccount.getState().ensure(), [])
+  useEffect(() => useSystemCodexAccount.getState().refresh(), [isActive])
   const sshServers = useSshServers((s) => s.servers)
   useEffect(() => {
     void useSshServers.getState().hydrate?.()
@@ -533,14 +540,16 @@ export function AccountsSection({ isActive }: { isActive: boolean }): React.JSX.
     )
   const hiddenMachines = claudeGroups.length - machines.length
 
-  // Discover the system Codex identity of every CONNECTED remote target, once per host. A host with
+  // Read the system Codex identity of every CONNECTED remote target when the section opens and when
+  // a host connects (the store bounds it to one read per host in 30 s). A host with
   // no live connection is skipped (and never fabricated — its panel simply shows no system email).
   useEffect(() => {
     if (!isActive) return
     for (const [host] of remoteTargets) {
       const projectId = connectedProjectIdForHost(host)
-      if (projectId) useSystemCodexAccount.getState().ensureRemote(host, projectId)
+      if (projectId) useSystemCodexAccount.getState().refreshRemote(host, projectId)
     }
+    refreshRemoteCodexEmails(connectedProjectIdForHost)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isActive, remoteTargets.map(([h]) => h).join('|'), sshByProject])
 

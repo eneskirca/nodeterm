@@ -419,11 +419,13 @@ import {
 } from '../lib/projectOpen'
 import {
   absolutePosition,
+  flyToNodeFocus,
+  flyToPoint,
   isMeasured,
   nodeFitRect,
-  viewportForNodeFocus,
   type FocusableNode
 } from '../lib/nodeFocus'
+import { createCameraFlight } from '../lib/cameraFlight'
 import { NODE_MAXIMIZE_MARGIN_PX, maximizeTargetRect } from '../lib/nodeMaximize'
 import { measurePinnedInsets, type ScreenInsets } from '../lib/pinnedInsets'
 import { measureMaximizeInsets, MAXIMIZE_CHROME_SELECTOR } from '../lib/maximizeInsets'
@@ -987,7 +989,7 @@ import {
   registerActiveCanvasAccountMover
 } from '../lib/accountRemoval'
 import type { CodexAccount } from '@shared/codex-account'
-import { useSystemCodexAccount } from '../state/systemCodexAccount'
+import { refreshSystemCodexFor, useSystemCodexAccount } from '../state/systemCodexAccount'
 import { kanbanSessionsFrom, toKanbanSession } from './toKanbanSession'
 import { boardVerbReply } from '../lib/boardVerb'
 import type { TeamStation } from '../lib/teamProgress'
@@ -1320,16 +1322,24 @@ const NO_KANBAN_SESSIONS: KanbanSession[] = []
 // the entire canvas), but the minimap's working/attention/unread strokes DO need to track those
 // flips live; a fresh `nodeStrokeColor` identity per status change is what busts React Flow's
 // internal MiniMap memo so it repaints. Re-render cost is confined to this component.
-function StatusAwareMiniMap({ onNodeDoubleClick }: { onNodeDoubleClick: (node: Node) => void }) {
+function StatusAwareMiniMap({
+  onNodeDoubleClick,
+  onPanTo
+}: {
+  onNodeDoubleClick: (node: Node) => void
+  onPanTo: (position: { x: number; y: number }) => void
+}) {
   const statusById = useAgentStatus((s) => s.byId)
-  const { setCenter, getZoom } = useReactFlow()
   // React Flow's MiniMap only pans on drag (`pannable`) — a plain click is a no-op unless
   // wired up. `position` arrives already converted to flow coordinates.
+  //
+  // The pan is Canvas's (`panToPoint`), not a `setCenter` at `getZoom()` here: a double-click is
+  // this click FIRST and the node's double-click a moment later, so the "go to node" always starts
+  // while this pan is still in the air, and a zoom read off the live camera there is a mid-flight
+  // one (issue #1401; see lib/cameraFlight).
   const onMinimapClick = useCallback(
-    (_e: React.MouseEvent, position: { x: number; y: number }) => {
-      setCenter(position.x, position.y, { zoom: getZoom(), duration: 300 })
-    },
-    [setCenter, getZoom]
+    (_e: React.MouseEvent, position: { x: number; y: number }) => onPanTo(position),
+    [onPanTo]
   )
   // The MiniMap has no double-click prop; `detail === 2` is the second click of a
   // double-click. stopPropagation keeps the svg-level click handler above from
@@ -2087,6 +2097,13 @@ export function Canvas() {
     getNodes,
     getNodesBounds
   } = useReactFlow()
+  // Camera travel ("go to node", breadcrumb steps, the minimap click) flies through this, and a
+  // travel that keeps the zoom asks IT which zoom that is: mid-flight the live `getZoom()` is a
+  // pulled-out value nobody chose (issue #1401; see lib/cameraFlight). `onMove` feeds it.
+  const cameraFlight = useMemo(
+    () => createCameraFlight({ getZoom, setViewport }),
+    [getZoom, setViewport]
+  )
 
   // `--nt-zoom` on React Flow's root: the resize grab zones size themselves in screen px with it.
   const rfStore = useStoreApi()
@@ -9898,12 +9915,21 @@ export function Canvas() {
       if (!rect || !wrap) return
       const box = wrap.getBoundingClientRect()
       // `focusZoomToNode` off: keep the zoom the user settled on and only pan — the node still
-      // lands in the middle, only the rescale is dropped.
-      const keepZoom = useSettings.getState().settings.focusZoomToNode ? undefined : getZoom()
-      const viewport = viewportForNodeFocus(node, rect, box, keepZoom)
-      if (viewport) void setViewport(viewport, { duration: 300 })
+      // lands in the middle, only the rescale is dropped. WHICH zoom that is, is the flight's to
+      // say (`cameraFlight.restingZoom()` inside `flyToNodeFocus`), never `getZoom()`: a second
+      // travel started while the first is still in the air would keep its mid-flight zoom-out.
+      flyToNodeFocus(cameraFlight, node, rect, box, useSettings.getState().settings.focusZoomToNode)
     },
-    [setViewport, getInternalNode, getZoom]
+    [cameraFlight, getInternalNode]
+  )
+
+  /** The minimap click: pan to a point, zoom kept. Same flight, same rule as `frameNode`. */
+  const panToPoint = useCallback(
+    (point: { x: number; y: number }) => {
+      const { width, height } = rfStore.getState()
+      flyToPoint(cameraFlight, point, width, height)
+    },
+    [cameraFlight, rfStore]
   )
 
   const goToNode = useCallback(
@@ -11286,6 +11312,9 @@ export function Canvas() {
         .settings.codexAccounts.filter(
           (a) => !a.pending && (codexHostKey ? a.host === codexHostKey : !a.host)
         )
+      // This menu is already built when the answer lands, so a login that changed while the window
+      // kept focus shows in the next one.
+      if (codexAccountsHere.length > 0) refreshSystemCodexFor(codexHostKey, connectedProjectIdForHost)
       const codexSystemLabel = systemAccountDisplayOn(
         codexHostKey,
         { email: useSystemCodexAccount.getState().email },
@@ -11827,6 +11856,9 @@ export function Canvas() {
   const gestureSettleRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const onMove = useCallback(
     (_e: unknown, vp: Viewport) => {
+      // FIRST, and for every move: this is how a camera flight learns that something else (a
+      // wheel, a pinch, another command) took the camera, and stops answering for its zoom.
+      cameraFlight.noteMove()
       viewportRef.current = vp
       markDirty()
       // SYNCHRONOUS, and deliberately OUTSIDE the coalescing rAF below. React Flow applies the
@@ -11865,7 +11897,7 @@ export function Canvas() {
         })
       }
     },
-    [markDirty]
+    [markDirty, cameraFlight]
   )
 
   // Focus a node by id (notification click): select + center it; if it lives in another
@@ -20046,7 +20078,7 @@ export function Canvas() {
               useReactFlow, which throw outside the provider — and cursors are flow coordinates. */}
           <PresenceLayer />
           <MinimapDock>
-            <StatusAwareMiniMap onNodeDoubleClick={goToNode} />
+            <StatusAwareMiniMap onNodeDoubleClick={goToNode} onPanTo={panToPoint} />
           </MinimapDock>
         </ReactFlow>
         </OwningProjectContext.Provider>
