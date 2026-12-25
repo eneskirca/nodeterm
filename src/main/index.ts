@@ -5262,6 +5262,7 @@ app.whenReady().then(async () => {
   // (core/remote-ssh/native/agent-add.ts). Read at each unlock, so a toggle applies to the next one.
   setNativeWindowsAgentOptIn(() => settingsStore.get().windowsSshAgentAddKeys === true)
   sshProjectManager = initSshProject(
+    workspaceStore,
     (projectId) => {
       // On (re)connect, reconcile the server's .nodeterm/project.json with our offline cache by rev.
       // A non-null result means the remote won → adopt it in the renderer (Task 7's listener does the
@@ -5351,14 +5352,6 @@ app.whenReady().then(async () => {
     }
   )
   settingsStore.onChange(() => sshProjectManager?.onIntegrationConsentChanged())
-  // "Which host is this SSH project on?" while it has no master: `killSessions` records a kill it
-  // could not send as a debt keyed by host (issue #1420), and for a project that was never
-  // connected in this run the persisted endpoint is the only place that host is named. Same source
-  // `setRemoteNodeOwner` reads above, so the two debt paths key one host the same way.
-  sshProjectManager.setScopeHostKey((scopeId) => {
-    const server = workspaceStore.projectTargetInfo(scopeId)?.ssh?.server
-    return server ? sshHostKey(server) : undefined
-  })
   // Pre-warm the ControlMasters of OPEN SSH projects, in the background, one host at a time.
   //
   // Without this the master for a project is dialed only when the user first switches to it, so the

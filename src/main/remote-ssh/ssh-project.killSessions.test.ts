@@ -18,7 +18,13 @@ import { remoteTmuxPathPrologue } from '../../shared/ssh'
 import { SESSION_SOCKET_REF, sessionSocketProbe } from '../../core/remote-ssh/control-master'
 import { initPlatform, resetPlatformForTests } from '../../core/platform'
 import { fakePlatform } from '../../core/platform-fake'
-import { pendingRemoteKillsFor, readPendingRemoteKills } from '../../core/pending-remote-kills'
+import {
+  claimPendingRemoteKill,
+  drainPendingRemoteKills,
+  pendingRemoteKillsFor,
+  readPendingRemoteKills,
+  recordPendingRemoteKill
+} from '../../core/pending-remote-kills'
 
 /** The PATH-append prologue every remote tmux line now starts with (issue #449). */
 const TP = remoteTmuxPathPrologue()
@@ -208,5 +214,216 @@ describe('SshProjectManager.killSessions: a kill that could not be delivered is 
     const { mgr } = manager(() => 0, false)
     await expect(mgr.killSessions('never-seen', ['abc'])).resolves.toBeUndefined()
     expect(await readPendingRemoteKills()).toEqual([])
+  })
+})
+
+// Issue #1420, review of PR #1520. A respawn settles its own name before it starts, but that only
+// protects it from debts that are ALREADY on file. `killSessions` used to write the debt after its
+// kill went unanswered, up to a command timeout later, so a node reopened in between had nothing to
+// settle, and the late record then ended its new session at the next connect. The request is now
+// reserved and written down BEFORE the kill goes out, and nothing is written after it.
+describe('SshProjectManager.killSessions against a respawn of the same name', () => {
+  const HOST = 'deploy@h.example.com'
+  const owedNames = async (): Promise<string[]> =>
+    (await pendingRemoteKillsFor(HOST)).map((e) => e.session)
+
+  /** A connected manager whose commands hang until the test answers them. */
+  function hangingManager(): {
+    mgr: SshProjectManager
+    commands: string[]
+    sent: (n: number) => Promise<void>
+    answer: (code: number) => void
+  } {
+    const commands: string[] = []
+    const pending: Array<(r: { code: number; stdout: string }) => void> = []
+    const mgr = new SshProjectManager({
+      run: (args: string[]) => {
+        commands.push(args.at(-1) ?? '')
+        return new Promise((resolve) => pending.push(resolve))
+      }
+    } as never)
+    ;(mgr as unknown as { conns: Map<string, unknown> }).conns.set('p1', {
+      conn,
+      controlPath: '/s.sock',
+      master: { kill: () => undefined }
+    })
+    return {
+      mgr,
+      commands,
+      sent: (n) => vi.waitFor(() => expect(commands.length).toBeGreaterThanOrEqual(n)),
+      answer: (code) => pending.splice(0).forEach((resolve) => resolve({ code, stdout: '' }))
+    }
+  }
+  const settle = (mgr: SshProjectManager): Promise<void> =>
+    (mgr as unknown as { settleOwedKills: (id: string) => Promise<void> }).settleOwedKills('p1')
+
+  it('a kill that times out AFTER the respawn settled its name leaves no debt behind', async () => {
+    const { mgr, commands, sent, answer } = hangingManager()
+    const kill = mgr.killSessions('p1', ['a'])
+    await sent(1)
+    // The node's own delete gave up first and recorded; the reopened node now settles its name.
+    await recordPendingRemoteKill({ hostKey: HOST, session: 'nt-a', reason: 'delivery-failed' })
+    const claim = claimPendingRemoteKill(HOST, 'nt-a', async () => false)
+    // Give a claim that does NOT wait for the kill every chance to finish first.
+    await new Promise((r) => setTimeout(r, 50))
+    answer(124)
+
+    await kill
+    expect(await claim).toBe('voided')
+    expect(await owedNames()).toEqual([])
+    commands.length = 0
+    await settle(mgr)
+    expect(commands).toEqual([]) // the respawned session is not ended by the next connect
+  })
+
+  it('a respawn that arrives while the kill is on the wire waits for its answer', async () => {
+    const { mgr, sent, answer } = hangingManager()
+    const kill = mgr.killSessions('p1', ['a'])
+    await sent(1)
+    let claimed: string | undefined
+    const own = vi.fn(async () => true)
+    const claim = claimPendingRemoteKill(HOST, 'nt-a', own).then((r) => (claimed = r))
+    await new Promise((r) => setTimeout(r, 50))
+    expect(claimed).toBeUndefined() // starting now would put the new session under that kill
+
+    answer(0)
+    await Promise.all([kill, claim])
+    expect(claimed).toBe('paid')
+    expect(own).not.toHaveBeenCalled()
+    expect(await owedNames()).toEqual([])
+  })
+
+  it('a respawn in the same tick, before anything was sent, waits too', async () => {
+    const { mgr, sent, answer } = hangingManager()
+    const kill = mgr.killSessions('p1', ['a', 'b'])
+    let claimed: string | undefined
+    const claim = claimPendingRemoteKill(HOST, 'nt-b', async () => true).then((r) => (claimed = r))
+    await sent(2)
+    await new Promise((r) => setTimeout(r, 20))
+    expect(claimed).toBeUndefined()
+    answer(1)
+    await Promise.all([kill, claim])
+    expect(claimed).toBe('paid')
+  })
+
+  it('a respawn after the kill was answered learns the session is gone', async () => {
+    // Its cached session list may still show the name; `paid` is what drops that cache.
+    const { mgr, sent, answer } = hangingManager()
+    const kill = mgr.killSessions('p1', ['a'])
+    await sent(1)
+    answer(0)
+    await kill
+    expect(await claimPendingRemoteKill(HOST, 'nt-a', async () => true)).toBe('paid')
+  })
+
+  it('a respawn after the kill went unanswered settles the debt it left', async () => {
+    const { mgr, sent, answer } = hangingManager()
+    const kill = mgr.killSessions('p1', ['a'])
+    await sent(1)
+    answer(255)
+    await kill
+    expect(await owedNames()).toEqual(['nt-a'])
+    expect(await claimPendingRemoteKill(HOST, 'nt-a', async () => true)).toBe('paid')
+    expect(await owedNames()).toEqual([])
+  })
+
+  it('the request is on file before the kill is sent, so quitting in between loses nothing', async () => {
+    const { mgr, sent, answer } = hangingManager()
+    const kill = mgr.killSessions('p1', ['a'])
+    await sent(1)
+    // What the next run of the app would read.
+    const onDisk = JSON.parse(await fs.readFile(path.join(dataDir, 'pending-remote-kills.json'), 'utf8'))
+    expect(onDisk).toMatchObject([{ hostKey: HOST, session: 'nt-a', projectId: 'p1' }])
+    answer(0)
+    await kill
+    expect(await owedNames()).toEqual([])
+  })
+
+  it('without a master every name is on file before a respawn in the same tick can look', async () => {
+    const mgr = new SshProjectManager({ run: async () => ({ code: 0, stdout: '' }) } as never)
+    mgr.setScopeHostKey(() => HOST)
+    const kill = mgr.killSessions('p1', ['a', 'b', 'c'])
+    const claim = claimPendingRemoteKill(HOST, 'nt-c', async () => true)
+    expect(await claim).toBe('paid')
+    await kill
+    expect(await owedNames()).toEqual(['nt-a', 'nt-b'])
+  })
+
+  it('a request made while a drain is paying the name still sends its own kill, after it', async () => {
+    // The panel's kill covers both sockets and a payment only one, so joining would drop a half.
+    const { mgr, commands, sent, answer } = hangingManager()
+    await recordPendingRemoteKill({ hostKey: HOST, session: 'nt-a', reason: 'not-connected' })
+    let pay!: (ok: boolean) => void
+    const paying = vi.fn(() => new Promise<boolean>((r) => (pay = r)))
+    const drain = drainPendingRemoteKills(HOST, paying)
+    await vi.waitFor(() => expect(paying).toHaveBeenCalled())
+
+    const kill = mgr.killSessions('p1', ['a'], { everySocket: true })
+    // A respawn that arrives now waits for BOTH.
+    let claimed: string | undefined
+    const claim = claimPendingRemoteKill(HOST, 'nt-a', async () => true).then((r) => (claimed = r))
+    await new Promise((r) => setTimeout(r, 20))
+    expect(commands).toEqual([])
+    pay(true)
+    await sent(2)
+    await new Promise((r) => setTimeout(r, 20))
+    expect(claimed).toBeUndefined()
+    answer(1)
+    await Promise.all([drain, kill, claim])
+    expect(claimed).toBe('paid')
+    expect(await owedNames()).toEqual([])
+  })
+})
+
+// Removing an account restarts OTHER projects' sessions under a different login: their nodes stay,
+// and may be live in this process, where the next open JOINS the session instead of respawning it.
+// A join settles nothing, so a debt from here would end work in progress at some later connect. It
+// is a recycle, and a recycle never owes (the rule `PtyManager.endRemoteSession` already follows).
+describe('SshProjectManager.killSessions({ recordUndelivered: false })', () => {
+  const HOST = 'deploy@h.example.com'
+
+  it('a kill the host did not answer is not owed', async () => {
+    const runs: string[] = []
+    const mgr = new SshProjectManager({
+      run: async (args: string[]) => {
+        runs.push(args.at(-1) ?? '')
+        return { code: 124, stdout: '' }
+      }
+    } as never)
+    ;(mgr as unknown as { conns: Map<string, unknown> }).conns.set('p1', {
+      conn,
+      controlPath: '/s.sock',
+      master: { kill: () => undefined }
+    })
+    await mgr.killSessions('p1', ['abc'], { recordUndelivered: false })
+    expect(runs).toHaveLength(1)
+    expect(await readPendingRemoteKills()).toEqual([])
+  })
+
+  it('nor is one that had no master to go over', async () => {
+    const mgr = new SshProjectManager({ run: async () => ({ code: 0, stdout: '' }) } as never)
+    mgr.setScopeHostKey(() => HOST)
+    await mgr.killSessions('p1', ['abc'], { recordUndelivered: false })
+    expect(await readPendingRemoteKills()).toEqual([])
+  })
+
+  it('a respawn still waits for it', async () => {
+    let answer!: (r: { code: number; stdout: string }) => void
+    const run = vi.fn(() => new Promise<{ code: number; stdout: string }>((r) => (answer = r)))
+    const mgr = new SshProjectManager({ run } as never)
+    ;(mgr as unknown as { conns: Map<string, unknown> }).conns.set('p1', {
+      conn,
+      controlPath: '/s.sock',
+      master: { kill: () => undefined }
+    })
+    const kill = mgr.killSessions('p1', ['abc'], { recordUndelivered: false })
+    await vi.waitFor(() => expect(run).toHaveBeenCalled())
+    let claimed: string | undefined
+    const claim = claimPendingRemoteKill(HOST, 'nt-abc', async () => true).then((r) => (claimed = r))
+    await new Promise((r) => setTimeout(r, 30))
+    expect(claimed).toBeUndefined()
+    answer({ code: 0, stdout: '' })
+    await Promise.all([kill, claim])
+    expect(claimed).toBe('paid')
   })
 })

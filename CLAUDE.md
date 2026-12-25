@@ -1101,11 +1101,16 @@ Lifecycle, by intent:
   (`settleOwedKillBeforeSpawn` → `claimPendingRemoteKill`): old session ended, then the freshness
   read (cache invalidated, so the node cold-starts), then the new one; no answer from the host
   VOIDS the entry. Drain and spawn share one in-flight payment per `(host, name)`, and an owed
-  name is refused both EARLY joins (`remoteSessionConfirmed`, the relay's `still-connecting`).
+  name is refused both EARLY joins (`remoteSessionConfirmed`, the relay's `still-connecting`). The
+  phone's attach never passes through `spawnNew`: `prepareRelayAttach` settles on its own.
+  **A debt is written BEFORE its kill is sent, never after** (`requestRemoteKill`): a late write
+  lands after a respawn already settled the name, and ends that new session at a later connect.
+  (The node delete still writes late; every spawn waits on `ending` first.) A caller whose nodes
+  stay and may be live here passes `recordUndelivered: false`; a JOIN settles nothing.
   **`SshProjectManager.killSessions` owes too** — it used to `return` with no master and discard
   every exit status, so close-and-end, a project delete and the panel's kill read as done. The
   host is the one the scope was last dialed at (`dialedHosts`) or the persisted endpoint
-  (`setScopeHostKey`); an unknown host records nothing rather than guess. It dials nothing itself.
+  (`initSshProject`'s `savedProjects`); an unknown host records nothing rather than guess. It dials nothing itself.
   **The manager's runner never invents an exit status** (`sshRunExitCode`): a child killed on
   timeout has `code: null`, the old `?? 1` made that tmux's "can't find session", and
   `settleOwedKills` then deleted every debt it drained over a hung link.

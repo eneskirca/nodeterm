@@ -795,7 +795,11 @@ export function AccountsSection({ isActive }: { isActive: boolean }): React.JSX.
     const otherIds = others.ready.map((o) => o.nodeId)
     if (otherIds.length) {
       if (projectId) {
-        await window.nodeTerminal.sshProject.killSessions(projectId, otherIds).catch(() => {})
+        // A restart, not an end: these nodes stay, so an unanswered kill must not be owed. It would
+        // land at some later connect, on a session somebody may be working in by then.
+        await window.nodeTerminal.sshProject
+          .killSessions(projectId, otherIds, { recordUndelivered: false })
+          .catch(() => {})
       } else {
         for (const id of otherIds) transport.recycle(id)
         // Fire-and-forget kills: let the old CLIs go before the dir is deleted, or one still alive

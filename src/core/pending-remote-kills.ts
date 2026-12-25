@@ -23,8 +23,9 @@ import type { RemoteEndDeferReason } from './remote-end'
  * one tmux server, so a host reached again through ANY of them can settle every session owed on
  * it. `projectId` rides along as provenance only.
  *
- * Two writers, one store: a node delete (`PtyManager.endRemoteSession`) and the by-name kill
- * (`SshProjectManager.killSessions` — project delete, "close and end its sessions", the
+ * Two writers, one store: a node delete (`PtyManager.endRemoteSession`, whose late write is safe
+ * because every spawn of the name waits for the delete to finish) and the by-name kill
+ * (`SshProjectManager.killSessions`, through `requestRemoteKill` — project delete, "close and end its sessions", the
  * session-memory panel). The second one means a debt can name a session whose NODE STILL EXISTS,
  * which is why a spawn settles its own name before it starts (`claimPendingRemoteKill`).
  *
@@ -147,8 +148,9 @@ export function settlePendingRemoteKills(hostKey: string, sessions: string[]): P
 
 /**
  * Payments on the wire, by host + session. In memory on purpose: it orders work inside ONE process
- * (the connect-time drain against a spawn of the same name), and a payment does not survive the
- * process that started it.
+ * (a drain or a fresh end request against a spawn of the same name), and a payment does not survive
+ * the process that started it. Holds the LAST one per name: a request made while another payment
+ * runs is chained behind it (`requestRemoteKill`).
  */
 const paying = new Map<string, Promise<boolean>>()
 const payKey = (hostKey: string, session: string): string => `${hostKey}\n${session}`
@@ -186,23 +188,65 @@ function payOne(
   const key = payKey(hostKey, session)
   const current = paying.get(key)
   if (current) return current
-  const run = (async (): Promise<boolean> => {
-    try {
-      if (!(await pendingRemoteKillsFor(hostKey)).some((e) => e.session === session)) return false
-      if (!(await kill(session))) return false
-      recentlyPaid.set(key, Date.now())
-      await settlePendingRemoteKills(hostKey, [session])
-      return true
-    } catch {
-      return false /* still owed — leave the entry alone */
-    }
-  })()
+  return occupy(key, async () => {
+    if (!(await pendingRemoteKillsFor(hostKey)).some((e) => e.session === session)) return false
+    return killAndSettle(hostKey, session, kill)
+  })
+}
+
+/** Send one kill; on proof, forget the debt. On silence, touch nothing. */
+async function killAndSettle(
+  hostKey: string,
+  session: string,
+  kill: (session: string) => Promise<boolean>
+): Promise<boolean> {
+  if (!(await kill(session))) return false
+  recentlyPaid.set(payKey(hostKey, session), Date.now())
+  await settlePendingRemoteKills(hostKey, [session])
+  return true
+}
+
+/** Hold `key` in `paying` for as long as `work` runs. Synchronous up to the reservation, so a spawn
+ *  asking in the same tick already sees it. Never rejects: a throw is "still owed". */
+function occupy(key: string, work: () => Promise<boolean>): Promise<boolean> {
+  const run = work().catch(() => false)
   paying.set(key, run)
-  const clear = (): void => {
+  void run.then(() => {
     if (paying.get(key) === run) paying.delete(key)
-  }
-  void run.then(clear, clear)
+  })
   return run
+}
+
+/**
+ * End `session` on `hostKey` now, owing it if the host does not answer. Resolves whether the host
+ * ANSWERED (killed, or already gone). For a caller that has a connection to send over.
+ *
+ * The debt is written BEFORE the kill goes out and never after it (issue #1420). Written after a
+ * failed kill, it arrives up to a command timeout later, and a node respawned in between has
+ * already settled its name: the late entry then ends that node's new session at some later connect.
+ * Written first, a silent host simply leaves it where it is, a respawn that dropped it meanwhile
+ * is not overruled, and quitting mid-kill loses nothing.
+ *
+ * The name is reserved in `paying` from the first instant, so a respawn waits for this kill instead
+ * of starting under it. A payment already running is waited for, not joined: this request may be
+ * broader (the panel's covers both sockets) or newer than the one on the wire.
+ *
+ * `debt: null` is for a kill that must not be owed (a recycle: the node stays, and may be joined
+ * live, where nothing settles a debt). It is still reserved, so the ordering holds.
+ */
+export function requestRemoteKill(
+  hostKey: string,
+  session: string,
+  debt: Pick<PendingRemoteKill, 'reason' | 'projectId'> | null,
+  kill: (session: string) => Promise<boolean>
+): Promise<boolean> {
+  const key = payKey(hostKey, session)
+  const before = paying.get(key)
+  return occupy(key, async () => {
+    await before
+    if (debt) await recordPendingRemoteKill({ hostKey, session, ...debt })
+    return killAndSettle(hostKey, session, kill)
+  })
 }
 
 /**
@@ -260,8 +304,12 @@ export async function remoteKillOwed(hostKey: string, session: string): Promise<
  *   one that finished a moment ago. The caller is about to create a fresh one, and its cached view
  *   of the host is stale.
  * - `voided`: the host gave no answer. The request is DROPPED rather than kept: a debt that
- *   outlives the respawn is the one outcome this function exists to rule out.
+ *   outlives the respawn is the one outcome this function exists to rule out. Logged, because the
+ *   old session may still be running and nothing else will say so.
  * - `none`: nothing was owed. The only case that costs no ssh round trip, and the ordinary one.
+ *
+ * A kill already on the wire (a drain's, or a `requestRemoteKill`) is waited for to its end, however
+ * long ITS timeout is: starting while it may still land would put the new session under it.
  *
  * Never throws; a failed bookkeeping read must not fail a spawn.
  */
@@ -274,11 +322,17 @@ export async function claimPendingRemoteKill(
     const key = payKey(hostKey, session)
     // Nothing owed now — but a drain may have paid this name a moment ago (see `recentlyPaid`).
     if (!(await remoteKillOwed(hostKey, session))) return takeRecentlyPaid(key) ? 'paid' : 'none'
-    const gone = await payOne(hostKey, session, kill)
+    let gone = await payOne(hostKey, session, kill)
+    // A request that queued up behind that payment is on the wire now; it must land first too.
+    for (let next = paying.get(key); next; next = paying.get(key)) gone = await next
     // Unconditional: `payOne` forgets the entry only on proof, and the spawn must not leave one.
     await settlePendingRemoteKills(hostKey, [session])
     takeRecentlyPaid(key)
-    return gone ? 'paid' : 'voided'
+    if (gone) return 'paid'
+    console.warn(
+      `[pty] the end request owed for ${session} on ${hostKey} was dropped: the host did not answer and the node is starting again, so it may attach to the old session`
+    )
+    return 'voided'
   } catch {
     return 'none'
   }

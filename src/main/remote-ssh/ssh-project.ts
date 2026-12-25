@@ -32,7 +32,8 @@ import { candidateName, localChildName, safeDownloadBasename } from '../../core/
 import { removeAtomic, renameAtomic } from '../../core/fs-atomic'
 import { findExecutableSync, shellPathNow } from '../../core/exec-path'
 import { isSafeRemoteHome } from '../../core/remote-safety'
-import { drainPendingRemoteKills, recordPendingRemoteKill } from '../../core/pending-remote-kills'
+import { SSH_RUN_NO_EXIT_STATUS, sshRunExitCode } from './ssh-run-exit'
+import { drainPendingRemoteKills, recordPendingRemoteKill, requestRemoteKill } from '../../core/pending-remote-kills'
 import { mediaCachePruneList, remoteMediaCacheName } from '../../core/remote-ssh/media-cache'
 import { allowMediaPath } from '../media-protocol'
 import { remoteAccountConfigDir, isSupportedClaudeVersion } from '../../core/claude-accounts-core'
@@ -92,29 +93,6 @@ import {
   remoteCodexHome,
   remoteCodexSocket
 } from '../../core/codex-accounts-core'
-
-/**
- * What `Runners.run` reports for a child that produced NO exit status of its own: killed by its
- * timeout or a signal, or never started. Deliberately not 0 and not 1 — see `sshRunExitCode`.
- * (124 is what `timeout(1)` exits with.)
- */
-export const SSH_RUN_NO_EXIT_STATUS = 124
-
-/**
- * The exit code of a one-shot ssh child, from the error `execFile` hands its callback.
- *
- * Only a real exit status is passed through. This used to be `err.code ?? 1`, and node reports a
- * child it killed on timeout with `code: null` — so a command that never answered came back as
- * exit **1**, which is tmux's own "can't find session". The kill-debt payment
- * (`settleOwedKills`) believes exactly 0 and 1, so one drain over a hung link read every owed
- * session as already gone and deleted the debts while the sessions kept running (issue #1420).
- * A failed read is never evidence of absence, and a timeout is the purest failed read there is.
- */
-export function sshRunExitCode(err: unknown): number {
-  if (!err) return 0
-  const code = (err as { code?: unknown }).code
-  return typeof code === 'number' ? code : SSH_RUN_NO_EXIT_STATUS
-}
 
 interface Runners {
   userDataDir: string
@@ -1593,17 +1571,23 @@ export class SshProjectManager {
    * host's `node-terminal` (shared with a nodeterm running ON that host — a shared session is the
    * same node of the same project, so ending it is right), and speculating at the legacy socket
    * would aim at what an older build left behind. See `KILL_TMUX_SOCKETS`.
+   *
+   * `recordUndelivered: false` is for a caller whose nodes STAY and may be live here (an account
+   * removal): it is a recycle, and a recycle never owes. The next open of such a node can JOIN the
+   * session this process still holds, and a join settles nothing.
    */
   async killSessions(
     projectId: string,
     nodeIds: string[],
-    opts?: { everySocket?: boolean }
+    opts?: { everySocket?: boolean; recordUndelivered?: boolean }
   ): Promise<void> {
+    // `false` only, not falsy: an absent flag on the wire must keep the debt.
+    const owe = opts?.recordUndelivered !== false
     const c = this.conns.get(projectId)
     if (!c) {
       // No master ⇒ nothing to send over, and dialing a fresh connection per id is not this
       // call's to decide. But the request was made, so it is OWED (see `oweKills`), never dropped.
-      await this.oweKills(projectId, this.hostKeyOf(projectId), nodeIds.map(sessionName), 'not-connected')
+      if (owe) await this.oweKills(projectId, this.hostKeyOf(projectId), nodeIds.map(sessionName))
       return
     }
     // `=== true`, not truthy: this value arrives from a renderer over IPC / the ws bridge.
@@ -1615,18 +1599,27 @@ export class SshProjectManager {
         ({ code }) => code === 0 || code === 1,
         () => false
       )
-    const unanswered: string[] = []
-    await Promise.all(
-      nodeIds.map(async (id) => {
-        const session = sessionName(id)
-        const runs = everySocket
-          ? remoteTmuxKillEverySocketArgs(c.conn, c.controlPath, session)
-          : [remoteTmuxKillArgs(c.conn, c.controlPath, session)]
-        // Every socket is still attempted; the NAME is owed if any one of them did not answer.
-        if (!(await Promise.all(runs.map(answered))).every(Boolean)) unanswered.push(session)
-      })
+    const hostKey = sshHostKey(c.conn)
+    // Recorded before it is sent and never after, and ordered against a respawn of the same name:
+    // see `requestRemoteKill`. Every name is reserved in this tick, before the first await.
+    const debt = owe ? { reason: 'delivery-failed' as const, projectId } : null
+    const delivered = await Promise.all(
+      nodeIds.map((id) =>
+        requestRemoteKill(hostKey, sessionName(id), debt, async (session) => {
+          const runs = everySocket
+            ? remoteTmuxKillEverySocketArgs(c.conn, c.controlPath, session)
+            : [remoteTmuxKillArgs(c.conn, c.controlPath, session)]
+          // Every socket is still attempted; the NAME is owed if any one of them did not answer.
+          return (await Promise.all(runs.map(answered))).every(Boolean)
+        })
+      )
     )
-    await this.oweKills(projectId, sshHostKey(c.conn), unanswered, 'delivery-failed')
+    const lost = delivered.filter((ok) => !ok).length
+    if (lost)
+      console.warn(
+        `[ssh-project] ${lost} remote session kill(s) on ${hostKey} got no answer` +
+          (owe ? '; owed until that host reconnects or the node starts again' : '')
+      )
   }
 
   /**
@@ -1641,15 +1634,15 @@ export class SshProjectManager {
   private dialedHosts = new Map<string, string>()
   private scopeHostKey: ((scopeId: string) => string | undefined) | null = null
 
-  /** Wire the persisted "which host is this SSH project on?" answer (the shell owns the workspace
-   *  index; this module does not). Same late-binding shape as `PtyManager.setRemoteNodeOwner`. */
+  /** Wire the persisted "which host is this SSH project on?" answer (`initSshProject` does, from the
+   *  shell's workspace index). Same late-binding shape as `PtyManager.setRemoteNodeOwner`. */
   setScopeHostKey(resolve: ((scopeId: string) => string | undefined) | null): void {
     this.scopeHostKey = resolve
   }
 
   /**
-   * Write down the kills `killSessions` could not deliver, so the next connect to that host pays
-   * them (`settleOwedKills`) — issue #1420.
+   * Write down the kills `killSessions` has no master to send over, so the next connect to that
+   * host pays them (`settleOwedKills`) — issue #1420.
    *
    * It used to `return` with no master and to throw every exit status away with one, which made
    * "close project and end its sessions", a project delete and the session-memory panel's kill all
@@ -1665,8 +1658,7 @@ export class SshProjectManager {
   private async oweKills(
     scopeId: string,
     hostKey: string | undefined,
-    sessions: string[],
-    reason: 'not-connected' | 'delivery-failed'
+    sessions: string[]
   ): Promise<void> {
     if (!sessions.length) return
     if (!hostKey) {
@@ -1676,11 +1668,14 @@ export class SshProjectManager {
       )
       return
     }
-    for (const session of sessions) {
-      await recordPendingRemoteKill({ hostKey, session, reason, projectId: scopeId })
-    }
+    // All queued in this tick, so a respawn that asks next finds every name on file.
+    await Promise.all(
+      sessions.map((session) =>
+        recordPendingRemoteKill({ hostKey, session, reason: 'not-connected', projectId: scopeId })
+      )
+    )
     console.warn(
-      `[ssh-project] ${sessions.length} remote session kill(s) on ${hostKey} were not delivered (${reason}); owed until that host reconnects`
+      `[ssh-project] ${sessions.length} remote session kill(s) on ${hostKey} were not sent (not connected); owed until that host reconnects`
     )
   }
 
@@ -2991,6 +2986,14 @@ export function onSshProjectStatus(listener: (e: SshProjectStatusEvent) => void)
 }
 
 export function initSshProject(
+  /** This machine's own project index. "Which host is this SSH project on?" while it has no master:
+   *  `killSessions` keys a kill it could not send by host (issue #1420), and for a project never
+   *  connected in this run the saved endpoint is the only place that host is named. Required and
+   *  first, so a caller cannot forget it. Same source as `PtyManager.setRemoteNodeOwner`, so both
+   *  debt paths key one host the same way. */
+  savedProjects: {
+    projectTargetInfo(projectId: string): { ssh?: { server: { host: string; user: string } } } | null
+  },
   onConnected?: (projectId: string) => void,
   askpassScriptPath?: string,
   /** Passed straight through to the manager's `onTunnelVerified` (see Runners). It lives on the
@@ -3228,9 +3231,13 @@ export function initSshProject(
   ipcMain.handle(IPC.sshDisconnectProject, (_e, projectId: string) =>
     mgr.disconnect(projectId, { final: true })
   )
+  mgr.setScopeHostKey((scopeId) => {
+    const server = savedProjects.projectTargetInfo(scopeId)?.ssh?.server
+    return server ? sshHostKey(server) : undefined
+  })
   ipcMain.handle(
     IPC.sshKillSessions,
-    (_e, projectId: string, nodeIds: string[], opts?: { everySocket?: boolean }) =>
+    (_e, projectId: string, nodeIds: string[], opts?: { everySocket?: boolean; recordUndelivered?: boolean }) =>
       mgr.killSessions(projectId, nodeIds, opts)
   )
   ipcMain.handle(IPC.sshListDir, (_e, projectId: string, dir: string) => mgr.listDir(projectId, dir))

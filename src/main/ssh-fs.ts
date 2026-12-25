@@ -3,6 +3,7 @@
 // Paths are quoteRemotePath'd (a leading `~`/`~/` stays UNQUOTED so the remote shell tilde-expands
 // it — SSH projects default to a home-relative remoteCwd); write content goes on stdin (never
 // interpolated). check-ignore entry NAMES are bare filenames, so they stay posixQuote'd.
+import { SSH_RUN_NO_EXIT_STATUS } from './remote-ssh/ssh-run-exit'
 import { childArgs } from '../core/remote-ssh/control-master'
 import { posixQuote, quoteRemotePath, type SshConnection } from '../shared/ssh'
 import {
@@ -162,7 +163,8 @@ export class SshFs {
 
   /**
    * Like readText, but keeps "the file is not there" distinguishable from "the read failed".
-   * ssh exits 255 on any connection/auth failure; a remote command's own non-zero status (cat on
+   * ssh exits 255 on any connection/auth failure, and a read that timed out has no exit status at
+   * all (`SSH_RUN_NO_EXIT_STATUS`); a remote command's own non-zero status (cat on
    * a missing/unreadable file) passes through as-is. Workspace reconciliation depends on this:
    * absent → push our cache up, error → do nothing (a failed read is never evidence of absence).
    */
@@ -173,7 +175,7 @@ export class SshFs {
     try {
       const { code, stdout } = await this.run(sshReadArgs(ref.conn, ref.controlPath, path))
       if (code === 0) return { status: 'ok', content: stdout }
-      return code === 255 ? { status: 'error' } : { status: 'absent' }
+      return code === 255 || code === SSH_RUN_NO_EXIT_STATUS ? { status: 'error' } : { status: 'absent' }
     } catch {
       return { status: 'error' }
     }

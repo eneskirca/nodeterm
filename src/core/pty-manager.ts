@@ -3989,6 +3989,9 @@ export class PtyManager {
     size: { cols: number; rows: number },
     hint: { projectId?: string; launch?: RelayLaunchRequest } = {}
   ): Promise<RelayAttachPrep> {
+    // An end of this node still on the wire: the same wait `create` does. A delete writes its debt
+    // only when its kill goes unanswered, so entering before that would dodge the settle below.
+    await this.ending.get(nodeId)?.promise.catch(() => undefined)
     const resolver = this.relayNodes
     const placements = resolver?.placements(nodeId) ?? []
     const live = this.liveSessionForPersistKey(nodeId)
@@ -4065,6 +4068,11 @@ export class PtyManager {
             message: `This computer is still connecting to ${plan.hostKey}. Try again in a moment. Nothing was started here.`
           }
         }
+      } else if (!live) {
+        // The phone's spawn never passes through `spawnNew`, so it settles its own name here, and
+        // before `sessionExists` answers: an ended session must read as fresh. A session this
+        // process already holds is only joined, never ended under whoever is in it.
+        await this.settleOwedKillBeforeSpawn(sshRemote, nodeId)
       }
       return {
         kind: 'ready',

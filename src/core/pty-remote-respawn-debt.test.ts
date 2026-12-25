@@ -167,8 +167,14 @@ describe('a remote spawn settles the kill owed for its own name first', () => {
     // kept here is exactly the kill that would end that work at the next reconnect.
     await owe()
     killFails = () => Object.assign(new Error('ssh: Control socket connect: No such file'), { code: 255 })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
     const res = await create()
+
+    // The old session may still be running, and nothing on screen says the request was dropped.
+    const dropped = warn.mock.calls.filter(([line]) => String(line).includes('was dropped'))
+    expect(dropped).toHaveLength(1)
+    expect(dropped[0][0]).toContain(SESSION)
 
     expect(res.unavailable).toBeUndefined()
     expect(events.at(-1)).toBe('spawn /usr/bin/ssh')

@@ -2864,11 +2864,13 @@ export interface SshProjectApi {
    *
    * Never silent (issue #1420): with no live master, or when the host gives no answer, the kill is
    * recorded and paid on that host's next connect. It resolves either way and opens no connection.
+   * `recordUndelivered: false` opts out, for a caller whose nodes stay and may be live here (an
+   * account removal): nothing settles a debt when such a node joins its running session.
    */
   killSessions(
     projectId: string,
     nodeIds: string[],
-    opts?: { everySocket?: boolean }
+    opts?: { everySocket?: boolean; recordUndelivered?: boolean }
   ): Promise<void>
   /** List remote sub-directories of `path` (default ~). */
   listDir(projectId: string, path: string): Promise<{ path: string; dirs: string[] }>

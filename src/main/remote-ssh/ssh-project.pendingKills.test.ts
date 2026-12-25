@@ -15,7 +15,8 @@ vi.mock('electron', () => ({
   ipcMain: { handle: () => undefined, on: () => undefined }
 }))
 
-import { SshProjectManager, sshRunExitCode } from './ssh-project'
+import { SshProjectManager } from './ssh-project'
+import { sshRunExitCode } from './ssh-run-exit'
 import { remoteTmuxPathPrologue } from '../../shared/ssh'
 import { SESSION_SOCKET_REF, sessionSocketProbe } from '../../core/remote-ssh/control-master'
 import { initPlatform, resetPlatformForTests } from '../../core/platform'
