@@ -15,6 +15,7 @@ import { WebviewLoadingBar } from './WebviewLoadingBar'
 import { useWebviewKeepAlive } from '../state/webviewKeepAlive'
 import { WebviewZoomControls } from '../components/WebviewZoomControls'
 import type { ZoomableWebview } from '@shared/webview-zoom'
+import { ContentGuardHost } from './useContentGuard'
 
 /**
  * A web view node. When `data.url` is set it loads that live URL; otherwise it serves the
@@ -224,7 +225,7 @@ export default function WebNode({ id, data, selected }: NodeProps<CanvasNode>) {
         </Tooltip>
       </div>
 
-      <div className="editor-node__body">
+      <ContentGuardHost className="editor-node__body">
         <div className="editor-node__image nodrag nowheel">
           {discarded || restoring ? (
             <DiscardedPlate restoring={restoring} />
@@ -247,7 +248,7 @@ export default function WebNode({ id, data, selected }: NodeProps<CanvasNode>) {
             <span className="editor-node__loading">{error || 'No source'}</span>
           )}
         </div>
-      </div>
+      </ContentGuardHost>
     </div>
     {/* Sibling of the root, not a child: under Liquid Glass the root has a backdrop-filter,
         which makes it the containing block for these absolute edges, so they were clipped and

@@ -4688,6 +4688,25 @@ body,
   cursor: grabbing;
 }
 
+/* The same guard over any other node content that takes the wheel (nodes/useContentGuard.tsx,
+   #1390). The host is a box around the content that is NOT `nowheel` itself. Isolated, so the
+   guard has to clear only the content's own layers (a chat panel, the highest, is 5). */
+.content-guard-host {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.content-guard-host,
+.editor-node__body {
+  isolation: isolate;
+}
+.content-guard-host > .term-hover-guard,
+.editor-node__body > .term-hover-guard {
+  z-index: 6;
+}
+
 .term-node.collapsed {
   border-bottom-width: 1px;
 }
