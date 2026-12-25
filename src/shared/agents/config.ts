@@ -608,6 +608,11 @@ export const MODEL_SWITCH_CAPABLE = [
 // model outside its own catalogue, so every place that hands out GATEWAY models asks
 // `hasGatewayModels`, not `canSwitchModel`.
 export const OWN_MODEL_CATALOGUE = ['grok', 'cursor', 'antigravity'] as const
+// Agents whose launches are known to REACH the model gateway, so its list says which `--model` ids
+// can work (the open-time check, renderer/lib/modelRefusal.ts). codex is deliberately absent:
+// measured on 0.163.0, it ignores OPENAI_BASE_URL (all `modelGatewayEnv` emits for it) and talks to
+// its own provider, signed in or not; only its `openai_base_url` config key moves it.
+export const GATEWAY_LIST_AUTHORITATIVE = ['claude', 'copilot'] as const
 // Agents whose own CLI already tells the user when it copies, so nodeterm must not say it again.
 // Claude Code captures the mouse itself and prints its own line — "copied N chars to tmux buffer ·
 // paste with prefix + ]" — which makes our copy pill a second message for one gesture. Membership
