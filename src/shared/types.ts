@@ -2094,7 +2094,8 @@ export interface Settings {
    *  the folder; see `Project.storeInAppData`). A folder that already has a project.json is adopted
    *  as it is, in its folder, whatever this says. Existing projects move from the tab menu. */
   newProjectStorage: import('./project-storage').NewProjectStorage
-  /** ms to dwell over a terminal before it takes pointer focus (pan-across guard). */
+  /** ms to dwell over a node's content before it takes the pointer: a pan that only crosses the node
+   *  keeps going until then (`useHoverDwell`; a terminal also takes the keyboard). */
   panHoverDelay: number
   /** Issue #757. Whether a terminal node's keyboard focus follows the POINTER (the long-standing
    *  behaviour and the default): a `panHoverDelay` dwell takes it and leaving the node gives it
@@ -2332,6 +2333,10 @@ export interface Settings {
   /** Custom display label for the SYSTEM Claude account (~/.claude) in pickers/settings.
    *  Empty = unset → fall back to the detected login email, else "System account". */
   systemAccountLabel: string
+  /** Custom display label for the SYSTEM Codex account (~/.codex) in pickers/settings — the
+   *  Codex twin of `systemAccountLabel`. Empty = unset → detected login email, else "System
+   *  account". */
+  systemCodexAccountLabel: string
   /** Agent ids hidden from the Add menus. */
   disabledAgents: AgentId[]
   /** Usage providers hidden from the pill + popover (Settings → Usage toggles). Hiding is a
@@ -2489,7 +2494,7 @@ export interface Settings {
    *  `auxiliaryTopLeftArea`), so the capsule has to assume one — this is the knob that makes it sit
    *  flush on YOUR Mac. Bigger = the capsule sits further left. */
   notchWidth: number
-  /** Which side of the primary display the capsule sits on. `center` (default) hugs the physical
+  /** Which side of its display the capsule sits on. `center` (default) hugs the physical
    *  notch; `left` / `right` draw a floating pill at that edge. Re-validated at use
    *  (`sanitizeNotchAlign`, shared/notch-hud.ts): an unknown string means `center`. */
   notchAlign: NotchAlign
@@ -2647,6 +2652,7 @@ export const DEFAULT_SETTINGS: Settings = {
   claudeAccounts: [],
   codexAccounts: [],
   systemAccountLabel: '',
+  systemCodexAccountLabel: '',
   // All three builtin agents (Claude/Codex/Gemini) show in the Add menus out of the box.
   // Existing users keep whatever they've saved (their persisted disabledAgents overrides this).
   disabledAgents: [],

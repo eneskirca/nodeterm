@@ -81,6 +81,7 @@ export default function BrowserNode({ id, data, selected }: NodeProps<CanvasNode
           nodeId={id}
           url={(data.url as string) ?? ''}
           partition={data.partition as string | undefined}
+          guardWheel
           onUrlChange={(u) =>
             ghost ? useWebviewKeepAlive.getState().updateGhostData(id, { url: u }) : updateNodeData(id, { url: u })
           }

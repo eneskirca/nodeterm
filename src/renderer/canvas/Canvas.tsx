@@ -984,7 +984,7 @@ import {
   isBusyState,
   registerActiveCanvasAccountMover
 } from '../lib/accountRemoval'
-import { refreshSystemCodexFor, useSystemCodexAccount } from '../state/systemCodexAccount'
+import { refreshSystemCodexFor, systemCodexDisplayFor } from '../state/systemCodexAccount'
 import { kanbanSessionsFrom, toKanbanSession } from './toKanbanSession'
 import { boardVerbReply } from '../lib/boardVerb'
 import type { TeamStation } from '../lib/teamProgress'
@@ -11322,11 +11322,7 @@ export function Canvas() {
       // This menu is already built when the answer lands, so a login that changed while the window
       // kept focus shows in the next one.
       if (codexAccountsHere.length > 0) refreshSystemCodexFor(codexHostKey, connectedProjectIdForHost)
-      const codexSystemLabel = systemAccountDisplayOn(
-        codexHostKey,
-        { email: useSystemCodexAccount.getState().email },
-        codexHostKey ? useSystemCodexAccount.getState().remoteEmails[codexHostKey] : undefined
-      )
+      const codexSystemLabel = systemCodexDisplayFor(codexHostKey)
       const itemForBuiltin = (aid: (typeof BUILTIN_AGENT_IDS)[number]): MenuItem => {
         // Claude gets an account picker submenu when ≥1 account exists. The System row is an
         // EXPLICIT pick (`null`), never "no pick": before that distinction, clicking the row

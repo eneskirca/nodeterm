@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_SETTINGS } from '@shared/types'
 import type { MenuItem } from '../components/ContextMenu'
 import { useAgentStatus } from '../state/agentStatus'
 import { useSettings } from '../state/settings'
+import { useSystemCodexAccount } from '../state/systemCodexAccount'
 import type { CanvasNode } from '../state/workspace'
 import {
   BOARD_NODE_ACTION_IDS,
@@ -489,5 +490,50 @@ describe('buildNodeActionItems — the system row of "Switch Codex account" foll
       expect(row(buildNodeActionItems(['r'], undefined, ctx), '✓ host@example.com')).toBeTruthy()
       expect(row(buildNodeActionItems(['l'], undefined, ctx), '✓ local@example.com')).toBeTruthy()
     })
+  })
+})
+
+describe('buildNodeActionItems — the Codex system account row', () => {
+  const ssh = { server: 1, host: 'box', user: 'dev' }
+  const nodes = [term('l', { agentId: 'codex' }), term('r', { agentId: 'codex', ssh })]
+  const setup = (systemCodexAccountLabel: string, email: string | null, hostEmail?: string): void => {
+    // Building the menu asks for the login again; a failed read (null) keeps what is set here.
+    window.nodeTerminal = {
+      codexAccounts: { systemIdentity: async () => null }
+    } as unknown as typeof window.nodeTerminal
+    useSystemCodexAccount.setState({ email, remoteEmails: hostEmail ? { 'dev@box': hostEmail } : {} })
+    useSettings.setState({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        systemCodexAccountLabel,
+        codexAccounts: [
+          { id: 'c1', label: 'Local' },
+          { id: 'c2', label: 'Host', host: 'dev@box' }
+        ]
+      }
+    })
+  }
+  /** The node has no managed account, so the system row is the submenu's first and ticked one. */
+  const systemRow = (id: string): string => {
+    const sub = row(buildNodeActionItems([id], undefined, fakeCtx(nodes)), 'Switch Codex account')
+    if (sub?.type !== 'submenu') throw new Error('no Switch Codex account submenu')
+    return top(sub.children)[0]
+  }
+  afterEach(() => useSystemCodexAccount.setState({ email: null, remoteEmails: {} }))
+
+  it('on this machine: the typed label, else the email, else the generic name', () => {
+    setup('Home codex', 'local@example.com')
+    expect(systemRow('l')).toBe('✓ Home codex')
+    setup('  ', 'local@example.com')
+    expect(systemRow('l')).toBe('✓ local@example.com')
+    setup('', null)
+    expect(systemRow('l')).toBe('✓ System account')
+  })
+
+  it("on an SSH host: the host's own email or name, never this machine's label or email", () => {
+    setup('Home codex', 'local@example.com', 'host@example.com')
+    expect(systemRow('r')).toBe('✓ host@example.com')
+    setup('Home codex', 'local@example.com')
+    expect(systemRow('r')).toBe('✓ System account (dev@box)')
   })
 })

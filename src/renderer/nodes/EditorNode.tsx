@@ -20,6 +20,7 @@ import { hintLabel } from '@shared/platform-utils'
 import { chipFor, commandTooltip } from '../lib/keybindingOverrides'
 import { pdfBlobUrl } from '../lib/pdfBlob'
 import { MaximizeButton } from './MaximizeButton'
+import { ContentGuardHost } from './useContentGuard'
 
 // Image extensions get a visual preview instead of the Monaco text editor.
 const IMAGE_MIME: Record<string, string> = {
@@ -317,7 +318,7 @@ export function EditorNode({ id, data, selected }: NodeProps<CanvasNode>) {
         </Tooltip>
       </div>
 
-      <div className="editor-node__body">
+      <ContentGuardHost className="editor-node__body">
         {fileMissing ? (
           <div className="editor-node__image nodrag">
             <span className="editor-node__loading">
@@ -374,7 +375,7 @@ export function EditorNode({ id, data, selected }: NodeProps<CanvasNode>) {
             )}
           </>
         )}
-      </div>
+      </ContentGuardHost>
     </div>
     {/* Sibling of the root, not a child: under Liquid Glass the root has a backdrop-filter,
         which makes it the containing block for these absolute edges, so they were clipped and
