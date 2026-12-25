@@ -246,8 +246,7 @@ import {
 import { planSetProjectFolder } from '../lib/setProjectFolder'
 import { moveProjectToAppData, moveProjectToFolder, type ProjectStorageMoveDeps } from '../lib/projectStorageMove'
 import { effectiveAccountId, observationIsRemote, type ObservationOrigin } from '../lib/accountChip'
-import { reopenVariants } from '../lib/reopenVariants'
-import { modelsForAgent, type GatewayModel } from '@shared/agents/model-gateway'
+import type { GatewayModel } from '@shared/agents/model-gateway'
 import { useModelGateway } from '../state/modelGateway'
 import { confirmUnknownModel, modelCheckApplies } from '../lib/modelRefusal'
 import { viewportAtZoom } from '../lib/zoomReset'
@@ -756,7 +755,7 @@ import {
 } from '../lib/closedHistory'
 import { projectSwitchHint } from '../lib/projectSwitchHint'
 import { uuid } from '../lib/uuid'
-import { CANVAS_LAYOUTS_CAP, findLayoutByName, type CanvasLayout } from '@shared/canvas-layout'
+import { findLayoutByName, type CanvasLayout } from '@shared/canvas-layout'
 import { applyLayout, captureLayout } from '../lib/canvasLayout'
 import {
   deleteLayoutMessage,
@@ -891,16 +890,11 @@ import {
   isWaivableVerb,
   waiveChoices,
   waivedNotice,
-  CONTROL_REQUEST_TIMEOUT_MS,
   type ConfirmWaiveChoice
 } from '@shared/control-confirm'
 import { useControlConfirm } from '../state/controlConfirm'
 import { controlConfirmDecision, waiveControlConfirmForProject } from '../state/controlConfirmGate'
-import {
-  bulkCloseMessage,
-  parseCloseTargets,
-  CLOSE_BULK_MAX
-} from '../lib/closeTargets'
+import { bulkCloseMessage, parseCloseTargets } from '../lib/closeTargets'
 import {
   canvasSyncTarget,
   followGoverned,
@@ -912,7 +906,6 @@ import {
 import {
   applyCanvasMutation,
   applyMutationToFlow,
-  agentLaunchOverride,
   claudeLaunchCommand,
   toggleCollapsed,
   endMaximizeOnUserGeometry,
@@ -991,7 +984,6 @@ import {
   isBusyState,
   registerActiveCanvasAccountMover
 } from '../lib/accountRemoval'
-import type { CodexAccount } from '@shared/codex-account'
 import { refreshSystemCodexFor, systemCodexDisplayFor } from '../state/systemCodexAccount'
 import { kanbanSessionsFrom, toKanbanSession } from './toKanbanSession'
 import { boardVerbReply } from '../lib/boardVerb'
@@ -2094,7 +2086,6 @@ export function Canvas() {
     zoomIn,
     zoomOut,
     screenToFlowPosition,
-    setCenter,
     getZoom,
     getInternalNode,
     getNodes,
