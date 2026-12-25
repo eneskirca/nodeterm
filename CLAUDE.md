@@ -1810,6 +1810,8 @@ tmux's own paste-through on the outer terminal (`tty_start_tty`, gated on the ou
 pane running `sleep 30`. It never toggled across pane switches, window switches, re-attach or
 co-attach. A constant is not a signal — so `term.modes.bracketedPasteMode` cannot stand in for the
 pane's state, however tempting the symmetry with `mouseTrackingMode` looks.
+(It IS what decides whether xterm frames a USER paste, which is why an emulator that missed that
+one attach-time enable pasted unframed — see "Seeding a fresh xterm", issue #1480.)
 
 **That paragraph is about a tmux CLIENT, and the SESSION HOST is the opposite case** (issue #686).
 On Windows there is no tmux, so nothing sits between the pane's app and the host's headless
@@ -1909,6 +1911,28 @@ seed** — the cases are:
   behavior (nothing re-applied), never a guess. The recycle banner ("session restarted by another
   user") is written AFTER the joiner's seed paint for the same reason — written before the alt
   switch, it sat in a buffer nobody could see.
+
+**Bracketed paste is the fourth thing a fresh or reset emulator loses, and the one that breaks
+INPUT** (issue #1480). xterm frames a USER paste (`ESC[200~ … ESC[201~`) only while its own
+`bracketedPasteMode` is set — one rule for the paste chord, the context menu, a dropped file's path
+and `term.paste`, in `TerminalNode` and `ModalTerminal` alike — and tmux enables that mode on a
+client ONCE, at attach. An emulator that misses the enable pastes raw text, and every newline is an
+Enter to the agent in the pane. Three places lost it, and each has its own guard:
+(1) **the attach bytes were flushed at nobody** — a session id reaches the client only in
+`create()`'s answer, `flush` runs on an 8 ms timer regardless, and a warm local reattach awaits the
+stale-cwd probe AFTER the spawn (observed once in the first 12 reattaches measured, none in ~200
+after: rare, load-dependent, and certain when the probe outlasts the attach — the whole first chunk
+goes, the alternate-screen switch and the first paint with it). `holdOutputForCreate` buffers a real tmux
+client's output until the create answers; **never add an `await` between `spawnSession` and the
+answer without that hold covering it** (not for the session host: its attach is seeded from
+`ready.screen`, and held bytes would paint twice). (2) **a joiner** is told by
+`PtyCreateResult.coAttachPaste`, which is NOT tmux-gated like its neighbours: core reads the mode
+off the stream itself (`core/paste-mode-tracker.ts`), so a plain shell's joiner frames exactly when
+the shell asked and never otherwise. Write join-time modes through `coAttachModesSeq`, the one
+function both xterm owners call. (3) **`repaintResync`'s reset** carries the mode over (read off
+the emulator just before `reset()`), for every backend. None of this says what the PANE's app
+asked for — tmux decides that and strips the frame itself; programmatic writes still go through
+`paste-buffer -p`. Real-tmux proof: `test/acceptance/paste-framing.realtmux.test.ts`.
 
 xterm's own `scrollback` (`xtermScrollback(settings.tmuxScrollback)`, floored at 1000, capped at
 `XTERM_SCROLLBACK_MAX` = 10000) is kept for the sessions tmux does *not* back (a plain shell when

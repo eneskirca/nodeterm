@@ -108,7 +108,7 @@ import {
   applyLiveOptions,
   xtermOptionsFromSettings,
   SHIFT_ENTER_SEQ,
-  CO_ATTACH_MOUSE_SEQ,
+  coAttachModesSeq,
   CO_ATTACH_ALT_SCREEN_SEQ,
   type SessionLife
 } from '../terminal/terminal-config'
@@ -3798,6 +3798,7 @@ export function TerminalNode({
           screen,
           cursor,
           coAttachMouse,
+          coAttachPaste,
           coAttachAltScreen,
           tmuxClient,
           persistent,
@@ -4093,11 +4094,14 @@ export function TerminalNode({
               term.write(cursorPlacementSeq(cursor))
             }
           }
-          // A CO-ATTACH JOINER (a second window on this node — rare on the canvas, but possible)
-          // missed the mouse-tracking mode tmux only emits at its own attach, so it can't
-          // wheel-scroll tmux history. Enable it (see CO_ATTACH_MOUSE_SEQ). Only ever set on a join,
+          // A CO-ATTACH JOINER (a second window on this node, or this window after a reload — it
+          // re-joins its own still-attached tmux client) missed the modes the stream set before it
+          // subscribed: tmux's mouse tracking, so it can't wheel-scroll tmux history, and bracketed
+          // paste, so a multi-line paste would go out unframed and submit line by line (issue
+          // #1480). Enable what core says is on (see `coAttachModesSeq`). Only ever set on a join,
           // so this never fires on the solo spawn / warm-reattach-with-own-tmux-client path.
-          if (coAttachMouse) term.write(CO_ATTACH_MOUSE_SEQ)
+          const joinModes = coAttachModesSeq({ coAttachMouse, coAttachPaste })
+          if (joinModes) term.write(joinModes)
           // A restart we did not ask for: say why once, before the new session's output lands (the
           // gate below is still shut). We JOIN the replacement session, so tmux — which already has
           // a client — does not redraw for us. AFTER the seed, never before it: a joiner enters the

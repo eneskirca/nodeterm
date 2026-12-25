@@ -110,6 +110,12 @@ const REAL_SOCKET_ALLOWED = new Map<string, string>([
       'exact target; its own per-run unique nt-sxt<pid>… sessions, killed by exact target, never the server'
   ],
   [
+    'test/acceptance/paste-framing.realtmux.test.ts',
+    'drives a real PtyManager (which binds TMUX_SOCKET itself) with real tmux clients to prove a ' +
+      'paste reaches the pane framed from every view; its own per-run unique nt-pf<pid>… sessions, ' +
+      'killed by exact target, never the server'
+  ],
+  [
     'test/server/canvas-control-boot-e2e.test.ts',
     'boots a real Server Edition, whose PtyManager binds TMUX_SOCKET itself: the assertion is that ' +
       'boot spawns NOTHING, and only that socket can answer it. Reads with has-session and kills ' +
