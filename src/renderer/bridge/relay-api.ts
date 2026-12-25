@@ -136,6 +136,8 @@ export function buildRelayApi(
       ...real.pty,
       // Host-only: a relay tab never types into the host's panes by id.
       sendPaneKeys: async () => ({ ok: false, reason: 'unsupported-backend' }) as PaneKeysResult,
+      // The pane is the host's, and pane input is host-only (HOST_ONLY_CHANNELS).
+      sendNamedKeys: async () => false,
       // On the NAMESPACED key main delivers relay output on — never the bare host id, which is a
       // LOCAL terminal's channel too (shared/relay-pty-channel.ts).
       onData: (sessionId, listener) => local.pty.onData(relayPtyDataKey(connectionId, sessionId), listener)

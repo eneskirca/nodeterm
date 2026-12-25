@@ -200,7 +200,7 @@ export function answerBrowserResolve(
  *  (`n.type` is the persisted `kind`, `n.data.title` the persisted `title`). */
 export function storedNodeListing(
   nodes: readonly StoredNode[],
-  statuses: StatusById & Record<string, { dropped?: boolean } | undefined> = {},
+  statuses: StatusById & Record<string, { dropped?: boolean; atDialog?: boolean } | undefined> = {},
   deliveries: Record<string, LaunchDelivery | undefined> = {},
   now: number = Date.now(),
   /** Every station's latest task report (`report-outcome`, core's store mirrored). */
@@ -240,7 +240,7 @@ export function storedNodeListing(
     // Every agent row names its state: an unlabelled row used to mean idle, waiting on a person, or
     // not an agent at all, so an orchestrator read a station stuck on a permission prompt as finished.
     const launchState = controlLaunchState(!!n.pendingLaunch, deliveries[n.id] ?? ((n.pendingLaunch as { manualOnly?: boolean } | undefined)?.manualOnly ? { kind: 'failed', attempts: 1, at: 0 } : undefined), status, prExpired, successState) ??
-      (n.agentId ? agentRowState(status?.state) : undefined)
+      (n.agentId ? agentRowState(status?.state, status?.atDialog === true) : undefined)
     // A session started on an issue is told so on its OWN row, so `list` is enough for an agent to
     // learn it is bound (and which card to move). Only a reference `formatIssueRef` vouches for.
     const issue = formatIssueRef(n.issueRef)
@@ -298,7 +298,12 @@ export function storedNodeListing(
 }
 
 /** An agent row with no launch or drop to report: its live state, in the canvas badge's words. */
-function agentRowState(state: string | undefined): 'idle' | 'needs-you' | 'unconfirmed' {
+function agentRowState(
+  state: string | undefined,
+  atDialog = false
+): 'idle' | 'needs-you' | 'at-dialog' | 'unconfirmed' {
+  // Before any hook: the CLI stands at its own dialog (folder trust, core/agents/dialog-watch.ts).
+  if (atDialog && state === 'waiting') return 'at-dialog'
   if (state === 'done') return 'idle'
   if (state === 'waiting' || state === 'blocked') return 'needs-you'
   return 'unconfirmed'
@@ -307,6 +312,7 @@ function agentRowState(state: string | undefined): 'idle' | 'needs-you' | 'uncon
 const launchLabels = {
   idle: 'IDLE',
   'needs-you': 'NEEDS YOU',
+  'at-dialog': 'NEEDS YOU (its CLI is waiting at its own dialog before its first turn, such as the folder-trust question; read its pane, then answer it with `write --key` or ask the user)',
   queued: 'QUEUED',
   failed: 'LAUNCH FAILED',
   stalled: 'QUEUED (terminal not ready)',

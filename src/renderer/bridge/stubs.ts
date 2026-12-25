@@ -502,7 +502,9 @@ export function buildStubApi(): Omit<
       remove: U('claudeAccounts.remove'),
       link: U('claudeAccounts.link'),
       setSkillSharing: U('claudeAccounts.setSkillSharing'),
-      copySession: U('claudeAccounts.copySession')
+      copySession: U('claudeAccounts.copySession'),
+      trustCheck: U('claudeAccounts.trustCheck'),
+      trustGrant: U('claudeAccounts.trustGrant')
     },
     codexAccounts: {
       add: U('codexAccounts.add'),

@@ -8,7 +8,12 @@
 // backend (tmux send-keys, the remote host's tmux, or a raw write into a session-host pane) is
 // `PtyManager.sendKeys`'s choice; this module only owns the set, its parsing, and its encodings.
 
-export type RelayKeyName = 'Escape' | 'Enter' | 'Right'
+import { CONTROL_KEY_NAMES, type ControlKeyName } from '../shared/control-keys'
+
+// The phone's `parseRelayKeys` still accepts only digits, Escape, Enter (and Right inside a
+// multi-select batch). The wider names (Tab and the arrows) exist for canvas control's
+// `write --key` (@shared/control-keys), which shares the encodings below.
+export type RelayKeyName = ControlKeyName
 export type RelayKey = { digit: string } | { name: RelayKeyName }
 
 /** One key per write, this far apart. Claude's picker is an Ink TUI that reads ONE stdin chunk as
@@ -54,7 +59,7 @@ export function parseRelayKeys(params: { key?: unknown; digits?: unknown }): Rel
 function assertKey(key: RelayKey): void {
   if ('digit' in key) {
     if (!DIGIT.test(key.digit)) throw new Error('unsafe relay key')
-  } else if (key.name !== 'Escape' && key.name !== 'Enter' && key.name !== 'Right') {
+  } else if (!(CONTROL_KEY_NAMES as readonly string[]).includes(key.name)) {
     throw new Error('unsafe relay key')
   }
 }
@@ -70,5 +75,16 @@ export function tmuxKeyArgs(key: RelayKey): string[] {
 export function rawKeyBytes(key: RelayKey): string {
   assertKey(key)
   if ('digit' in key) return key.digit
-  return key.name === 'Escape' ? '\x1b' : key.name === 'Enter' ? '\r' : '\x1b[C'
+  return RAW_KEY_BYTES[key.name]
+}
+
+/** Normal cursor-key mode (CSI) for the arrows: what an Ink TUI and a shell both read. */
+const RAW_KEY_BYTES: Record<RelayKeyName, string> = {
+  Enter: '\r',
+  Escape: '\x1b',
+  Tab: '\t',
+  Up: '\x1b[A',
+  Down: '\x1b[B',
+  Right: '\x1b[C',
+  Left: '\x1b[D'
 }

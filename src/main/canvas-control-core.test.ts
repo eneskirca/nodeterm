@@ -104,7 +104,17 @@ describe('parseControlRequest', () => {
 
   it('requires a target for write/close', () => {
     expect(parseControlRequest('close', {})).toEqual({ error: 'close requires --node <id>' })
-    expect(parseControlRequest('write', { node: 'n1' })).toEqual({ error: 'write requires --text' })
+    expect(parseControlRequest('write', { node: 'n1' })).toEqual({ error: 'write requires --text or --key' })
+    expect(parseControlRequest('write', { node: 'n1', key: 'Down,Enter' })).toEqual({
+      verb: 'write',
+      args: { node: 'n1', key: 'Down,Enter' }
+    })
+    expect(parseControlRequest('write', { node: 'n1', text: 'hi', key: 'Enter' })).toEqual({
+      error: 'write takes --text or --key, not both'
+    })
+    expect(parseControlRequest('write', { node: 'n1', key: 'Space' })).toMatchObject({
+      error: expect.stringContaining('unknown key "Space"')
+    })
     expect(parseControlRequest('write', { node: 'n1', text: 'hi' })).toEqual({
       verb: 'write',
       args: { node: 'n1', text: 'hi' }
