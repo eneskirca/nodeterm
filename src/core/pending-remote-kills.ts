@@ -25,8 +25,8 @@ import type { RemoteEndDeferReason } from './remote-end'
  *
  * Two writers, one store: a node delete (`PtyManager.endRemoteSession`, whose late write is safe
  * because every spawn of the name waits for the delete to finish) and the by-name kill
- * (`SshProjectManager.killSessions`, through `requestRemoteKill` — project delete, "close and end its sessions", the
- * session-memory panel). The second one means a debt can name a session whose NODE STILL EXISTS,
+ * (`SshProjectManager.killSessions`, through `requestRemoteKill` — project delete, "close and end
+ * its sessions", the session-memory panel). The second one means a debt can name a session whose NODE STILL EXISTS,
  * which is why a spawn settles its own name before it starts (`claimPendingRemoteKill`).
  *
  * Desktop only in practice — the Server Edition wires no owner resolver, so it records nothing —

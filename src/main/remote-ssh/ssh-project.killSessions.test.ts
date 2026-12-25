@@ -373,6 +373,26 @@ describe('SshProjectManager.killSessions against a respawn of the same name', ()
     expect(claimed).toBe('paid')
     expect(await owedNames()).toEqual([])
   })
+
+  it('a respawn already waiting for a payment also waits for a request made meanwhile', async () => {
+    const { mgr, sent, answer } = hangingManager()
+    await recordPendingRemoteKill({ hostKey: HOST, session: 'nt-a', reason: 'not-connected' })
+    let pay!: (ok: boolean) => void
+    const own = vi.fn(() => new Promise<boolean>((r) => (pay = r)))
+    let claimed: string | undefined
+    const claim = claimPendingRemoteKill(HOST, 'nt-a', own).then((r) => (claimed = r))
+    await vi.waitFor(() => expect(own).toHaveBeenCalled())
+
+    const kill = mgr.killSessions('p1', ['a'])
+    pay(true)
+    await sent(1)
+    await new Promise((r) => setTimeout(r, 20))
+    expect(claimed).toBeUndefined() // that kill would land on the session it is about to start
+    answer(0)
+    await Promise.all([kill, claim])
+    expect(claimed).toBe('paid')
+    expect(await owedNames()).toEqual([])
+  })
 })
 
 // Removing an account restarts OTHER projects' sessions under a different login: their nodes stay,
