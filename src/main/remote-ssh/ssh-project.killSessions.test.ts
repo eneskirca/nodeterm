@@ -330,6 +330,7 @@ describe('SshProjectManager.killSessions against a respawn of the same name', ()
   it.each(['killSessions', 'the connect-time payment'])(
     'a respawn that waited for %s learns the host REFUSED it, and the request stays',
     async (sender) => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
       const { mgr, sent, answer } = hangingManager()
       if (sender !== 'killSessions')
         await recordPendingRemoteKill({ hostKey: HOST, session: 'nt-a', reason: 'not-connected' })
@@ -341,6 +342,8 @@ describe('SshProjectManager.killSessions against a respawn of the same name', ()
       await kill
       expect(await claim).toBe('refused')
       expect(await owedNames()).toEqual(['nt-a'])
+      if (sender === 'killSessions') expect(warn).toHaveBeenCalledWith(expect.stringContaining('were refused; owed until'))
+      warn.mockRestore()
     }
   )
 

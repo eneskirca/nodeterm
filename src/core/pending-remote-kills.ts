@@ -109,7 +109,6 @@ async function read(): Promise<PendingRemoteKill[]> {
 async function write(entries: PendingRemoteKill[]): Promise<void> {
   const capped = entries.slice(-PENDING_REMOTE_KILL_MAX)
   await writeFileAtomic(filePath(), JSON.stringify(capped))
-  settledButOnFile.clear()
 }
 
 /** Every outstanding debt, oldest first. */
