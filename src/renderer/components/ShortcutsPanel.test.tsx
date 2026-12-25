@@ -57,7 +57,8 @@ function bindEverything(isMac: boolean): (id: CommandId) => readonly string[] {
     ...'0123456789'.split(''),
     ...Array.from({ length: 12 }, (_, i) => `F${i + 1}`),
     'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown',
-    'Comma', 'Slash', 'Period', 'Home', 'End', 'Insert', 'Delete', 'Backspace', 'Tab'
+    'Comma', 'Slash', 'Period', 'Home', 'End', 'Insert', 'Delete', 'Backspace', 'Tab',
+    '[', ']', ';', '='
   ]
   expect(pool.length).toBeGreaterThanOrEqual(COMMAND_DEFINITIONS.length)
   const map = new Map<CommandId, string[]>()
@@ -174,6 +175,10 @@ describe('buildShortcutSections — platform and non-command rows', () => {
     expect(labelsOf(desktop)).toContain('Jump to project')
     const browser = build(() => [], { browser: true })
     expect(labelsOf(browser)).not.toContain('Jump to project')
+  })
+
+  it('says that Shift+1 needs canvas focus (#1399)', () => {
+    expect(rowFor(build(() => []), 'Fit view (while the canvas has focus)')).toEqual(['⇧', '1'])
   })
 
   it('swaps the drag rows with settings.canvasDragMode', () => {

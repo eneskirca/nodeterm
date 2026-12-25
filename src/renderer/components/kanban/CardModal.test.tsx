@@ -8,14 +8,28 @@ import { useAgentStatus } from '../../state/agentStatus'
 import { CardModal } from './CardModal'
 import type { KanbanSession } from './KanbanView'
 
-vi.mock('../../session/session', () => ({
-  useSession: () => ({
-    api: {
-      pty: { generateName: vi.fn(async () => ({ ok: true, message: 'AI Name' })) },
-      shell: { openExternal: vi.fn(async () => {}) }
-    }
-  })
-}))
+vi.mock('../../session/session', async () => {
+  // The agent-status reads now resolve a store per project / per session (bug D, covered in
+  // session/agent-status-lookup.test.tsx). Here every one answers the default store, as before.
+  const { defaultAgentStatus } = await import('../../state/agentStatus')
+  return {
+    useSession: () => ({
+      api: {
+        pty: {
+          generateName: vi.fn(async () => ({ ok: true, message: 'AI Name' })),
+          putChatDraft: vi.fn(async () => ({ put: false, reason: 'empty' })),
+          takeChatDraft: vi.fn(async () => ({ taken: false, reason: 'empty' }))
+        },
+        shell: { openExternal: vi.fn(async () => {}) }
+      }
+    }),
+    agentStatusForProject: () => defaultAgentStatus,
+    useSessionRegistryVersion: () => 0,
+    useSessionStores: () => ({ agentStatus: defaultAgentStatus }),
+    // The modal's subagent list is gated off for a relay / team tab; none of these cards is one.
+    isRemoteProjectId: () => false
+  }
+})
 
 // Stub non-terminal/non-browser child panels so CardModal tests run in isolation without store/context dependencies
 vi.mock('./BoardLogPanel', () => ({

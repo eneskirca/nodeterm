@@ -12,6 +12,10 @@ import { randomUUID } from 'crypto'
 // socket 'close' events dispatch first, even inside fake-timer tests.
 import { setImmediate as realSetImmediate } from 'timers'
 import { sessionHostPaths } from '../session-host/paths'
+import {
+  PROBE_FIRST_REQUEST_TIMEOUT_MS,
+  WINDOWS_ONESHOT_PROBE_TIMEOUT_MS
+} from '../session-host/windows-probe-budget'
 import { WINDOWS_PROCESS_TREE_TERMINATION_TIMEOUT_MS } from '../session-host/windows-process-tree'
 import {
   EMPTY_LOCK_STALE_MS,
@@ -52,6 +56,7 @@ import { latestClaimSize, type SizeClaim } from './pty-size'
 import { isTerminalReport } from './terminal-reports'
 import type { PreparedAgentLaunch } from './agent-launch'
 import type { HostImageStaging } from './session-host-runtime'
+import { sleep } from '../shared/sleep'
 
 export interface SessionSubscriber {
   onData(data: string): void
@@ -70,14 +75,25 @@ export const SESSION_HOST_REQUEST_TIMEOUT_MS = 10_000
 /** A `shutdown` ends every session (each kill confirmed by the host within its own 20 s bound),
  *  so it gets a longer deadline than an ordinary request. */
 export const SHUTDOWN_REQUEST_TIMEOUT_MS = 45_000
+/** `paneCommand` and `messageOwnerV1` can spend `PROBE_FIRST_REQUEST_TIMEOUT_MS` on a cold probe
+ *  worker plus `WINDOWS_ONESHOT_PROBE_TIMEOUT_MS` on the one-shot fallback. Keep the client
+ *  request deadline above that sum so a slow Windows probe never retires the shared socket. */
+export const PROBE_REQUEST_TIMEOUT_MS =
+  PROBE_FIRST_REQUEST_TIMEOUT_MS + WINDOWS_ONESHOT_PROBE_TIMEOUT_MS + 5_000
+/** `messageEnvelopeV1` re-proves the pane owner both before and inside the settled send gate. */
+export const MESSAGE_ENVELOPE_REQUEST_TIMEOUT_MS =
+  2 * (PROBE_FIRST_REQUEST_TIMEOUT_MS + WINDOWS_ONESHOT_PROBE_TIMEOUT_MS) + 6_000
 /** `terminateOwnerV1` runs the host's owner probe (`readWindowsConsoleOwner`, a PowerShell
- *  execFile bounded at 4 s) and then `taskkill /T /F` plus the root-absence poll (bounded at
- *  `WINDOWS_PROCESS_TREE_TERMINATION_TIMEOUT_MS`, 8 s). The ordinary 10 s deadline is shorter than
- *  that sum, and its expiry is not a plain `false`: the agent may already be dead (the caller then
- *  skips the recycle and strands a bare shell) AND the deadline retires the whole socket, dropping
- *  every other session's stream on this connection. So the kill gets the full budget plus slack. */
+ *  probe bounded by worker + one-shot fallback) and then `taskkill /T /F` plus the root-absence
+ *  poll (bounded at `WINDOWS_PROCESS_TREE_TERMINATION_TIMEOUT_MS`, 8 s). The ordinary 10 s
+ *  deadline is shorter than that sum, and its expiry is not a plain `false`: the agent may already
+ *  be dead (the caller then skips the recycle and strands a bare shell) AND the deadline retires
+ *  the whole socket, dropping every other session's stream on this connection. */
 export const TERMINATE_OWNER_REQUEST_TIMEOUT_MS =
-  4_000 + WINDOWS_PROCESS_TREE_TERMINATION_TIMEOUT_MS + 6_000
+  PROBE_FIRST_REQUEST_TIMEOUT_MS +
+  WINDOWS_ONESHOT_PROBE_TIMEOUT_MS +
+  WINDOWS_PROCESS_TREE_TERMINATION_TIMEOUT_MS +
+  6_000
 
 export type HostUpdateInspection =
   | { running: false }
@@ -207,7 +223,7 @@ type SubscriberEntry = {
   spawn?: SessionHostSpawnOptions
   scrollback: number
   phase: 'attaching' | 'attached'
-  /** A `watch-attach` viewer (live link / relay viewer): it never holds a size claim or a pause
+  /** A `watch-attach` viewer (a relay viewer): it never holds a size claim or a pause
    *  ticket, and its writes are dropped here — the host refuses them too. */
   watch?: boolean
 }
@@ -268,10 +284,6 @@ type ClientSessionState = {
    *  every local subscriber is a watcher. A resize is never sent in this mode (the host refuses
    *  it); the next claim-carrying attach upgrades it, `reconcileOnSocket` downgrades it. */
   appliedWatch?: boolean
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 function asError(error: unknown): Error {
@@ -441,8 +453,17 @@ export class SessionHostClient {
       /** Classify the running host's image for prepare-for-update (`resolveHostStaging`). Absent
        *  (every non-Windows or unpackaged client) ⇒ `unknown`. */
       hostStaging?: (host: { exe?: string; pid: number | null }) => Promise<HostImageStaging>
+      /** The pause between connect polls (the pre-launch publication retries and the post-launch
+       *  wait for the host). Absent = a real timer. Tests inject an immediate one: each failing
+       *  connect waited out 30 × 150 ms = 4.5 s of real time, and the staged/startup-wait suites
+       *  spent ~35 s of CI doing nothing else. Not fake timers: 94005975. */
+      connectPollSleep?: (ms: number) => Promise<void>
     }
   ) {}
+
+  private pollSleep(ms: number): Promise<void> {
+    return (this.deps.connectPollSleep ?? sleep)(ms)
+  }
 
   /** A staged host crashed on start this app run: launch from the installed binary from now on. */
   private stagedRuntimeDisabled = false
@@ -651,7 +672,7 @@ export class SessionHostClient {
     let lastPublicationError: Error | null = null
     const waitStartedAt = Date.now()
     for (let attempt = 0; ; attempt++) {
-      await sleep(150)
+      await this.pollSleep(150)
       try {
         if (await this.tryConnectOnce()) {
           const socket = this.socket
@@ -703,7 +724,7 @@ export class SessionHostClient {
         // Still empty after the small bound — but a host that is heartbeating that lock is simply
         // still starting, so the launch path's own wait owns it rather than failing this create.
         if (this.hostIsStarting()) return false
-        await sleep(50)
+        await this.pollSleep(50)
       }
     }
     throw lastError ?? new Error('session-host state publication did not complete')
@@ -1457,7 +1478,7 @@ export class SessionHostClient {
   }
 
   /**
-   * A live link / relay viewer's READ-ONLY attach (`watch-attach`): never spawns, never claims a size,
+   * A relay viewer's READ-ONLY attach (`watch-attach`): never spawns, never claims a size,
    * never pauses, never types. Rejects with `SessionHostWatchUnsupportedError` — before anything is
    * registered — when the connected host did not advertise the feature (a long-lived host from an
    * older build), so the caller can refuse the viewer instead of casting a size vote for it.
@@ -1479,11 +1500,6 @@ export class SessionHostClient {
       return false
     }
     return this.hostFeatures.has(feature)
-  }
-
-  /** The negotiated answer for `feature` WITHOUT connecting: undefined while there is no connection. */
-  connectedFeature(feature: SessionHostFeature): boolean | undefined {
-    return this.socket ? this.hostFeatures.has(feature) : undefined
   }
 
   private async attachSubscriber(
@@ -1550,7 +1566,8 @@ export class SessionHostClient {
         }
         state.preAckEntries.add(entry)
         let response: AttachResult | undefined
-        const attempts = replacementToken ? 2 : 1
+        const canRetryColdCreate = !useWarmOnly && (Boolean(replacementToken) || !expectedGeneration)
+        const attempts = canRetryColdCreate ? 2 : 1
         for (let attempt = 0; attempt < attempts; attempt++) {
           try {
             response = useWarmOnly
@@ -1593,7 +1610,7 @@ export class SessionHostClient {
                 })
             break
           } catch (error) {
-            if (!replacementToken || attempt + 1 >= attempts || !isTransportUncertainty(error)) {
+            if (!canRetryColdCreate || attempt + 1 >= attempts || !isTransportUncertainty(error)) {
               throw error
             }
           }
@@ -1843,7 +1860,12 @@ export class SessionHostClient {
 
   async paneCommand(name: string): Promise<string | null> {
     try {
-      const result = await this.request<PaneCommandResult>({ cmd: 'paneCommand', name })
+      const result = await this.request<PaneCommandResult>(
+        { cmd: 'paneCommand', name },
+        undefined,
+        undefined,
+        PROBE_REQUEST_TIMEOUT_MS
+      )
       return result.command
     } catch {
       return null
@@ -1852,7 +1874,12 @@ export class SessionHostClient {
 
   async messageOwner(name: string): Promise<PaneOwner | null> {
     try {
-      return await this.request<PaneOwner | null>({ cmd: 'messageOwnerV1', name })
+      return await this.request<PaneOwner | null>(
+        { cmd: 'messageOwnerV1', name },
+        undefined,
+        undefined,
+        PROBE_REQUEST_TIMEOUT_MS
+      )
     } catch { return null } // Older live hosts refuse; never replace them or use name-only input.
   }
 
@@ -1864,7 +1891,14 @@ export class SessionHostClient {
 
   async messageEnvelope(name: string, envelope: string, expected: PaneOwner): Promise<boolean> {
     try {
-      return await this.request<boolean>({ cmd: 'messageEnvelopeV1', name, envelope, expected }) === true
+      return (
+        (await this.request<boolean>(
+          { cmd: 'messageEnvelopeV1', name, envelope, expected },
+          undefined,
+          undefined,
+          MESSAGE_ENVELOPE_REQUEST_TIMEOUT_MS
+        )) === true
+      )
     } catch { return false }
   }
 
@@ -1919,8 +1953,8 @@ export class SessionHostClient {
     return result.text
   }
 
-  /** A live link's keyframe (`captureVisible` feature). Null when the host did not advertise the
-   *  feature (never sent then), the session is gone, or anything failed — a keyframe is an
+  /** The visible screen (`captureVisible` feature). Null when the host did not advertise the
+   *  feature (never sent then), the session is gone, or anything failed — a capture is an
    *  optimisation, and "no capture" must stay distinguishable from an empty screen. */
   async captureVisible(name: string): Promise<CaptureVisibleResult | null> {
     try {

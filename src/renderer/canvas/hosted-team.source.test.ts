@@ -50,7 +50,7 @@ describe('hosted team glue in Canvas', () => {
 
   it('the relay tab is built with hosted options, a long approval wait and no alert ONLY when hosted', () => {
     const body = between('const mountRemoteMirror = useCallback(', 'const confirmAndMount = useCallback(')
-    const opts = between('        ...(hosted\n          ? {\n              hosted: true,', '          : {}),')
+    const opts = between('        ...(hosted\n          ? {\n              hosted: true,', '          : seat!.deps),')
     expect(opts).toContain('timeoutMs: HOSTED_APPROVAL_WAIT_MS,')
     expect(opts).toContain('activate: hosted.activate,')
     expect(body).toContain(opts)
@@ -59,11 +59,20 @@ describe('hosted team glue in Canvas', () => {
   })
 
   it('a hosted team places one tab per shared project; a reconnect reuses the stale session\'s tabs', () => {
-    const opts = between('        ...(hosted\n          ? {\n              hosted: true,', '          : {}),')
-    expect(opts).toContain('const existing = staleSessionId ? projectIdsBoundToSession(staleSessionId) : []')
-    expect(opts).toContain('return teamTabs.place({ hostId: hosted.hostId, label }, projects, existing, {')
+    // The placer itself (reuse by id, the stale session's tabs, R40's refusal) runs against the real
+    // store in lib/relayTabPlacer.test.ts; here only what Canvas hands it.
+    const opts = between('        ...(hosted\n          ? {\n              hosted: true,', '          : seat!.deps),')
+    expect(opts).toContain('placeProjects: relayTabPlacer(teamTabs, {')
+    expect(opts).toContain('teamId: hosted.hostId,')
+    expect(opts).toContain('staleSessionId,')
+    expect(opts).toContain('reconnect: !!reconnectProjectId,')
     expect(opts).toContain('keepActive: !hosted.activate')
     expect(opts).toContain('...(hosted.focusProjectId ? { focusProjectId: hosted.focusProjectId } : {}),')
+    const placer = readFileSync(new URL('../lib/relayTabPlacer.ts', import.meta.url), 'utf8')
+    expect(placer).toContain('const existing = o.staleSessionId ? projectIdsBoundToSession(o.staleSessionId) : []')
+    expect(placer).toContain(
+      'return teamTabs.place({ hostId: o.teamId, label: o.label }, projects, existing, { keepActive: o.keepActive })'
+    )
     const body = between('const mountRemoteMirror = useCallback(', 'const confirmAndMount = useCallback(')
     // Back online: every tab the connection serves un-greys, not just the one the reconnect named.
     expect(body).toContain('for (const id of tab.projectIds) useProjects.getState().setProjectUnavailable(id, false)')
@@ -73,7 +82,7 @@ describe('hosted team glue in Canvas', () => {
   it('share events follow the host live: keep the screen, reconcile the joiner from the store either way', () => {
     const body = between('const mountRemoteMirror = useCallback(', 'const confirmAndMount = useCallback(')
     // The api is read once, right after the mount; the event's load never re-resolves it through a tab.
-    const capture = body.indexOf('const bound = sessionForProject(tab.projectId)')
+    const capture = body.indexOf('const bound = boundSessionForProject(tab.projectId)')
     const listen = body.indexOf('api.hosted.onSharedChanged((p) => {')
     expect(capture).toBeGreaterThan(-1)
     expect(listen).toBeGreaterThan(capture)
@@ -164,12 +173,51 @@ describe('hosted team glue in Canvas', () => {
     expect(src).toContain('disposeRelayTabForProject(id)\n      store.deleteProject(id)')
   })
 
-  it('R40: a hosted reconnect refuses to bind to a tab that is no longer open; a Team Access one is unchanged', () => {
+  it('R40: a reconnect refuses to bind to a tab that is no longer open, hosted team and seat alike', () => {
     const body = between('const mountRemoteMirror = useCallback(', 'const confirmAndMount = useCallback(')
-    expect(body).toContain('if (hosted && !isOpenTab(reconnectProjectId)) {')
-    // A team whose tabs were ALL closed while it reconnected gets none of them back.
-    expect(body).toContain('if (reconnectProjectId && !existing.some((id) => isOpenTab(id))) {')
+    expect(body).toContain('if (!isOpenTab(reconnectProjectId)) {')
     expect(body).toContain('return { id: reconnectProjectId } // reconnect: reuse the existing tab')
+    // A connection whose tabs were ALL closed while it reconnected gets none of them back: both
+    // placers refuse (behaviour: lib/relayTabPlacer.test.ts).
+    const placer = readFileSync(new URL('../lib/relayTabPlacer.ts', import.meta.url), 'utf8')
+    expect(placer).toContain('if (o.reconnect && !existing.some((id) => isOpenTab(id))) throw new Error(RECONNECT_TAB_CLOSED)')
+    expect(placer).toContain('if (reconnecting && !existing.some((id) => isOpenTab(id))) throw new Error(RECONNECT_TAB_CLOSED)')
+  })
+
+  it('a seat (Team Access) connection places its tabs through the same model, and never through adoptProject', () => {
+    const body = between('const mountRemoteMirror = useCallback(', 'const confirmAndMount = useCallback(')
+    expect(body).toContain(
+      ': seatMount(teamTabs, { connectionId, label, reconnectProjectId, staleSessionId })'
+    )
+    // The store's adoptProject DERIVES an id when the host's is taken, and a tab under a derived id
+    // casts its canvas edits into a project the host does not know.
+    expect(body).not.toContain('adoptProject')
+    // The offline sessions a seat mount took over are the placer's to name (a new pairing can turn
+    // out to be a reconnect), and they are disposed only once the mount stands.
+    expect(body).toContain('const replaced = seat ? seat.replacedSessions() : staleSessionId ? [staleSessionId] : []')
+    expect(body).toContain('if (reconnectProjectId || replaced.length > 0) {')
+    expect(body.indexOf('relayTabsRef.current.set(connectionId, tab)')).toBeLessThan(body.indexOf('disposeSession(id)'))
+  })
+
+  it('a seat connection follows its host\'s tab bar, on its own session\'s api, after the mount stands (#1507)', () => {
+    const body = between('const mountRemoteMirror = useCallback(', 'const confirmAndMount = useCallback(')
+    // A seat only: a hosted team's tabs follow the team's shared set (the block above it).
+    expect(body).toContain('if (!hosted && api) {')
+    expect(body).toContain('followSeatTabs(teamTabs, {')
+    expect(body).toContain('projectId: tab.projectId,')
+    expect(body).toContain('sessionId: tab.sessionId,')
+    // After the stale sessions were disposed and the tabs un-greyed: the follow belongs to the
+    // session that stands. Behaviour: lib/seatTabFollow.test.ts.
+    expect(body.indexOf('setProjectUnavailable(id, false)')).toBeLessThan(body.indexOf('followSeatTabs(teamTabs, {'))
+    // The subscription is the session's to end (lib/seatTabFollow.ts holds it there), so Canvas
+    // keeps no handle that could outlive the connection.
+    const follow = readFileSync(new URL('../lib/seatTabFollow.ts', import.meta.url), 'utf8')
+    expect(follow).toContain('holdSessionTeardown(o.sessionId, off)')
+  })
+
+  it('a seat reconnect is named after its CONNECTION, not the clicked tab', () => {
+    const body = between('const reconnectRelay = useCallback(', 'void reconnectRelayTab(projectId, {')
+    expect(body).toContain("(bound?.source === 'relay' ? bound.label : undefined) ??")
   })
 
   it('R40: the waiting notice is the joiner\'s (every hosted mount), not tied to the SAS dialog', () => {

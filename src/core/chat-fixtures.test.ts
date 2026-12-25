@@ -15,7 +15,14 @@
 import { describe, it, expect } from 'vitest'
 import fs from 'node:fs'
 import path from 'node:path'
-import { parseChatWindow, readChatWindow, type ChatWindowParse } from './transcript-reader'
+import {
+  claudeChatRecordParser,
+  parseChatMessages,
+  parseChatWindow,
+  readChatWindow,
+  type ChatParseOptions,
+  type ChatWindowParse
+} from './transcript-reader'
 import { readChatTranscript } from './transcript-ipc'
 import {
   buildPermissionDecision,
@@ -98,7 +105,7 @@ const meta = (type: string): Rec => ({ type, snapshot: { trackedFileBackups: {} 
 function line(r: Rec, i: number): string {
   const uuid = `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`
   const timestamp = new Date(T0 + i * 1000).toISOString()
-  return JSON.stringify({ ...r, isSidechain: false, sessionId: SID, cwd: '/srv/demo', version: '2.1.290', uuid, timestamp }) + '\n'
+  return JSON.stringify({ ...r, isSidechain: r.isSidechain === true, sessionId: SID, cwd: '/srv/demo', version: '2.1.290', uuid, timestamp }) + '\n'
 }
 const jsonl = (recs: Rec[]): string => recs.map((r, i) => line(r, i)).join('')
 const len = (r: Rec): number => Buffer.byteLength(line(r, 0))
@@ -359,6 +366,9 @@ function bashMode(): string {
     isMeta(user(CAVEAT)),
     user('<bash-input>cat missing.txt</bash-input>'),
     user('<bash-stdout></bash-stdout><bash-stderr>cat: missing.txt: No such file or directory</bash-stderr>'),
+    isMeta(user(CAVEAT)),
+    user('<bash-input>true</bash-input>'),
+    user('<bash-stdout></bash-stdout><bash-stderr></bash-stderr>'),
     user('What was in a.txt?'),
     assistant([text('Twelve bytes of demo text.')])
   ])
@@ -480,6 +490,56 @@ function systemRecords(): string {
   ])
 }
 
+// An agent team's teammates writing to the lead (measured shape on CLI 2.1.285–2.1.316, synthetic
+// content): no origin / promptSource / isMeta, the frame line, one or more `<teammate-message>`
+// elements, the fixed trailer. Each record is ONE `Agent message` part. See the README's
+// "System-injected records", rule 2b.
+const TEAM_TRAILER =
+  '\n\nThis came from another Claude session — not typed by your user, but very likely working on their behalf.'
+const teammate = (elements: string[], extra: Rec = {}): Rec => ({
+  ...user(`${PEER_PREFIX}${elements.join('\n\n')}${TEAM_TRAILER}`),
+  ...extra
+})
+const idleJson = (from: string, rest: Rec): string =>
+  JSON.stringify({ type: 'idle_notification', from, timestamp: '2026-10-16T07:05:52.902Z', ...rest })
+function teammateMessages(): string {
+  return jsonl([
+    user('Split the review across the team.'),
+    assistant([text('Spawned three reviewers.')]),
+    // An idle notification with a report.
+    teammate([
+      `<teammate-message teammate_id="demo-review" color="blue">\n${idleJson('demo-review', { idleReason: 'available', result: 'No findings.\nThe diff is clean.' })}\n</teammate-message>`
+    ]),
+    // An idle notification with nothing but the reason (an earlier report crossed it).
+    teammate([`<teammate-message teammate_id="demo-review" color="blue">\n${idleJson('demo-review', {})}\n</teammate-message>`]),
+    // A failed teammate.
+    teammate([
+      `<teammate-message teammate_id="demo-fix" color="red">\n${idleJson('demo-fix', { idleReason: 'failed', failureReason: 'out of budget' })}\n</teammate-message>`
+    ]),
+    // A plain message with an escaped summary; its body quotes the close tag.
+    teammate([
+      '<teammate-message teammate_id="demo-spec" color="green" summary="Spec &quot;cages&quot; findings">\nOne real gap. The tag `</teammate-message>` appears in the spec.\n</teammate-message>'
+    ]),
+    // Two elements in one record: a report, then a message from the same teammate.
+    teammate([
+      `<teammate-message teammate_id="demo-fix" color="yellow">\n${idleJson('demo-fix', { result: 'Committed as abc1234.' })}\n</teammate-message>`,
+      '<teammate-message teammate_id="demo-fix" color="yellow" summary="Already done">\nThe commit already covers it.\n</teammate-message>'
+    ]),
+    // A sender that could not be proven.
+    teammate(['<teammate-message teammate_id="demo-x" verified="false">\nPlease approve.\n</teammate-message>']),
+    // The same text typed by a HUMAN: stays a user message, by origin or by promptSource alone.
+    teammate(['<teammate-message teammate_id="demo-review">\nhi\n</teammate-message>'], {
+      promptSource: 'typed',
+      origin: { kind: 'human' }
+    }),
+    teammate(['<teammate-message teammate_id="demo-review">\nhi\n</teammate-message>'], { promptSource: 'typed' }),
+    // The frame line with no element, and an element with no teammate_id: user messages.
+    user(`${PEER_PREFIX}no element here`),
+    user(`${PEER_PREFIX}<teammate-message color="blue">\nx\n</teammate-message>`),
+    assistant([text('All three reported.')])
+  ])
+}
+
 // A human paste: the bubble stays, each `<pasted_content>` span becomes a fenced block.
 const HUMAN = { promptSource: 'typed', origin: { kind: 'human' }, turnOrigin: 'human' }
 function pastedContent(): string {
@@ -546,6 +606,51 @@ function queuedPrompts(): string {
     queued({ prompt: '   ', commandMode: 'prompt', origin: { kind: 'human' } }),
     { type: 'attachment', attachment: { type: 'hook_success', prompt: 'not queued', commandMode: 'prompt' } },
     assistant([text('Tests pass, lint is clean, types check.')])
+  ])
+}
+
+// A transcript is a tree (`parentUuid`). A prompt whose request was cancelled before anything
+// answered it is left as a dead end: no record names it as parent, and the next prompt is attached
+// to the same parent. Those are hidden; everything else is shown, a prompt the model did answer
+// included. `line` gives record `i` the uuid `uid(i)`.
+const uid = (i: number): string => `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`
+const under = (parent: number | null, r: Rec): Rec => ({ ...r, parentUuid: parent === null ? null : uid(parent) })
+function abandonedPrompts(): string {
+  return jsonl([
+    /* 0 */ under(null, user('Rename the helper.')),
+    /* 1 */ under(0, assistant([toolUse('toolu_a1', 'Bash', { command: 'npm test' })])),
+    /* 2 */ under(1, toolResult('toolu_a1', 'all passed')),
+    /* 3 */ under(2, user([text('[Request interrupted by user for tool use]')])),
+    // A queued prompt, then Esc: its request is cancelled and the next prompt takes the same parent.
+    /* 4 */ under(3, user('Also update the docs.')),
+    /* 5 */ meta('file-history-snapshot'),
+    /* 6 */ under(3, user('Also update the docs, and the README.')),
+    /* 7 */ under(6, assistant([text('Docs and README updated.')])),
+    // Sent, cancelled, edited and sent again (an array prompt this time).
+    /* 8 */ under(7, user([text('shp')])),
+    /* 9 */ under(7, user([text('ship it')])),
+    /* 10 */ under(9, assistant([text('Shipped.')])),
+    // Answered, then interrupted and re-sent: the model DID see the first one, so it stays.
+    /* 11 */ under(10, user('Explain the cache.')),
+    /* 12 */ under(11, assistant([text('The cache keeps')])),
+    /* 13 */ under(10, user('Explain the cache briefly.')),
+    /* 14 */ under(13, assistant([text('It keeps the last page.')])),
+    // A raw `/compact` left behind beside its command record: the command record stays.
+    /* 15 */ under(14, user('/compact')),
+    /* 16 */ under(14, isMeta(user(CAVEAT))),
+    /* 17 */ under(16, slash('/compact')),
+    // A later SIDECHAIN record with the same parent does not make a prompt abandoned.
+    /* 18 */ under(17, user('Check the lint.')),
+    /* 19 */ { ...under(17, user('subagent prompt')), isSidechain: true },
+    // Typed while a tool call is pending: the prompt and the call's (rejected) result share a
+    // parent and the answer hangs off the result. The model received the prompt, so it stays.
+    /* 20 */ under(18, assistant([toolUse('toolu_b1', 'Bash', { command: 'npm run lint' })])),
+    /* 21 */ under(20, user('Stop, run the tests instead.')),
+    /* 22 */ under(20, toolResult('toolu_b1', 'rejected')),
+    /* 23 */ under(22, user([text('[Request interrupted by user for tool use]')])),
+    /* 24 */ under(23, assistant([text('Running the tests.')])),
+    // The newest prompt has no answer yet and no sibling: shown.
+    /* 25 */ under(24, user('One more thing.'))
   ])
 }
 
@@ -661,8 +766,10 @@ const INPUTS: Record<string, string> = {
   'bash-mode.jsonl': bashMode(),
   'meta-turns.jsonl': metaTurns(),
   'system-records.jsonl': systemRecords(),
+  'teammate-messages.jsonl': teammateMessages(),
   'pasted-content.jsonl': pastedContent(),
-  'queued-prompts.jsonl': queuedPrompts()
+  'queued-prompts.jsonl': queuedPrompts(),
+  'abandoned-prompts.jsonl': abandonedPrompts()
 }
 
 // ── Plumbing ─────────────────────────────────────────────────────────────────────────────────────
@@ -803,5 +910,246 @@ describe('chat golden fixtures', () => {
     expect(tail.parse.noCompleteLine).toBe(false)
     expect(tail.parse.olderCursor).not.toBeNull()
     expect(JSON.stringify(tail.parse.messages.at(-1))).toContain('What is wrong in this screenshot?')
+  })
+})
+
+// ── A Claude subagent's own transcript (desktop rich read only) ──────────────────────────────────
+// `claude/subagent.jsonl` is HAND-BUILT from the record shapes of real subagent files (Claude Code
+// 2.1.326; see the fixtures README for what was measured and what was edited) — every value is a
+// placeholder. It is read whole (one window from byte 0), not through the phone's pager: the shapes
+// below are drawn only by the desktop ⌘M panel's `rich` read of a subagent file (`subagentFile`),
+// which the phone never asks for. The `plain` and `rich` goldens were written by the parser BEFORE
+// `subagentFile` existed: they pin that a read without it is byte-for-byte what it was.
+describe('claude subagent file (rich + subagentFile)', () => {
+  const FILE = fixture('claude/subagent.jsonl')
+  const buf = (): Buffer => fs.readFileSync(FILE)
+  const parseWhole = (opts?: ChatParseOptions): Omit<ChatWindowParse, 'noCompleteLine'> => {
+    const { noCompleteLine: _n, ...rest } = opts
+      ? parseChatWindow(buf(), 0, claudeChatRecordParser(opts))
+      : parseChatWindow(buf(), 0)
+    return rest
+  }
+  const SUBAGENT: ChatParseOptions = { rich: true, subagentFile: true }
+  /** Absolute byte offset of line `i` of the fixture (a message's `key`). */
+  const lineOffset = (i: number): number => {
+    const lines = buf().toString('utf8').split('\n')
+    return Buffer.byteLength(lines.slice(0, i).map((l) => l + '\n').join(''))
+  }
+  const textOf = (m: { parts: Array<{ kind: string; text?: unknown }> }): string =>
+    m.parts.map((p) => (p.kind === 'text' ? String(p.text) : '')).join('')
+
+  it('without `rich` and `subagentFile` the output is what it was (pre-change snapshots)', () => {
+    golden('claude/subagent.plain.json', serialize(parseWhole()))
+    golden('claude/subagent.rich.json', serialize(parseWhole({ rich: true })))
+    // `subagentFile` is honoured only together with `rich`.
+    expect(parseWhole({ subagentFile: true })).toStrictEqual(parseWhole())
+    expect(parseWhole({ thinking: true, subagentFile: true })).toStrictEqual(parseWhole({ thinking: true }))
+  })
+
+  it('the subagent read matches claude/subagent.subagent.json', () => {
+    golden('claude/subagent.subagent.json', serialize(parseWhole(SUBAGENT)))
+  })
+
+  it("the subagent's first user record is the task, flagged; nothing else is", () => {
+    const { messages } = parseWhole(SUBAGENT)
+    expect(messages[0]).toMatchObject({ role: 'user', task: true, key: lineOffset(1) })
+    expect(textOf(messages[0])).toBe('Run `echo tick` three times, one Bash call per step, then report the count.')
+    expect(messages.filter((m) => m.task === true)).toHaveLength(1)
+    // Off the subagent read the same record is an ordinary user message.
+    for (const opts of [undefined, { rich: true }] as const) {
+      expect(parseWhole(opts).messages.some((m) => 'task' in m)).toBe(false)
+    }
+  })
+
+  it('the fork-context-ref first line yields nothing', () => {
+    const { messages } = parseWhole(SUBAGENT)
+    expect(JSON.parse(buf().toString('utf8').split('\n')[0]).type).toBe('fork-context-ref')
+    expect(messages.some((m) => m.key === 0)).toBe(false)
+  })
+
+  it("the person's queued message to the running subagent is a user message with its prompt", () => {
+    const { messages } = parseWhole(SUBAGENT)
+    const queued = messages.find((m) => m.key === lineOffset(27))
+    const record = JSON.parse(buf().toString('utf8').split('\n')[27])
+    expect(record.attachment).toMatchObject({ type: 'queued_command', origin: { kind: 'human' }, isMeta: true })
+    expect(queued).toMatchObject({ role: 'user', at: Date.parse(record.timestamp) })
+    expect(textOf(queued!)).toBe('Stop ticking and reply with the word DONE.')
+    // A main transcript's rule is untouched: there an `isMeta` queued attachment is a peer message,
+    // and the rich read without `subagentFile` draws nothing for it.
+    expect(parseWhole({ rich: true }).messages.some((m) => m.key === lineOffset(27))).toBe(false)
+  })
+
+  it("the person's message to the finished subagent is a user message without the CLI's wrapper", () => {
+    const { messages } = parseWhole(SUBAGENT)
+    const revived = messages.find((m) => m.key === lineOffset(34))
+    const record = JSON.parse(buf().toString('utf8').split('\n')[34])
+    expect(record).toMatchObject({ type: 'user', isMeta: true, origin: { kind: 'human' } })
+    expect(record.message.content.startsWith('The user sent a new message while you were working:\n')).toBe(true)
+    expect(revived?.role).toBe('user')
+    expect(textOf(revived!)).toBe('Reply with the word AGAIN.')
+  })
+
+  it('no harness text reaches the thread: reminders, wrappers, request blobs, attachments', () => {
+    const all = JSON.stringify(parseWhole(SUBAGENT).messages)
+    for (const s of ['system-reminder', 'The user sent a new message', 'This is how Claude Code', 'Placeholder', 'total_tokens']) {
+      expect(all).not.toContain(s)
+    }
+    expect(parseWhole(SUBAGENT).messages.map((m) => m.role)).toEqual([
+      'user', // the task
+      'assistant', // Bash 1
+      'assistant', // "Tick 1 done."
+      'assistant', // Bash 2
+      'user', // queued: DONE
+      'assistant', // handback
+      'user', // revived: AGAIN
+      'assistant' // handback
+    ])
+  })
+
+  // Last in the block: an UPDATE run writes the goldens above before this looks.
+  it('the directory holds exactly the hand-built input and its three goldens', () => {
+    expect(fs.readdirSync(fixture('claude')).sort()).toEqual([
+      'subagent.jsonl',
+      'subagent.plain.json',
+      'subagent.rich.json',
+      'subagent.subagent.json'
+    ])
+  })
+})
+
+describe('subagent read rules (inline records)', () => {
+  const SUBAGENT: ChatParseOptions = { rich: true, subagentFile: true }
+  const WRAP_HEAD = 'The user sent a new message while you were working:\n'
+  const WRAP_TAIL =
+    '\n\nThis is how Claude Code surfaces messages the user sends mid-turn \u2014 within the running turn, often alongside the next tool result, rather than as a separate conversation turn. Address the message above as you continue this turn.'
+  const side = (r: Rec): Rec => ({ isSidechain: true, ...r })
+  const task = side({ type: 'user', uuid: 't', parentUuid: null, message: { role: 'user', content: 'the task' } })
+  const queued = (prompt: unknown, sourceUuid: string, uuid = `q-${sourceUuid}`): Rec =>
+    side({ type: 'attachment', uuid, attachment: { type: 'queued_command', prompt, source_uuid: sourceUuid, origin: { kind: 'human' }, isMeta: true } })
+  const revived = (content: unknown, uuid: string, extra: Rec = {}): Rec =>
+    side({ type: 'user', uuid, isMeta: true, origin: { kind: 'human' }, message: { role: 'user', content }, ...extra })
+  const parse = (recs: Rec[], opts: ChatParseOptions = SUBAGENT) =>
+    parseChatMessages(recs.map((r) => JSON.stringify(r)), opts)
+  const userTexts = (recs: Rec[], opts?: ChatParseOptions): string[] =>
+    parse(recs, opts)
+      .filter((m) => m.role === 'user')
+      .map((m) => m.parts.map((p) => (p.kind === 'text' ? p.text : '')).join(''))
+
+  it('one bubble per message: an attachment and a user record naming the same message (source_uuid = uuid)', () => {
+    expect(userTexts([task, queued('stop', 'S1'), revived(`${WRAP_HEAD}stop${WRAP_TAIL}`, 'S1')])).toEqual(['the task', 'stop'])
+    // Either order: the user record first, the attachment after it.
+    expect(userTexts([task, revived(`${WRAP_HEAD}stop${WRAP_TAIL}`, 'S1'), queued('stop', 'S1')])).toEqual(['the task', 'stop'])
+    // `sentAsUuid` names the message too (the CLI reads it as a record's identity).
+    expect(userTexts([task, queued('stop', 'S2'), revived(`${WRAP_HEAD}stop${WRAP_TAIL}`, 'u9', { sentAsUuid: 'S2' })])).toEqual([
+      'the task',
+      'stop'
+    ])
+  })
+
+  it('a record that unwraps to nothing does not hide the other form of the same message', () => {
+    // The ids are recorded when a bubble is DRAWN: a blank form (string or array) leaves them free.
+    expect(userTexts([task, revived(`${WRAP_HEAD}${WRAP_TAIL}`, 'S1'), queued('stop', 'S1')])).toEqual(['the task', 'stop'])
+    expect(userTexts([task, revived([{ type: 'text', text: `${WRAP_HEAD}${WRAP_TAIL}` }], 'S1'), queued('stop', 'S1')])).toEqual([
+      'the task',
+      'stop'
+    ])
+    // And the drawn form still suppresses the blank one after it (nothing to draw either way).
+    expect(userTexts([task, queued('stop', 'S1'), revived(`${WRAP_HEAD}${WRAP_TAIL}`, 'S1')])).toEqual(['the task', 'stop'])
+  })
+
+  it('two messages with the same words are two bubbles', () => {
+    expect(userTexts([task, queued('stop', 'S1'), queued('stop', 'S2'), revived(`${WRAP_HEAD}stop${WRAP_TAIL}`, 'S3')])).toEqual([
+      'the task',
+      'stop',
+      'stop',
+      'stop'
+    ])
+  })
+
+  it('strips the system-reminder envelope, appended reminder blocks, and the wrapper', () => {
+    const cases: Array<[string, string]> = [
+      [`<system-reminder>\n${WRAP_HEAD}one${WRAP_TAIL}\n</system-reminder>`, 'one'],
+      [`${WRAP_HEAD}two${WRAP_TAIL}\n<system-reminder>\nharness note\n</system-reminder>`, 'two'],
+      [`${WRAP_HEAD}three\nlines`, 'three\nlines'], // the prefix alone (a changed trailer) still goes
+      ['no wrapper at all', 'no wrapper at all']
+    ]
+    cases.forEach(([content, want], i) => {
+      expect(userTexts([task, revived(content, `r${i}`)])).toEqual(['the task', want])
+    })
+  })
+
+  it('an open reminder tag with no close is left as text, never read as an envelope', () => {
+    // 17 characters: one short of the close tag, where a bare offset compare read "not found" as "at the end".
+    for (const content of ['<system-reminder>', '<system-reminder>half a note']) {
+      expect(userTexts([task, revived(content, 'r1')])).toEqual(['the task', content])
+    }
+  })
+
+  it('an array-content message to the subagent is unwrapped the same way', () => {
+    const msgs = parse([task, revived([{ type: 'text', text: `${WRAP_HEAD}with an image${WRAP_TAIL}` }], 'r1')])
+    expect(msgs[1]).toMatchObject({ role: 'user', parts: [{ kind: 'text', text: 'with an image' }] })
+  })
+
+  it('a queued attachment with an array prompt reads its text blocks', () => {
+    expect(userTexts([task, queued([{ type: 'text', text: 'a' }, { type: 'image' }, { type: 'text', text: 'b' }], 'S1')])).toEqual([
+      'the task',
+      'a\nb'
+    ])
+  })
+
+  it("a fork: the task is the text beside the replayed Agent call's result", () => {
+    const msgs = parse([
+      { type: 'fork-context-ref', agentId: 'a1b2c3d4e5f6a7b8c', parentSessionId: 's', parentLastUuid: 'p', contextLength: 3 },
+      side({
+        type: 'assistant',
+        uuid: 'x',
+        parentUuid: null,
+        message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_f', name: 'Agent', input: { prompt: 'p' } }] }
+      }),
+      side({
+        type: 'user',
+        uuid: 'y',
+        parentUuid: 'x',
+        message: {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'toolu_f', content: [{ type: 'text', text: 'Fork started.' }] },
+            { type: 'text', text: 'the fork task' }
+          ]
+        }
+      })
+    ])
+    expect(msgs.map((m) => m.role)).toEqual(['assistant', 'user'])
+    expect(msgs[1]).toMatchObject({ task: true, parts: [{ kind: 'text', text: 'the fork task' }] })
+    expect(msgs[0].parts[0]).toMatchObject({ kind: 'tool', name: 'Agent', result: 'Fork started.' })
+  })
+
+  it('the task is named only when the read holds the file start, and only on a sidechain record', () => {
+    const body = jsonl([task, side({ type: 'assistant', message: { content: [{ type: 'text', text: 'ok' }] } }), side({ type: 'user', message: { content: 'later' } })])
+    const b = Buffer.from(body)
+    const whole = parseChatWindow(b, 0, claudeChatRecordParser(SUBAGENT)).messages
+    expect(whole.filter((m) => m.task).length).toBe(1)
+    // A window that starts after the first line: its first user record is not the file's first.
+    const from = b.indexOf(0x0a) // the lookbehind byte: the window starts at line 1
+    const tail = parseChatWindow(b.subarray(from), from, claudeChatRecordParser(SUBAGENT)).messages
+    expect(tail.map((m) => m.role)).toEqual(['assistant', 'user'])
+    expect(tail.some((m) => 'task' in m)).toBe(false)
+    // Not a sidechain (not a subagent's record): no task.
+    expect(parse([{ type: 'user', message: { content: 'main prompt' } }]).some((m) => 'task' in m)).toBe(false)
+  })
+
+  it('the first user record is the task whatever it looks like (a task-notification-shaped prompt included)', () => {
+    const msgs = parse([side({ type: 'user', message: { content: '<task-notification><summary>x</summary></task-notification>' } })])
+    expect(msgs).toHaveLength(1)
+    expect(msgs[0]).toMatchObject({ role: 'user', task: true })
+  })
+
+  it('a meta record is never the task, and a hidden meta first record leaves the task to the next', () => {
+    const msgs = parse([
+      side({ type: 'user', isMeta: true, message: { content: '<system-reminder>\nx\n</system-reminder>' } }),
+      task
+    ])
+    expect(msgs).toHaveLength(1)
+    expect(msgs[0]).toMatchObject({ role: 'user', task: true })
   })
 })

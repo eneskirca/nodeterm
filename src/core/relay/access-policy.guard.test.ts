@@ -11,7 +11,7 @@ import type { TeamRole } from './team-store'
 
 const ROOT = path.resolve(__dirname, '../../..')
 const read = (p: string) => fs.readFileSync(path.join(ROOT, p), 'utf8').replace(/\r\n/g, '\n')
-const BUILDERS = ['buildRealApi', 'buildFilesApi', 'buildGitHubApi', 'buildAgentApi', 'buildCanvasApi', 'buildPresenceApi', 'buildClaudeApi', 'buildHostedApi']
+const BUILDERS = ['buildRealApi', 'buildFilesApi', 'buildGitHubApi', 'buildAgentApi', 'buildCanvasApi', 'buildPresenceApi', 'buildClaudeApi', 'buildHostedApi', 'buildSeatApi']
 
 function body(src: string, fn: string): string {
   const start = src.indexOf(`export function ${fn}(`)

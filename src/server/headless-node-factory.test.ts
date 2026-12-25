@@ -35,6 +35,7 @@ import {
   type HeadlessPty,
   type HeadlessWorkspace
 } from './headless-node-factory'
+import { STICKY_NODE_MIN_SIZE, STICKY_NODE_SIZE } from '../shared/default-node-size'
 
 class FakePty implements HeadlessPty {
   readonly creates: PtyCreateOptions[] = []
@@ -177,13 +178,17 @@ describe('HeadlessNodeFactory', () => {
   /** Stations with unfinished handed-over work (core/station-handover.ts), as the tracker answers. */
   let handedOver: Set<string>
 
+  /** Per-test settings on top of the defaults; reset before each test. */
+  let settingsOverride: Partial<Settings> = {}
   const settings = (): Settings => ({
     ...DEFAULT_SETTINGS,
     // Makes command expectations independent of the local Claude version probe.
-    claudePermissionMode: 'manual'
+    claudePermissionMode: 'manual',
+    ...settingsOverride
   })
 
   beforeEach(async () => {
+    settingsOverride = {}
     dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nodeterm-headless-factory-'))
     projectDir = path.join(dataDir, 'project')
     fs.mkdirSync(projectDir, { recursive: true })
@@ -1576,6 +1581,20 @@ describe('HeadlessNodeFactory', () => {
     expect(published.filter((node) => node.id === id)).toHaveLength(2)
   })
 
+  it('creates a sticky at the per-kind default size, clamped like the renderer', async () => {
+    const sizeOf = async (ref: string): Promise<unknown> => {
+      const reply = await factory.sticky('term-source', { node: ref, create: 'yes', text: 'x' })
+      const id = (reply.result as { id: string }).id
+      const workspace = await store.load({ sideline: false })
+      return workspace.projects[0].nodes.find((node) => node.id === id)?.size
+    }
+    expect(await sizeOf('Built-in')).toEqual(STICKY_NODE_SIZE)
+    settingsOverride = { defaultNodeSizes: { sticky: { width: 400, height: 320 } } }
+    expect(await sizeOf('Configured')).toEqual({ width: 400, height: 320 })
+    settingsOverride = { defaultNodeSizes: { sticky: { width: 1, height: 99999 } } }
+    expect(await sizeOf('Clamped')).toEqual({ width: STICKY_NODE_MIN_SIZE.width, height: 1600 })
+  })
+
   it('refuses a non-v1 agent before a node or PTY is created', async () => {
     const reply = await factory.openAgent('term-source', { agent: 'grok' }, true)
     expect(reply).toMatchObject({ ok: false, error: expect.stringContaining('claude|codex|gemini') })
@@ -1678,6 +1697,35 @@ describe('HeadlessNodeFactory', () => {
     expect(reply.ok).toBe(true)
     const id = (reply.result as { id: string }).id
     expect(pty.sends).toEqual([{ nodeId: id, text: "claude 'brief'" }])
+  })
+
+  // Issue #1423: the node carries ONE `accountId` for either builtin, so a Claude opener's account
+  // id used to be copied onto a Codex node, which the Codex scope gate refuses at spawn.
+  describe('open-agent inherits the opener’s account only into the same provider', () => {
+    const openedBy = async (accountId: string, agent: string): Promise<CanvasNodeState> => {
+      const ws = await store.load({ sideline: false })
+      ws.projects[0].nodes = ws.projects[0].nodes.map((n) =>
+        n.id === 'term-source' ? { ...n, accountId } : n
+      )
+      await store.save(ws)
+      const reply = await factory.openAgent('term-source', { agent, prompt: 'brief' }, true)
+      expect(reply.ok).toBe(true)
+      const id = (reply.result as { id: string }).id
+      return (await store.load({ sideline: false })).projects[0].nodes.find((n) => n.id === id)!
+    }
+
+    it('does not hand a Claude account id to a Codex node', async () => {
+      expect((await openedBy('claude-acct', 'codex')).accountId).toBeUndefined()
+    })
+
+    it('still hands a Claude account to a Claude node', async () => {
+      expect((await openedBy('claude-acct', 'claude')).accountId).toBe('claude-acct')
+    })
+
+    it('hands a Codex account to a Codex node', async () => {
+      settingsOverride = { codexAccounts: [{ id: 'cx1', label: 'cx1' }] }
+      expect((await openedBy('cx1', 'codex')).accountId).toBe('cx1')
+    })
   })
 
   it('refuses --run-now with --after on open-terminal before anything is created, saved or sent (#925)', async () => {

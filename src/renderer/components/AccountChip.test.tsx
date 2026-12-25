@@ -54,7 +54,7 @@ beforeEach(() => {
   useSettings.setState({ settings: { ...DEFAULT_SETTINGS, claudeAccounts: accounts } })
   // `useSystemAccount.ensure()` fires as soon as a chip could be shown.
   ;(window as unknown as { nodeTerminal: unknown }).nodeTerminal = {
-    usage: { fetch: async () => ({ email: 'me@example.com' }) }
+    usage: { fetch: async () => ({ email: 'me@example.com' }), onUpdate: () => () => {} }
   }
 })
 
