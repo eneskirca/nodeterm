@@ -84,7 +84,7 @@ beforeEach(() => {
     remove: vi.fn(async () => {})
   }
   ;(window as unknown as { nodeTerminal: unknown }).nodeTerminal = {
-    usage: { fetch: async () => null },
+    usage: { fetch: async () => null, onUpdate: () => () => {} },
     ssh: { list: async () => [prod, idle] },
     settings: { save: async () => {} },
     codexAccounts: codexApi,

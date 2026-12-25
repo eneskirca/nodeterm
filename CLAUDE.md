@@ -7015,6 +7015,13 @@ bridges enter live state only via `appendBridgeEdges`) and the server
   after a 429 spent the budget twice. The service holds each account row's last good numbers
   (`holdLastGoodProvider`). The SSH Codex reader has no cooldown yet.
 
+- **The system account's email has one source in the renderer** (`state/systemAccount.ts`, issue
+  #1539), fed by every system usage snapshot. Never read it off a snapshot or a one-time fetch: it
+  once stayed on the previous login until a restart. A snapshot with no email clears it only when
+  `unavailable` (no usable login); `ok`/`error` without one keep it. In core, a cached read is
+  served only while `loginKey` (email + organization in the identity file) still matches, checked
+  on demand: `usage.fetch`, window focus, opening Settings → Accounts or the popover. No file poll.
+
 - **Remote usage** (SSH hosts, `src/core/usage/remote-claude-usage.ts`) — the source behind the
   SSH scope above. v1 excluded remote accounts, which left a user whose Claude only ever runs on a
   server staring at an empty indicator while the host had perfectly good numbers.

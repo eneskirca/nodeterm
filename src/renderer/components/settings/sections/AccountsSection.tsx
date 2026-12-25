@@ -440,7 +440,11 @@ export function AccountsSection({ isActive }: { isActive: boolean }): React.JSX.
   const codexAccounts = useSettings((s) => s.settings.codexAccounts)
   const systemLabelSetting = useSettings((s) => s.settings.systemAccountLabel)
   const systemEmail = useSystemAccount((s) => s.email)
-  useEffect(() => useSystemAccount.getState().ensure(), [])
+  // Asked again each time the section is opened, so a `claude /login` done since shows here at once.
+  useEffect(() => {
+    useSystemAccount.getState().ensure()
+    if (isActive) useSystemAccount.getState().refresh()
+  }, [isActive])
   const systemCodexEmail = useSystemCodexAccount((s) => s.email)
   const remoteSystemCodexEmails = useSystemCodexAccount((s) => s.remoteEmails)
   useEffect(() => useSystemCodexAccount.getState().ensure(), [])

@@ -48,7 +48,7 @@ beforeEach(() => {
   // system Codex identity on mount — stubbed so those effects resolve instead of throwing on an
   // absent bridge member (the throw takes the whole section down with it, colors included).
   ;(window as unknown as { nodeTerminal: unknown }).nodeTerminal = {
-    usage: { fetch: async () => null },
+    usage: { fetch: async () => null, onUpdate: () => () => {} },
     ssh: { list: async () => [] },
     codexAccounts: { systemIdentity: async () => null, identity: async () => null },
     // Every swatch click is a `useSettings.update()`, which schedules a real 300 ms coalesced
