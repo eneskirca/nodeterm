@@ -302,6 +302,16 @@ anything else. Board-level fields survive every transform — `pullLinks` is one
   never shared (`core/relay/share-root.ts`). A UI that hides an option is convenience; the policy in
   `core/relay/` is the gate. See "Remote access" and "Hosted team relay" in `CLAUDE.md`.
 
+- **An event about the host's OTHER projects is addressed, never broadcast.** `broadcast` reaches
+  every relay peer, and the outbound filters are not a net under it: a hosted Editor's filter passes
+  every event (`filterOutboundEvent`). Send to `wholeWorkspacePeers.ids()`
+  (`core/relay/whole-workspace-peers.ts` — open, bound to no project, under no per-session policy)
+  with `sendTo`, and keep the payload empty when the peer can re-ask through a request that is
+  already scoped: the tab-bar nudge (`relay:seat:tabs-changed`) carries nothing and the seat reloads
+  the workspace. A new channel named in a relay api builder must be classified in BOTH
+  `access-policy.ts` and `scoped-guest-policy.ts`; add the builder to the guards' `BUILDERS` lists
+  or they never see it. See "Following the host's tab bar" in `docs/remote-sessions.md`.
+
 - **Branch labels describe a checkout on one core.** Share existing status reads through
   `renderer/state/gitBranches.ts`; do not cache a branch forever by project id or copy a project
   branch onto worktree nodes. Source, Sessions and worktree headers consume the same observations,
@@ -825,7 +835,8 @@ anything else. Board-level fields survive every transform — `pullLinks` is one
 
 - **Never write `chmod <mode> -- <file>` into a remote command.** macOS (BSD) chmod stops parsing
   options at the mode, so the `--` becomes a file operand and the command fails there while passing
-  on Linux. To test it on Linux, put a `POSIXLY_CORRECT=1` wrapper around GNU chmod first on PATH.
+  on Linux. To test it on Linux, put `installBsdChmod` (`src/main/bsd-chmod.test-stand-in.ts`)
+  first on PATH; a `POSIXLY_CORRECT=1` wrapper does nothing on Ubuntu 26.04.
 
 - **A write ack is a claim about a WRITE, never about what the remote now holds.** Do not retire
   state that records "the server still needs to be told X" just because the write returned true.

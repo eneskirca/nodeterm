@@ -14,6 +14,7 @@ import { isLaunchShell } from '@shared/agents/pane'
 import { createLaunchWriter, deliverInitialLaunch, launchCommand, registerLaunchWriter } from '../terminal/launch-command'
 import { trustsFreshShell } from '@shared/launch-trust'
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { sessionNameFromTitle } from '../lib/sessionTitle'
 import { NODE_MIN_SIZES } from '../lib/nodeSizing'
 import {
   Handle,
@@ -107,7 +108,7 @@ import {
   applyLiveOptions,
   xtermOptionsFromSettings,
   SHIFT_ENTER_SEQ,
-  CO_ATTACH_MOUSE_SEQ,
+  coAttachModesSeq,
   CO_ATTACH_ALT_SCREEN_SEQ,
   type SessionLife
 } from '../terminal/terminal-config'
@@ -3645,11 +3646,12 @@ export function TerminalNode({
     if (!parked && showStatus) {
       cleanups.push(
         term.onTitleChange((t) => {
-          const title = t.trim()
-          // Ignore path/prompt-like titles (e.g. "user@host: ~/dir") which aren't session names.
+          // Without the CLI's spinner frame, or every frame is a new name and a write of the whole
+          // persisted status table (see sessionNameFromTitle, which also drops path/prompt titles).
           // This feeds the `session` chip only; the node title is synced from the transcript's
           // authoritative session name instead (see the readSessionName effect below).
-          if (title && !/[/:~]/.test(title)) agentStatusStore.getState().setSession(id, title)
+          const name = sessionNameFromTitle(t)
+          if (name) agentStatusStore.getState().setSession(id, name)
         }).dispose
       )
     }
@@ -3796,6 +3798,7 @@ export function TerminalNode({
           screen,
           cursor,
           coAttachMouse,
+          coAttachPaste,
           coAttachAltScreen,
           tmuxClient,
           persistent,
@@ -4091,11 +4094,14 @@ export function TerminalNode({
               term.write(cursorPlacementSeq(cursor))
             }
           }
-          // A CO-ATTACH JOINER (a second window on this node — rare on the canvas, but possible)
-          // missed the mouse-tracking mode tmux only emits at its own attach, so it can't
-          // wheel-scroll tmux history. Enable it (see CO_ATTACH_MOUSE_SEQ). Only ever set on a join,
+          // A CO-ATTACH JOINER (a second window on this node, or this window after a reload — it
+          // re-joins its own still-attached tmux client) missed the modes the stream set before it
+          // subscribed: tmux's mouse tracking, so it can't wheel-scroll tmux history, and bracketed
+          // paste, so a multi-line paste would go out unframed and submit line by line (issue
+          // #1480). Enable what core says is on (see `coAttachModesSeq`). Only ever set on a join,
           // so this never fires on the solo spawn / warm-reattach-with-own-tmux-client path.
-          if (coAttachMouse) term.write(CO_ATTACH_MOUSE_SEQ)
+          const joinModes = coAttachModesSeq({ coAttachMouse, coAttachPaste })
+          if (joinModes) term.write(joinModes)
           // A restart we did not ask for: say why once, before the new session's output lands (the
           // gate below is still shut). We JOIN the replacement session, so tmux — which already has
           // a client — does not redraw for us. AFTER the seed, never before it: a joiner enters the

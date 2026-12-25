@@ -377,3 +377,43 @@ describe('buildRelayApi — canvasAuthority (which projects publish even when al
     expect(t.sent).toEqual([])
   })
 })
+
+// Issue #1507: a seat's tabs follow the host's tab bar. The host nudges, the seat reloads.
+describe('buildRelayApi — a seat hears when the host’s tab bar changes', () => {
+  let saved: unknown
+  beforeEach(() => {
+    saved = (globalThis as Record<string, unknown>).window
+    ;(globalThis as Record<string, unknown>).window = { nodeTerminal: fakeLocalApi().local }
+  })
+  afterEach(() => {
+    ;(globalThis as Record<string, unknown>).window = saved
+  })
+  const nudge = JSON.stringify({ t: 'ev', channel: IPC.relaySeatTabsChanged, args: [] })
+
+  it('a Team Access tab is told, including a nudge that landed before it subscribed', () => {
+    const t = new FakeTransport()
+    const { api } = buildRelayApi('conn-1', t)
+    // The host changed a tab between this tab's workspace load and its subscription: held, then
+    // delivered, so the change is not missed until the next one.
+    t.emit(nudge)
+    let seen = 0
+    const off = api.seat!.onTabsChanged(() => seen++)
+    expect(seen).toBe(1)
+    t.emit(nudge)
+    expect(seen).toBe(2)
+    off()
+    t.emit(nudge)
+    expect(seen).toBe(2)
+  })
+
+  it('subscribing sends the host nothing: there is no request to refuse or to answer', () => {
+    const t = new FakeTransport()
+    buildRelayApi('conn-1', t).api.seat!.onTabsChanged(() => {})
+    expect(t.sent).toEqual([])
+  })
+
+  it('a hosted tab has no seat api: its tabs follow the team’s shared set instead', () => {
+    const { api } = buildRelayApi('conn-1', new FakeTransport(), { hosted: true })
+    expect('seat' in api).toBe(false)
+  })
+})

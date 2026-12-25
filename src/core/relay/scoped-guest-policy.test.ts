@@ -409,6 +409,9 @@ describe('scoped guest — what it receives', () => {
     expect(filterScopedEvent(ev(IPC.workspaceExternalChange, { id: 'beta' }), s, owners)).toBe(false)
     // A hosted team's shared set: a viewer of a hosted team receives it, a Team Access guest never.
     expect(filterScopedEvent(ev(IPC.relayHostedSharedChanged, { projectIds: ['alpha', 'beta'] }), s, owners)).toBe(false)
+    // The host's tab-bar nudge is about its OTHER projects: a seat hears it, a scoped guest never
+    // (issue #1507) — not even its timing.
+    expect(filterScopedEvent(ev(IPC.relaySeatTabsChanged), s, owners)).toBe(false)
   })
   it("a scoped guest's snapshot holds only its project's nodes", () => {
     const hooks = scopedGuestHooks('alpha', deps())

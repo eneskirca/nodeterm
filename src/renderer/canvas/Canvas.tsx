@@ -249,6 +249,7 @@ import { effectiveAccountId, observationIsRemote, type ObservationOrigin } from 
 import { reopenVariants } from '../lib/reopenVariants'
 import { modelsForAgent, type GatewayModel } from '@shared/agents/model-gateway'
 import { useModelGateway } from '../state/modelGateway'
+import { confirmUnknownModel, modelCheckApplies } from '../lib/modelRefusal'
 import { viewportAtZoom } from '../lib/zoomReset'
 import { containerOrigin, snapPointInRootSpace } from '../lib/gridSnap'
 import { zoomFromPct } from '../lib/zoomPresets'
@@ -419,11 +420,13 @@ import {
 } from '../lib/projectOpen'
 import {
   absolutePosition,
+  flyToNodeFocus,
+  flyToPoint,
   isMeasured,
   nodeFitRect,
-  viewportForNodeFocus,
   type FocusableNode
 } from '../lib/nodeFocus'
+import { createCameraFlight } from '../lib/cameraFlight'
 import { NODE_MAXIMIZE_MARGIN_PX, maximizeTargetRect } from '../lib/nodeMaximize'
 import { measurePinnedInsets, type ScreenInsets } from '../lib/pinnedInsets'
 import { measureMaximizeInsets, MAXIMIZE_CHROME_SELECTOR } from '../lib/maximizeInsets'
@@ -594,6 +597,7 @@ import {
   hasPermissionMode,
   PERMISSION_MODE_LABELS,
   type AgentId,
+  type BuiltinAgentId,
   type AgentPermissionMode
 } from '@shared/agents/config'
 import { comparablePath, type OpenLinkAcceptResult, type OpenLinkChoice, type OpenLinkPrompt } from '@shared/open-link'
@@ -686,6 +690,7 @@ import { createHostedJoiner, type HostedJoiner, type HostedMountOutcome } from '
 import { createTeamTabs, reconcileTeamTabs, type TeamTabs } from '../lib/hostedTeamTabs'
 import { isOpenTab, teamTabStoreOps } from '../lib/hostedTeamTabStore'
 import { relayTabPlacer, seatMount } from '../lib/relayTabPlacer'
+import { followSeatTabs } from '../lib/seatTabFollow'
 import { HOSTED_APPROVAL_WAIT_MS, isReadOnlyRole, stripIpcPrefix, viewerBannerText } from '../lib/hostedTeam'
 import { answerHostedRequest, type HostedAnswer } from '../lib/hostedOwner'
 import { headRequest, type QueuedRequest } from '../lib/hostedPendingQueue'
@@ -987,7 +992,7 @@ import {
   registerActiveCanvasAccountMover
 } from '../lib/accountRemoval'
 import type { CodexAccount } from '@shared/codex-account'
-import { useSystemCodexAccount } from '../state/systemCodexAccount'
+import { refreshSystemCodexFor, useSystemCodexAccount } from '../state/systemCodexAccount'
 import { kanbanSessionsFrom, toKanbanSession } from './toKanbanSession'
 import { boardVerbReply } from '../lib/boardVerb'
 import type { TeamStation } from '../lib/teamProgress'
@@ -1320,16 +1325,24 @@ const NO_KANBAN_SESSIONS: KanbanSession[] = []
 // the entire canvas), but the minimap's working/attention/unread strokes DO need to track those
 // flips live; a fresh `nodeStrokeColor` identity per status change is what busts React Flow's
 // internal MiniMap memo so it repaints. Re-render cost is confined to this component.
-function StatusAwareMiniMap({ onNodeDoubleClick }: { onNodeDoubleClick: (node: Node) => void }) {
+function StatusAwareMiniMap({
+  onNodeDoubleClick,
+  onPanTo
+}: {
+  onNodeDoubleClick: (node: Node) => void
+  onPanTo: (position: { x: number; y: number }) => void
+}) {
   const statusById = useAgentStatus((s) => s.byId)
-  const { setCenter, getZoom } = useReactFlow()
   // React Flow's MiniMap only pans on drag (`pannable`) — a plain click is a no-op unless
   // wired up. `position` arrives already converted to flow coordinates.
+  //
+  // The pan is Canvas's (`panToPoint`), not a `setCenter` at `getZoom()` here: a double-click is
+  // this click FIRST and the node's double-click a moment later, so the "go to node" always starts
+  // while this pan is still in the air, and a zoom read off the live camera there is a mid-flight
+  // one (issue #1401; see lib/cameraFlight).
   const onMinimapClick = useCallback(
-    (_e: React.MouseEvent, position: { x: number; y: number }) => {
-      setCenter(position.x, position.y, { zoom: getZoom(), duration: 300 })
-    },
-    [setCenter, getZoom]
+    (_e: React.MouseEvent, position: { x: number; y: number }) => onPanTo(position),
+    [onPanTo]
   )
   // The MiniMap has no double-click prop; `detail === 2` is the second click of a
   // double-click. stopPropagation keeps the svg-level click handler above from
@@ -2087,6 +2100,13 @@ export function Canvas() {
     getNodes,
     getNodesBounds
   } = useReactFlow()
+  // Camera travel ("go to node", breadcrumb steps, the minimap click) flies through this, and a
+  // travel that keeps the zoom asks IT which zoom that is: mid-flight the live `getZoom()` is a
+  // pulled-out value nobody chose (issue #1401; see lib/cameraFlight). `onMove` feeds it.
+  const cameraFlight = useMemo(
+    () => createCameraFlight({ getZoom, setViewport }),
+    [getZoom, setViewport]
+  )
 
   // `--nt-zoom` on React Flow's root: the resize grab zones size themselves in screen px with it.
   const rfStore = useStoreApi()
@@ -5640,6 +5660,19 @@ export function Canvas() {
             } catch {
               off() // the session is already gone: nothing to follow
             }
+          }
+          // A seat follows its host's tab bar the same way (issue #1507): the host nudges when it
+          // opens or closes a project, and the seat's tabs change to what a fresh connect would
+          // open. Held by the session like the hosted subscription above (lib/seatTabFollow.ts);
+          // an older host never nudges, and the tabs then stay as this mount left them.
+          if (!hosted && api) {
+            followSeatTabs(teamTabs, {
+              projectId: tab.projectId,
+              sessionId: tab.sessionId,
+              label,
+              api,
+              notice: (text) => setNotice({ kind: 'info', text })
+            })
           }
           return hosted ? { projectId: tab.projectId, projectIds: tab.projectIds } : null
         })
@@ -9898,12 +9931,21 @@ export function Canvas() {
       if (!rect || !wrap) return
       const box = wrap.getBoundingClientRect()
       // `focusZoomToNode` off: keep the zoom the user settled on and only pan — the node still
-      // lands in the middle, only the rescale is dropped.
-      const keepZoom = useSettings.getState().settings.focusZoomToNode ? undefined : getZoom()
-      const viewport = viewportForNodeFocus(node, rect, box, keepZoom)
-      if (viewport) void setViewport(viewport, { duration: 300 })
+      // lands in the middle, only the rescale is dropped. WHICH zoom that is, is the flight's to
+      // say (`cameraFlight.restingZoom()` inside `flyToNodeFocus`), never `getZoom()`: a second
+      // travel started while the first is still in the air would keep its mid-flight zoom-out.
+      flyToNodeFocus(cameraFlight, node, rect, box, useSettings.getState().settings.focusZoomToNode)
     },
-    [setViewport, getInternalNode, getZoom]
+    [cameraFlight, getInternalNode]
+  )
+
+  /** The minimap click: pan to a point, zoom kept. Same flight, same rule as `frameNode`. */
+  const panToPoint = useCallback(
+    (point: { x: number; y: number }) => {
+      const { width, height } = rfStore.getState()
+      flyToPoint(cameraFlight, point, width, height)
+    },
+    [cameraFlight, rfStore]
   )
 
   const goToNode = useCallback(
@@ -11286,6 +11328,9 @@ export function Canvas() {
         .settings.codexAccounts.filter(
           (a) => !a.pending && (codexHostKey ? a.host === codexHostKey : !a.host)
         )
+      // This menu is already built when the answer lands, so a login that changed while the window
+      // kept focus shows in the next one.
+      if (codexAccountsHere.length > 0) refreshSystemCodexFor(codexHostKey, connectedProjectIdForHost)
       const codexSystemLabel = systemAccountDisplayOn(
         codexHostKey,
         { email: useSystemCodexAccount.getState().email },
@@ -11827,6 +11872,9 @@ export function Canvas() {
   const gestureSettleRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const onMove = useCallback(
     (_e: unknown, vp: Viewport) => {
+      // FIRST, and for every move: this is how a camera flight learns that something else (a
+      // wheel, a pinch, another command) took the camera, and stops answering for its zoom.
+      cameraFlight.noteMove()
       viewportRef.current = vp
       markDirty()
       // SYNCHRONOUS, and deliberately OUTSIDE the coalescing rAF below. React Flow applies the
@@ -11865,7 +11913,7 @@ export function Canvas() {
         })
       }
     },
-    [markDirty]
+    [markDirty, cameraFlight]
   )
 
   // Focus a node by id (notification click): select + center it; if it lives in another
@@ -13366,6 +13414,72 @@ export function Canvas() {
       if (!prWaitPre.ok) {
         reply({ ok: false, error: prWaitPre.error })
         return
+      }
+      // `--model` (issue #519): refused at open time ONLY on a confident negative — the model
+      // gateway's catalogue is a finished read of the current settings, the agent launches through
+      // that gateway, and the id is not on it (lib/modelRefusal.ts lists every pass-through). Asked
+      // HERE, once, for the project the node opens in, before any path reads the store (the
+      // project launch-info lookup may cost a round trip). Dry runs get the same answer.
+      const modelRefusalFor = async (
+        agentId: string,
+        model: string | undefined,
+        project: Project | undefined
+      ): Promise<string | null> => {
+        const st = useSettings.getState().settings
+        const gw = useModelGateway.getState()
+        const input = {
+          agentId,
+          model,
+          catalogue: { models: gw.models, status: gw.status, forKey: gw.forKey },
+          gateway: st.modelGateway,
+          launchMode: st.agentLaunchMode,
+          relay: !!project?.remote,
+          ssh: !!project?.ssh,
+          launchOverride: st.agentLaunchCommands?.[agentId as BuiltinAgentId]
+        }
+        if (!project || !modelCheckApplies(input)) return null
+        if (!projectLaunchInfoNow(project.id)) await ensureProjectLaunchInfo(project.id)
+        return confirmUnknownModel({ ...input, projectInfo: projectLaunchInfoNow(project.id) }, () =>
+          gw.reread(st.modelGateway)
+        )
+      }
+      if (issueOpen && openScopePre?.ok) {
+        const modelErr = await modelRefusalFor(
+          verb === 'open-agent' ? (args.agent ?? '') : 'claude',
+          args.model,
+          openProjectPre
+        )
+        if (modelErr) {
+          reply({ ok: false, error: `${verb}: ${modelErr}` })
+          return
+        }
+      }
+      // spawn-team's per-role `model`, HERE for the same reason: its body reads the live canvas and
+      // the active project after this, and an await in there could land the team in another tab. A
+      // team the parser refuses is left to the verb body, which says why. The first refused role
+      // refuses the whole team.
+      if (verb === 'spawn-team') {
+        const scope = issueFlagScope({
+          targetId: undefined,
+          sourceNodeId,
+          liveNodes: nodesRef.current,
+          projects: useProjects.getState().projects,
+          activeProjectId: useProjects.getState().activeProjectId
+        })
+        const teamProject = scope.ok ? useProjects.getState().getProject(scope.projectId) : undefined
+        const known = new Set<string>([
+          ...BUILTIN_AGENT_IDS,
+          ...useSettings.getState().settings.customAgents.map((c) => c.id)
+        ])
+        const spec = parseTeamSpec(args.team ?? '', known)
+        for (const [ri, r] of (spec.ok ? spec.roles : []).entries()) {
+          const modelErr = await modelRefusalFor(r.agent, r.model, teamProject)
+          if (modelErr) {
+            const role = r.title ? `"${r.title}"` : `#${ri + 1}`
+            reply({ ok: false, error: `spawn-team: role ${role}: ${modelErr}` })
+            return
+          }
+        }
       }
       const prHoldPre = prWaitPre.hold
       // What the replies add: the wait, and any `:merged` wait that was already met when armed.
@@ -20048,7 +20162,7 @@ export function Canvas() {
               useReactFlow, which throw outside the provider — and cursors are flow coordinates. */}
           <PresenceLayer />
           <MinimapDock>
-            <StatusAwareMiniMap onNodeDoubleClick={goToNode} />
+            <StatusAwareMiniMap onNodeDoubleClick={goToNode} onPanTo={panToPoint} />
           </MinimapDock>
         </ReactFlow>
         </OwningProjectContext.Provider>

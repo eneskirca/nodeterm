@@ -177,6 +177,10 @@ describe('buildShortcutSections — platform and non-command rows', () => {
     expect(labelsOf(browser)).not.toContain('Jump to project')
   })
 
+  it('says that Shift+1 needs canvas focus (#1399)', () => {
+    expect(rowFor(build(() => []), 'Fit view (while the canvas has focus)')).toEqual(['⇧', '1'])
+  })
+
   it('swaps the drag rows with settings.canvasDragMode', () => {
     const select = build(() => [], { dragMode: 'select' })
     expect(rowFor(select, 'Box-select (touch to select)')).toEqual(['Left-drag'])
