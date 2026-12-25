@@ -96,3 +96,34 @@ it('keeps the generic text where the shell has no Codex accounts', async () => {
     email: emails[ctx?.projectId ?? 'local']
   }))
 })
+
+it('a managed account logged in as someone else shows, and saves, the new email', async () => {
+  const usageRead = vi.fn(async (id?: string) => (id ? { email: 'b@example.com', status: 'ok', limits: [] } : null))
+  Object.assign(window.nodeTerminal, {
+    usage: { fetch: usageRead, onUpdate: () => () => {} },
+    codexAccounts: { systemIdentity, identity: async () => ({ email: 'd@example.com' }) }
+  })
+  useSettings.setState({
+    settings: {
+      ...DEFAULT_SETTINGS,
+      claudeAccounts: [{ id: 'cl', label: 'Work', email: 'a@example.com', createdAt: 1 }],
+      codexAccounts: [
+        { id: 'cx', label: 'c@example.com', email: 'c@example.com' },
+        { id: 'cr', label: 'Host', email: 'c@example.com', host: BOX }
+      ]
+    }
+  })
+  await show(false)
+  expect(usageRead).not.toHaveBeenCalledWith('cl')
+  await show(true)
+  const { claudeAccounts, codexAccounts } = useSettings.getState().settings
+  expect(claudeAccounts).toEqual([{ id: 'cl', label: 'Work', email: 'b@example.com', createdAt: 1 }])
+  expect(codexAccounts).toEqual([
+    { id: 'cx', label: 'd@example.com', email: 'd@example.com' },
+    { id: 'cr', label: 'Host', email: 'd@example.com', host: BOX }
+  ])
+  expect(panel(false)).toContain('b@example.com')
+  expect(panel(true)).toContain('d@example.com')
+  // The write does not start another round of reads.
+  expect(usageRead.mock.calls.filter(([id]) => id === 'cl')).toHaveLength(1)
+})

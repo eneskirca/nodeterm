@@ -14,6 +14,7 @@ import {
 import { useSettings } from '../../../state/settings'
 import { useSystemAccount } from '../../../state/systemAccount'
 import { useSystemCodexAccount } from '../../../state/systemCodexAccount'
+import { refreshLocalManagedEmails, refreshRemoteCodexEmails } from '../../../state/managedAccountEmail'
 import { isAccountLoginNode } from '../../../state/workspace'
 import { NODE_COLOR_SECTIONS } from '@shared/node-colors'
 import { useProjects } from '../../../state/projects'
@@ -443,7 +444,9 @@ export function AccountsSection({ isActive }: { isActive: boolean }): React.JSX.
   // Asked again each time the section is opened, so a `claude /login` done since shows here at once.
   useEffect(() => {
     useSystemAccount.getState().ensure()
-    if (isActive) useSystemAccount.getState().refresh()
+    if (!isActive) return
+    useSystemAccount.getState().refresh()
+    refreshLocalManagedEmails()
   }, [isActive])
   const systemCodexEmail = useSystemCodexAccount((s) => s.email)
   const remoteSystemCodexEmails = useSystemCodexAccount((s) => s.remoteEmails)
@@ -546,6 +549,7 @@ export function AccountsSection({ isActive }: { isActive: boolean }): React.JSX.
       const projectId = connectedProjectIdForHost(host)
       if (projectId) useSystemCodexAccount.getState().refreshRemote(host, projectId)
     }
+    refreshRemoteCodexEmails(connectedProjectIdForHost)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isActive, remoteTargets.map(([h]) => h).join('|'), sshByProject])
 
