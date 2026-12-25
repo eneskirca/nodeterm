@@ -2,11 +2,13 @@ import { describe, it, expect } from 'vitest'
 import {
   hudGeometry,
   hudPlacement,
+  pickHudDisplay,
   HUD_EDGE_MARGIN,
   HUD_PANEL_WIDTH,
   NOTCH_BAR_FLOOR,
   HUD_WINDOW_HEIGHT,
   PILL_TOP_GAP,
+  type HudDisplay,
   type HudGeometryInput,
   type HudPlacementInput
 } from './notch-hud-geometry'
@@ -200,5 +202,71 @@ describe('hudPlacement — the expanded panel stays on screen', () => {
     // Narrower than the panel itself: still on screen at 0, never negative.
     expect(hudPlacement(place({ align: 'right', width: 300, notchCenterX: 150 })).panelLeft).toBe(0)
     expect(hudPlacement(place({ align: 'center', width: 300, notchCenterX: 150 })).panelLeft).toBe(0)
+  })
+})
+
+// ---- Which display ------------------------------------------------------------------------
+
+/** One display of an arrangement: `x`/`y` are its origin in the shared desktop space, where the
+ *  PRIMARY display is always at 0,0 (so making another display primary moves every origin). */
+function screenAt(x: number, y: number, width: number, height: number, menuBar: number, internal: boolean): HudDisplay {
+  return { bounds: { x, y, width, height }, workArea: { x, y: y + menuBar, width, height: height - menuBar }, internal }
+}
+
+/** Fake of the two `screen` reads the picker makes; `displays[0]` is the primary one. */
+function arrangement(...displays: HudDisplay[]): Parameters<typeof pickHudDisplay>[0] {
+  return { getPrimaryDisplay: () => displays[0], getAllDisplays: () => displays }
+}
+
+/** Placement and shape at the default settings, the way the controller chains the pure functions. */
+function drawn(screen: Parameters<typeof pickHudDisplay>[0]): { x: number; y: number; width: number; fused: boolean } {
+  const g = hudGeometry({ ...pickHudDisplay(screen), notchWidth: 168, offsetY: 0 })
+  return { x: g.x, y: g.y, width: g.width, fused: hudPlacement({ ...g, align: 'center', offsetY: 0 }).fused }
+}
+
+describe('pickHudDisplay — which display the HUD is on, and the shape it takes there (issue #1277)', () => {
+  it('built-in only: fused to its notch', () => {
+    expect(drawn(arrangement(screenAt(0, 0, 1512, 982, 37, true)))).toEqual({ x: 0, y: 0, width: 1512, fused: true })
+  })
+
+  it('external primary, notched built-in beside it: fused to the notch, not a pill on the external', () => {
+    const external = screenAt(0, 0, 2560, 1440, 24, false)
+    // Below / left / right of the primary: the origin may be positive or negative.
+    for (const [x, y] of [[524, 1440], [-1512, 300], [2560, -100]]) {
+      expect(drawn(arrangement(external, screenAt(x, y, 1512, 982, 37, true)))).toEqual({ x, y, width: 1512, fused: true })
+    }
+  })
+
+  it('finds the notched panel at a scaled resolution, and among several externals', () => {
+    const builtIn = screenAt(4480, 0, 1440, 932, 31, true)
+    const s = arrangement(screenAt(0, 0, 2560, 1440, 24, false), screenAt(2560, 0, 1920, 1080, 24, false), builtIn)
+    expect(drawn(s)).toEqual({ x: 4480, y: 0, width: 1440, fused: true })
+  })
+
+  it('built-in primary with an external attached: unchanged, fused on the built-in', () => {
+    const s = arrangement(screenAt(0, 0, 1512, 982, 37, true), screenAt(1512, 0, 2560, 1440, 24, false))
+    expect(drawn(s)).toEqual({ x: 0, y: 0, width: 1512, fused: true })
+  })
+
+  it('lid closed (external only): a pill on the primary external', () => {
+    const s = arrangement(screenAt(0, 0, 2560, 1440, 24, false), screenAt(2560, 0, 1920, 1080, 24, false))
+    expect(drawn(s)).toEqual({ x: 0, y: 0, width: 2560, fused: false })
+  })
+
+  it('a built-in panel without a notch is no reason to leave the primary display', () => {
+    const s = arrangement(screenAt(0, 0, 2560, 1440, 24, false), screenAt(2560, 0, 1440, 900, 24, true))
+    expect(drawn(s)).toEqual({ x: 0, y: 0, width: 2560, fused: false })
+  })
+
+  it('stays on the primary when the notch cannot be detected, rather than drawing a pill behind it', () => {
+    // No menu bar on the secondary display ("Displays have separate Spaces" off): the built-in
+    // reports no reserved strip, so a pill there would be laid out over the physical notch.
+    const s = arrangement(screenAt(0, 0, 2560, 1440, 24, false), screenAt(2560, 0, 1512, 982, 0, true))
+    expect(drawn(s)).toEqual({ x: 0, y: 0, width: 2560, fused: false })
+  })
+
+  it('never takes an external for a notched panel, however low its resolution', () => {
+    const s = arrangement(screenAt(0, 0, 2560, 1440, 24, false), screenAt(2560, 0, 1024, 640, 24, false))
+    expect(drawn(s).x).toBe(0)
   })
 })
