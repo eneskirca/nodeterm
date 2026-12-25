@@ -2164,7 +2164,8 @@ export class SshProjectManager {
   }
 
   /**
-   * Read a managed remote account's ChatGPT identity by asking its own app-server `account/read`.
+   * Read a remote account's ChatGPT identity ON the host (relay `account-read`: the login on disk,
+   * else its app-server).
    * A managed account (has an id) must own a REAL `auth.json` — a file, not a symlink (the shared
    * assets are symlinked; the credential is not) — before this reports anything, so a home with no
    * device login yet returns null instead of leaking the system login's identity. The system

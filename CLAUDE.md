@@ -7021,6 +7021,17 @@ bridges enter live state only via `appendBridgeEdges`) and the server
   `unavailable` (no usable login); `ok`/`error` without one keep it. In core, a cached read is
   served only while `loginKey` (email + organization in the identity file) still matches, checked
   on demand: `usage.fetch`, window focus, opening Settings → Accounts or the popover. No file poll.
+- **The system CODEX email is read on demand, from the login on disk first** (`state/systemCodexAccount.ts`,
+  `core/codex-login-on-disk.ts`). Nothing pushes it, so Settings → Accounts, the account pickers and
+  (this machine only) window focus ask again; a host is asked at most once per 30 s. Never name a
+  Codex login from `account/read` alone: the app-server answers with the login it started with, and
+  it outlives the app. The SSH leg applies the same rule on the host (relay `account-read`).
+  `{ email: null }` is an answer and clears the label; `null` is a failed read and keeps it.
+- **A managed account's saved email follows its live login** (`state/managedAccountEmail.ts`, both
+  providers): every per-account Claude usage read, plus opening Settings → Accounts. A label follows
+  only while it is generated or equals the old email. Merge onto the current list, match id AND
+  host, skip pending accounts, and write nothing when nothing changed. A Codex usage row carries the
+  saved email, so it is not a live source.
 
 - **Remote usage** (SSH hosts, `src/core/usage/remote-claude-usage.ts`) — the source behind the
   SSH scope above. v1 excluded remote accounts, which left a user whose Claude only ever runs on a

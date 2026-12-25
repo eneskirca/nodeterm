@@ -37,6 +37,7 @@ import {
 } from '@shared/usage-limits'
 import { systemAccountDisplay } from '../state/workspace'
 import { noteRemoteSystemEmails, useSystemAccount } from '../state/systemAccount'
+import { noteClaudeAccountUsage, noteRemoteClaudeAccountUsage } from '../state/managedAccountEmail'
 
 /** Grace period before a hover-opened popover closes, so the pointer can cross the pill's own
  *  gap (or clip a corner en route elsewhere) without the panel flickering shut. */
@@ -380,7 +381,12 @@ export function UsageIndicator({
   }, [])
   const [open, setOpen] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
-  const [acctUsage, setAcctUsage] = useState<Record<string, ClaudeUsage | null>>({})
+  const [acctUsage, setAcctUsageState] = useState<Record<string, ClaudeUsage | null>>({})
+  // A managed account's read names its login too: the saved email the rest of the app shows follows.
+  const setAcctUsage = useCallback((id: string, u: ClaudeUsage | null): void => {
+    setAcctUsageState((m) => ({ ...m, [id]: u }))
+    noteClaudeAccountUsage(id, u)
+  }, [])
   const [providers, setProviders] = useState<ProviderUsage[]>([])
   const [remote, setRemote] = useState<RemoteAccountUsage[]>([])
   const popRef = useRef<HTMLDivElement>(null)
@@ -534,6 +540,7 @@ export function UsageIndicator({
       if (cancelled) return
       setRemote(rows)
       noteRemoteSystemEmails(rows)
+      noteRemoteClaudeAccountUsage(rows)
     })
     return () => {
       cancelled = true
@@ -547,13 +554,13 @@ export function UsageIndicator({
     let cancelled = false
     for (const a of accounts) {
       void window.nodeTerminal.usage.fetch(a.id).then((u) => {
-        if (!cancelled) setAcctUsage((m) => ({ ...m, [a.id]: u }))
+        if (!cancelled) setAcctUsage(a.id, u)
       })
     }
     return () => {
       cancelled = true
     }
-  }, [open, accounts, scope.kind])
+  }, [open, accounts, scope.kind, setAcctUsage])
 
   // The LOCAL managed default's snapshot, kept fresh while the popover is CLOSED too — the pill
   // spells it out. (The popover's per-account fetch above only runs while open.)
@@ -563,7 +570,7 @@ export function UsageIndicator({
     let cancelled = false
     const load = (): void => {
       void window.nodeTerminal.usage.fetch(localDefaultId).then((u) => {
-        if (!cancelled) setAcctUsage((m) => ({ ...m, [localDefaultId]: u }))
+        if (!cancelled) setAcctUsage(localDefaultId, u)
       })
     }
     load()
@@ -572,7 +579,7 @@ export function UsageIndicator({
       cancelled = true
       window.clearInterval(timer)
     }
-  }, [localDefaultId])
+  }, [localDefaultId, setAcctUsage])
 
   // Close the popover on an outside click.
   useEffect(() => {
@@ -667,6 +674,7 @@ export function UsageIndicator({
           .catch((): RemoteAccountUsage[] => [])
         if (remoteScope.current === requestedScope) setRemote(rows)
         noteRemoteSystemEmails(rows)
+        noteRemoteClaudeAccountUsage(rows)
       } else {
         // The other providers sit behind the same debounce, so a stale failure (an expired token
         // the CLI has since renewed) would otherwise stay on screen until it runs out. Settled
@@ -678,8 +686,7 @@ export function UsageIndicator({
         ])
         if (sys.status === 'fulfilled') setUsage(sys.value)
         if (localDefaultId && def.status === 'fulfilled' && def.value) {
-          const fresh = def.value
-          setAcctUsage((m) => ({ ...m, [localDefaultId]: fresh }))
+          setAcctUsage(localDefaultId, def.value)
         }
         if (ps.status === 'fulfilled') setProviders(ps.value)
       }

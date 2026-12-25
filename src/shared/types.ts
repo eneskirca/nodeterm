@@ -4019,7 +4019,8 @@ export interface CodexAccountsApi {
   identity(id: string, ctx?: AccountSshCtx): Promise<{ email: string | null } | null>
   /** Read a machine's system (`~/.codex`) account identity. No arg ⇒ this Mac. `{ projectId }` ⇒
    *  the connected SSH host behind that project; a host whose system identity cannot be resolved
-   *  resolves `null` (fail-closed — a remote machine panel never borrows this Mac's login). */
+   *  resolves `null` (fail-closed — a remote machine panel never borrows this Mac's login).
+   *  `{ email: null }` is an answer (signed out, or a login without an email); `null` is not one. */
   systemIdentity(ctx?: { projectId?: string }): Promise<{ email: string | null } | null>
   /** Remove a managed account: stop its daemon and delete its home. Refused while a switch
    *  reservation holds it or a concurrent removal is in flight (Property 10). With an SSH `ctx`,
