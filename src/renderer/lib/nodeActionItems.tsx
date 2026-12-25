@@ -46,7 +46,7 @@ import { drivingNodeIds, useBrowserLease } from '../state/browserLease'
 import type { ModelDiscoveryStatus } from '../state/modelGateway'
 import { useSettings } from '../state/settings'
 import { useSystemAccount } from '../state/systemAccount'
-import { useSystemCodexAccount } from '../state/systemCodexAccount'
+import { refreshSystemCodexFor, useSystemCodexAccount } from '../state/systemCodexAccount'
 import {
   addSelectionToGroup,
   canToggleCollapse,
@@ -876,6 +876,7 @@ export function buildAccountSwitchRows(nodeId: string, ctx: NodeActionCtx): Menu
           const hostKey = n?.data.ssh ? sshHostKey(n.data.ssh as SshServer) : undefined
           const onMachine = codexAll.filter((a) => !a.pending && (hostKey ? a.host === hostKey : !a.host))
           if (onMachine.length === 0) return []
+          refreshSystemCodexFor(hostKey, ctx.connectedProjectIdForHost)
           const currentAccountId = (n?.data.accountId as string | undefined) || undefined
           // The system row names ITS machine: an SSH node's is the host's own `~/.codex`, whose
           // login this machine's system email says nothing about.

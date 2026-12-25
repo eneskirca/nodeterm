@@ -987,7 +987,7 @@ import {
   registerActiveCanvasAccountMover
 } from '../lib/accountRemoval'
 import type { CodexAccount } from '@shared/codex-account'
-import { useSystemCodexAccount } from '../state/systemCodexAccount'
+import { refreshSystemCodexFor, useSystemCodexAccount } from '../state/systemCodexAccount'
 import { kanbanSessionsFrom, toKanbanSession } from './toKanbanSession'
 import { boardVerbReply } from '../lib/boardVerb'
 import type { TeamStation } from '../lib/teamProgress'
@@ -11286,6 +11286,9 @@ export function Canvas() {
         .settings.codexAccounts.filter(
           (a) => !a.pending && (codexHostKey ? a.host === codexHostKey : !a.host)
         )
+      // This menu is already built when the answer lands, so a login that changed while the window
+      // kept focus shows in the next one.
+      if (codexAccountsHere.length > 0) refreshSystemCodexFor(codexHostKey, connectedProjectIdForHost)
       const codexSystemLabel = systemAccountDisplayOn(
         codexHostKey,
         { email: useSystemCodexAccount.getState().email },

@@ -447,7 +447,7 @@ export function AccountsSection({ isActive }: { isActive: boolean }): React.JSX.
   }, [isActive])
   const systemCodexEmail = useSystemCodexAccount((s) => s.email)
   const remoteSystemCodexEmails = useSystemCodexAccount((s) => s.remoteEmails)
-  useEffect(() => useSystemCodexAccount.getState().ensure(), [])
+  useEffect(() => useSystemCodexAccount.getState().refresh(), [isActive])
   const sshServers = useSshServers((s) => s.servers)
   useEffect(() => {
     void useSshServers.getState().hydrate?.()
@@ -537,13 +537,14 @@ export function AccountsSection({ isActive }: { isActive: boolean }): React.JSX.
     )
   const hiddenMachines = claudeGroups.length - machines.length
 
-  // Discover the system Codex identity of every CONNECTED remote target, once per host. A host with
+  // Read the system Codex identity of every CONNECTED remote target when the section opens and when
+  // a host connects (the store bounds it to one read per host in 30 s). A host with
   // no live connection is skipped (and never fabricated — its panel simply shows no system email).
   useEffect(() => {
     if (!isActive) return
     for (const [host] of remoteTargets) {
       const projectId = connectedProjectIdForHost(host)
-      if (projectId) useSystemCodexAccount.getState().ensureRemote(host, projectId)
+      if (projectId) useSystemCodexAccount.getState().refreshRemote(host, projectId)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isActive, remoteTargets.map(([h]) => h).join('|'), sshByProject])
