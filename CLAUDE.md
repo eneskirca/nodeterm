@@ -6391,6 +6391,17 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
     `clearEnv` (a one-shot recycle flag, never a launch option).
   - **Why release the client.** An invisible client would fight the viewer's window size and
     keep the session "attached" for the reaper forever.
+  - **The Enter of a releasing launch is the tmux server's (#1498).** A client released right
+    after its Enter write loses that Enter: the pty write is asynchronous and the release closes
+    the client's terminal at once (measured through a real `PtyManager`, with other panes printing:
+    71 of 120 launches answered `delivered` with the line unsubmitted). So a launch with
+    `release: true` holds the delivery's final Enter, sends it with `sendPaneKeys` once that
+    attempt's echo verified, and releases only after tmux answered; a refused answer is `cancelled`
+    (the node keeps Run now). An unverified line, or `unsupported-backend` (Zellij, the session
+    host), keeps the client's Enter and waits `ENTER_FORWARD_MAX_MS` for output after it. **Every
+    releasing caller must hand the launcher `sendPaneKeys`** (it is optional in the deps): desktop
+    main passes the `PtyManager`, the Server Edition's `team resume` names it;
+    `headless-launch-wiring.test.ts` pins both.
   - **No persistent backend** (tmux or session-host): releasing a plain shell would kill it, so the
     start fails `not-persistent`. In the normal case that happens before any spawn
     (`persistentSpawnAvailable`). In the race where the backend goes away between that probe and
