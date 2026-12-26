@@ -478,8 +478,15 @@ export interface PtyCreateResult {
    * `'new-only'`: `PtyCreateOptions.newOnly` was set (a relay guest's create for a node it
    * introduced) and a session already exists under this node's name, or its existence could not be
    * checked. Nothing was joined or started, and the existing session was left untouched.
+   *
+   * `'end-refused'`: a kill was still owed for this node's old remote session and the host refused
+   * to carry it (its `MaxSessions` is used up). Nothing was started, so the node does not come back
+   * on the session the user ended; the request is kept and the next create tries again.
+   *
+   * `'ended'`: this same client ended the node while the create was waiting on the host. (Another
+   * client's delete answers `closed`.)
    */
-  unavailable?: 'ssh' | 'codex-account' | 'join-only' | 'held-elsewhere' | 'new-only'
+  unavailable?: 'ssh' | 'codex-account' | 'join-only' | 'held-elsewhere' | 'new-only' | 'end-refused' | 'ended'
   /**
    * Core already put the persisted scrollback (and the "session restored" separator) into the new
    * tmux pane — see `PtyCreateOptions.restoreScrollback`. The caller must NOT replay the snapshot
@@ -2867,11 +2874,16 @@ export interface SshProjectApi {
    * one an SSH project spawns on (shared with a nodeterm running ON the host). Opt-in for ONE
    * caller — the session-memory panel, whose rows are swept off both sockets. Project deletion
    * stays narrow: the legacy `nodeterm-rmt` holds only what an older build left behind.
+   *
+   * Never silent (issue #1420): with no live master, or when the host gives no answer, the kill is
+   * recorded and paid on that host's next connect. It resolves either way and opens no connection.
+   * `recordUndelivered: false` opts out, for a caller whose nodes stay and may be live here (an
+   * account removal): nothing settles a debt when such a node joins its running session.
    */
   killSessions(
     projectId: string,
     nodeIds: string[],
-    opts?: { everySocket?: boolean }
+    opts?: { everySocket?: boolean; recordUndelivered?: boolean }
   ): Promise<void>
   /** List remote sub-directories of `path` (default ~). */
   listDir(projectId: string, path: string): Promise<{ path: string; dirs: string[] }>

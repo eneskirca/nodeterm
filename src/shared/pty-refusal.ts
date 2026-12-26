@@ -1,5 +1,10 @@
 import type { PtyCreateResult } from './types'
 
+/** The host turned away the end request owed for this terminal's old session
+ *  (`PtyManager.settleOwedKillBeforeSpawn`). Also what a phone entering over the relay is told. */
+export const END_REFUSED_MESSAGE =
+  'The host has too many sessions open on this connection, so the old session you asked to end is still running. Nothing was started and the end request is kept. Try again, or close another terminal on this host first'
+
 /** Shared by canvas and board: account refusal is never an SSH connection failure. */
 export function ptyRefusal(unavailable: NonNullable<PtyCreateResult['unavailable']>): {
   message: string
@@ -41,6 +46,12 @@ export function ptyRefusal(unavailable: NonNullable<PtyCreateResult['unavailable
         "a session with this terminal's id already exists on the host, so it was not joined — nothing was started",
       connectionLost: false
     }
+  }
+  // The host is reachable and answering, so not a lost connection either.
+  if (unavailable === 'end-refused') return { message: END_REFUSED_MESSAGE, connectionLost: false }
+  // This client ended the terminal itself while its create was still waiting for the host.
+  if (unavailable === 'ended') {
+    return { message: 'this terminal was ended before it started, so nothing was started', connectionLost: false }
   }
   return { message: 'not connected — nothing was started locally', connectionLost: true }
 }

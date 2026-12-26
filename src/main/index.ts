@@ -5263,6 +5263,7 @@ app.whenReady().then(async () => {
   // (core/remote-ssh/native/agent-add.ts). Read at each unlock, so a toggle applies to the next one.
   setNativeWindowsAgentOptIn(() => settingsStore.get().windowsSshAgentAddKeys === true)
   sshProjectManager = initSshProject(
+    workspaceStore,
     (projectId) => {
       // On (re)connect, reconcile the server's .nodeterm/project.json with our offline cache by rev.
       // A non-null result means the remote won → adopt it in the renderer (Task 7's listener does the

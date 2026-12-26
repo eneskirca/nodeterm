@@ -112,6 +112,144 @@ describe('relay attach routes by this machine’s records, never to a local shel
     expect(spawned).toHaveLength(0)
   })
 
+  it.skipIf(!HAS_SSH)(
+    'a master still setting up does not join a listed session whose kill is still OWED',
+    async () => {
+      // Issue #1420. The spawn that follows a join ends an owed session first and creates a new
+      // one — which, this early, would be a session with no hook env for life. So an owed name
+      // waits for the full connect, exactly like a session the host does not list.
+      const { recordPendingRemoteKill } = await import('./pending-remote-kills')
+      const m = await manager(resolver({ master: true, setupDone: false }))
+      vi.spyOn(
+        m as unknown as { remoteSessionVerdict: () => Promise<string> },
+        'remoteSessionVerdict'
+      ).mockResolvedValue('present')
+      // The control: a listed session with nothing owed is the ordinary early join.
+      expect((await m.prepareRelayAttach(SSH_NODE, { cols: 80, rows: 24 })).kind).toBe('ready')
+
+      await recordPendingRemoteKill({
+        hostKey: 'deploy@box.test',
+        session: sessionName(SSH_NODE),
+        reason: 'not-connected'
+      })
+      const prep = await m.prepareRelayAttach(SSH_NODE, { cols: 80, rows: 24 })
+      expect(prep).toMatchObject({ kind: 'refused', reason: 'still-connecting' })
+      expect(spawned).toHaveLength(0)
+    }
+  )
+
+  // Issue #1420. The phone starts a remote node through here, never through `spawnNew`, so the rule
+  // "a spawn settles its own name first" has to hold on this path too: otherwise a phone user enters
+  // a session whose pending kill then lands under them.
+  describe.skipIf(!HAS_SSH)('a kill still owed for the name is settled before the phone gets in', () => {
+    const HOST = 'deploy@box.test'
+    const SESSION = sessionName(SSH_NODE)
+
+    async function setup(killAnswer: () => unknown) {
+      const { recordPendingRemoteKill, pendingRemoteKillsFor } = await import('./pending-remote-kills')
+      const { PtyManager } = await import('./pty-manager')
+      const events: string[] = []
+      const m = new PtyManager({
+        confirmedProcessRun: async (_file: string, args: readonly string[]) => {
+          if ((args.at(-1) ?? '').includes('kill-session')) {
+            events.push('kill')
+            const error = killAnswer()
+            if (error) throw error
+          }
+          return { stdout: '', stderr: '' }
+        }
+      })
+      m.init(() => DEFAULT_SETTINGS)
+      m.setRelayNodeResolver(resolver({ master: true }))
+      vi.spyOn(
+        m as unknown as { remoteSessionVerdict: () => Promise<string> },
+        'remoteSessionVerdict'
+      ).mockImplementation(async () => {
+        events.push('freshness read')
+        return events.includes('kill') ? 'absent' : 'present'
+      })
+      const owed = async (): Promise<string[]> => (await pendingRemoteKillsFor(HOST)).map((e) => e.session)
+      const owe = (): Promise<void> =>
+        recordPendingRemoteKill({ hostKey: HOST, session: SESSION, reason: 'not-connected' })
+      return { m, events, owe, owed }
+    }
+
+    it('the old session is ended first, so the phone is told this one is fresh', async () => {
+      const { m, events, owe, owed } = await setup(() => undefined)
+      await owe()
+      const prep = await m.prepareRelayAttach(SSH_NODE, { cols: 80, rows: 24 })
+      if (prep.kind !== 'ready') throw new Error('refused')
+      expect(await prep.sessionExists()).toBe(false)
+      expect(events).toEqual(['kill', 'freshness read'])
+      expect(await owed()).toEqual([])
+    })
+
+    it('a host that gives no answer drops the debt rather than keep it for later', async () => {
+      const { m, owe, owed } = await setup(() => Object.assign(new Error('mux'), { code: 255 }))
+      await owe()
+      expect((await m.prepareRelayAttach(SSH_NODE, { cols: 80, rows: 24 })).kind).toBe('ready')
+      expect(await owed()).toEqual([])
+    })
+
+    it('a kill the host refused keeps the phone out, says why, and keeps the request', async () => {
+      const { m, events, owe, owed } = await setup(() =>
+        Object.assign(new Error('mux'), { code: 255, stderr: 'Session open refused by peer' })
+      )
+      await owe()
+      expect(await m.prepareRelayAttach(SSH_NODE, { cols: 80, rows: 24 })).toMatchObject({
+        kind: 'refused',
+        reason: 'end-refused',
+        message: expect.stringContaining('still running')
+      })
+      expect(events).toEqual(['kill'])
+      expect(await owed()).toEqual([SESSION])
+    })
+
+    it('a session this process already holds is joined, never ended', async () => {
+      const { m, events, owe } = await setup(() => undefined)
+      const first = await m.prepareRelayAttach(SSH_NODE, { cols: 80, rows: 24 })
+      if (first.kind !== 'ready') throw new Error('refused')
+      await first.attach(sinks)
+      await owe()
+      events.length = 0
+      expect((await m.prepareRelayAttach(SSH_NODE, { cols: 80, rows: 24 })).kind).toBe('ready')
+      expect(events).toEqual([])
+    }, 20_000)
+
+    it('a delete of the node that is still on the wire is waited for, like a desktop open does', async () => {
+      // The delete writes its debt only once its kill has gone unanswered. Entering before that
+      // would leave the phone in a session with a debt recorded a moment later.
+      let fail!: (e: unknown) => void
+      const { m, events, owed } = await setup(() => undefined)
+      const internals = m as unknown as {
+        confirmedProcessRun: (file: string, args: readonly string[]) => Promise<unknown>
+      }
+      const run = internals.confirmedProcessRun
+      internals.confirmedProcessRun = () => {
+        internals.confirmedProcessRun = run // only the delete's own kill hangs
+        return new Promise((_r, reject) => (fail = reject))
+      }
+      m.setRemoteNodeOwner(() => ({
+        projectId: 'p-ssh',
+        hostKey: HOST,
+        remote: { conn: SERVER, controlPath: '/var/tmp/nt-test-cm-p1' }
+      }))
+      const end = m.destroySession(null, SSH_NODE)
+      await vi.waitFor(() => expect(fail).toBeTypeOf('function'))
+      let ready = false
+      const attach = m
+        .prepareRelayAttach(SSH_NODE, { cols: 80, rows: 24 })
+        .then((p) => ((ready = true), p))
+      await new Promise((r) => setTimeout(r, 50))
+      expect(ready).toBe(false)
+      fail(Object.assign(new Error('timeout'), { code: null, killed: true }))
+      await end
+      expect((await attach).kind).toBe('ready')
+      expect(events).toContain('kill') // the debt the delete left, paid before the attach
+      expect(await owed()).toEqual([])
+    }, 20_000)
+  })
+
   it.skipIf(!HAS_SSH)('with a live master the session runs over it on the HOST', async () => {
     const m = await manager(resolver({ master: true }))
     const prep = await m.prepareRelayAttach(SSH_NODE, { cols: 80, rows: 24 })

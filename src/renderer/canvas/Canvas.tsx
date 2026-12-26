@@ -18022,9 +18022,11 @@ export function Canvas() {
         useAgentNodes.getState().clearForParent(n.id) // ephemeral fan-out of a session that just ended
       }
     })
-    // SSH project / host attachments: `transport.destroy` reaches a remote session only through a
-    // LIVE local client, which an unmounted node has not — kill by name over the still-alive
-    // masters, same as deleteProject (idempotent; a dead master is a best-effort miss).
+    // SSH project / host attachments: kill by name over the still-alive masters, same as
+    // deleteProject. Idempotent beside `transport.destroy` above (which reaches the host for an SSH
+    // project's own nodes, but knows nothing of a host attachment). A master that is down is not a
+    // miss: main records the kill and pays it on that host's next connect, and because these nodes
+    // STAY, their next spawn settles it first so it can never land on a reopened session (#1420).
     const terminalIds = project.nodes
       .filter((n) => (n.kind ?? 'terminal') === 'terminal')
       .map((n) => n.id)
