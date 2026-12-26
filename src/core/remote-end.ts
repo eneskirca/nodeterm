@@ -1,5 +1,5 @@
 import type { SshConnection } from '../shared/ssh'
-import { sshHostKey } from '../shared/ssh'
+import { remoteKillHost } from './pending-remote-kills'
 
 /**
  * WHERE a node's session lives, answered WITHOUT a live client.
@@ -26,6 +26,12 @@ export interface RemoteNodeOwner {
    * server, and a host reached again through any of them can pay off every session owed on it.
    */
   hostKey: string
+  /**
+   * The port that project is reached on (`remoteKillHost`). Part of the debt's key: `user@host`
+   * alone can be several machines, one per forwarded port. Absent = not told; the debt is then
+   * keyed by the live connection's port if there is one, else by the host alone.
+   */
+  port?: number
   /** The live ControlMaster, when the project is currently connected. Absent ⇒ nothing to send on. */
   remote?: { conn: SshConnection; controlPath: string }
 }
@@ -51,9 +57,11 @@ export type RemoteEndPlan =
       conn: SshConnection
       controlPath: string
       hostKey: string
+      /** With `hostKey`, where a debt for this node is owed. See `RemoteNodeOwner.port`. */
+      port?: number
       projectId?: string
     }
-  | { kind: 'defer'; reason: RemoteEndDeferReason; hostKey: string; projectId?: string }
+  | { kind: 'defer'; reason: RemoteEndDeferReason; hostKey: string; port?: number; projectId?: string }
 
 /**
  * Decide what ending a node owes the remote host.
@@ -73,22 +81,31 @@ export function planRemoteEnd(args: {
 }): RemoteEndPlan {
   const { live, owner, ssh } = args
   const target = live ?? owner?.remote
-  const hostKey = live ? sshHostKey(live.conn) : owner?.hostKey
+  // The live handle names its own machine, port included. Without one the owner's word stands,
+  // and its port falls back to the connection it brought along.
+  const at = live
+    ? remoteKillHost(live.conn)
+    : owner
+      ? { hostKey: owner.hostKey, port: owner.port ?? (owner.remote ? remoteKillHost(owner.remote.conn).port : undefined) }
+      : undefined
+  const hostKey = at?.hostKey
+  const port = at?.port
   // Neither a live remote session nor a persisted remote owner: a local node, and this module has
   // no opinion about it. Byte-identical to the pre-fix path.
   if (!target && !owner) return { kind: 'none' }
   // `hostKey` is only unknown when there is no owner AND no live conn, which the line above
   // already returned on. The fallback keeps the type honest without inventing a host name.
   const host = hostKey ?? ''
-  if (!ssh) return { kind: 'defer', reason: 'no-ssh', hostKey: host, projectId: owner?.projectId }
+  if (!ssh) return { kind: 'defer', reason: 'no-ssh', hostKey: host, port, projectId: owner?.projectId }
   if (!target)
-    return { kind: 'defer', reason: 'not-connected', hostKey: host, projectId: owner?.projectId }
+    return { kind: 'defer', reason: 'not-connected', hostKey: host, port, projectId: owner?.projectId }
   return {
     kind: 'deliver',
     ssh,
     conn: target.conn,
     controlPath: target.controlPath,
     hostKey: host,
+    port,
     projectId: owner?.projectId
   }
 }

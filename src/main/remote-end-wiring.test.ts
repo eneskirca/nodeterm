@@ -34,4 +34,11 @@ describe('main wires the remote-node owner resolver', () => {
   it('takes the live ControlMaster when the project is connected', () => {
     expect(SRC).toContain('sshProjectManager?.refForProject(projectId)')
   })
+
+  it('names the endpoint with its PORT, from the live connection else the persisted one', () => {
+    // Issue #1420: `user@host` alone can be several machines, one per forwarded port. A resolver
+    // that answered `sshHostKey(...)` only would have a node's debt paid to whichever of them
+    // connects next.
+    expect(SRC).toContain('...remoteKillHost(ref?.conn ?? server)')
+  })
 })

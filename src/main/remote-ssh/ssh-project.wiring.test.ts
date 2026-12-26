@@ -41,9 +41,15 @@ vi.mock('../../core/remote-ssh/native/native-invoke', async (importOriginal) => 
 import { initSshProject } from './ssh-project'
 
 const SERVER = { host: 'h.example.com', user: 'deploy' }
+/** The same account and address behind another port: another machine as far as a debt goes. */
+const SERVER_ON_2222 = { ...SERVER, port: 2222 }
 const saved = {
   projectTargetInfo: (id: string) =>
-    id === 'p1' ? { name: 'P', ssh: { server: SERVER, remoteCwd: '~' } } : null
+    id === 'p1'
+      ? { name: 'P', ssh: { server: SERVER, remoteCwd: '~' } }
+      : id === 'p2'
+        ? { name: 'Q', ssh: { server: SERVER_ON_2222, remoteCwd: '~' } }
+        : null
 } as unknown as Parameters<typeof initSshProject>[0]
 
 let dir: string
@@ -250,5 +256,19 @@ describe('the saved host name', () => {
     expect((await pendingRemoteKillsFor('deploy@h.example.com')).map((e) => e.session)).toEqual(['nt-abc'])
     await kill({}, 'unknown-project', ['def'])
     expect(await readPendingRemoteKills()).toHaveLength(1)
+  })
+
+  it('keys it by the saved PORT too, 22 when the saved endpoint names none (issue #1420)', async () => {
+    h.sshPath = '/nonexistent/ssh'
+    initSshProject(saved)
+    const kill = h.handlers.get(IPC.sshKillSessions)!
+    await kill({}, 'p1', ['abc'])
+    await kill({}, 'p2', ['abc'])
+    // One name, two machines: neither request replaces or answers for the other.
+    expect((await readPendingRemoteKills()).map(({ session, port }) => ({ session, port }))).toEqual([
+      { session: 'nt-abc', port: 22 },
+      { session: 'nt-abc', port: 2222 }
+    ])
+    expect(await pendingRemoteKillsFor({ hostKey: 'deploy@h.example.com', port: 2222 })).toHaveLength(1)
   })
 })
