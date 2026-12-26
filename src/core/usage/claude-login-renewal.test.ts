@@ -71,6 +71,16 @@ describe('renewClaudeLogin', () => {
     expect(c.stdin.end).toHaveBeenCalledWith()
   })
 
+  it('runs a relative hit from where it was found, never from the account dir', async () => {
+    // `.` on PATH: the lookup answers `claude` (relative to the app's cwd). Handed on unchanged,
+    // the child — whose cwd is the account dir — would resolve it against that dir instead.
+    const exec = vi.fn((_bin, _args, _opts, cb) => { queueMicrotask(() => cb(null, '', '')); return child() })
+    await renewClaudeLogin('/meter', { ...deps(exec), findBin: async () => 'claude' })
+    expect(exec.mock.calls[0][0]).toBe(path.resolve('claude'))
+    expect(path.isAbsolute(exec.mock.calls[0][0])).toBe(true)
+    expect(exec.mock.calls[0][2]).toMatchObject({ cwd: '/meter' })
+  })
+
   it('never throws: no binary, a failing CLI, a throwing spawn', async () => {
     const exec = vi.fn((_b, _a, _o, cb) => { queueMicrotask(() => cb(new Error('exit 1'))); return child() })
     await expect(renewClaudeLogin('/meter', deps(exec, null))).resolves.toBe('no-cli')

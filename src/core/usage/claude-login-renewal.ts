@@ -178,8 +178,12 @@ export async function renewClaudeLogin(
   deps: RenewalDeps = defaultDeps
 ): Promise<RenewalOutcome> {
   try {
-    const bin = await deps.findBin('claude')
-    if (!bin) return 'no-cli'
+    const found = await deps.findBin('claude')
+    if (!found) return 'no-cli'
+    // A PATH with a relative entry (`.`) makes the lookup answer a RELATIVE path. The child runs in
+    // the account dir, so left as it is the name would be looked up again from THERE — and a file
+    // called `claude` inside the account dir would run instead of the one that was found.
+    const bin = path.isAbsolute(found) ? found : path.resolve(found)
     const env = claudeRenewalEnv(process.env, configDir, await deps.shellPath())
     // On macOS a CLI before 2.1 keeps ONE Keychain entry for every config dir, so running it here
     // could rotate the system login. A version we cannot read is treated the same way.
