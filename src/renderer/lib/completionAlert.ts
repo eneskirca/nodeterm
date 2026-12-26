@@ -89,11 +89,15 @@ export function fanoutStillWorking(
  *
  * The signature is a primitive so a store subscription re-renders only when the set of working
  * (parent, session) pairs changes, not on every card update. One line per pair, sorted.
+ *
+ * Each pair is written with `JSON.stringify`, like `statusChipSig`: a node id comes from a
+ * git-shared, hand-editable project file and a session id from a hook payload, and one joined raw
+ * with the separators (a node id `x\nvictim`) split into a second line that named another node as working.
  */
 export function workingFanoutSig(cards: Iterable<FanoutCard>): string {
   const lines = new Set<string>()
   for (const c of cards) {
-    if (c.state === 'working') lines.add(`${c.parentNodeId}\t${c.sessionId ?? ''}`)
+    if (c.state === 'working') lines.add(JSON.stringify([c.parentNodeId, c.sessionId ?? '']))
   }
   return [...lines].sort().join('\n')
 }
@@ -121,9 +125,8 @@ export function parseWorkingFanoutSig(sig: string): WorkingFanout {
   const byParent = new Map<string, Set<string>>()
   if (!sig) return byParent
   for (const line of sig.split('\n')) {
-    const tab = line.lastIndexOf('\t')
-    const parent = line.slice(0, tab)
-    const session = line.slice(tab + 1)
+    // Our own output (`workingFanoutSig`): a JSON pair per line, and JSON escapes a line break.
+    const [parent, session] = JSON.parse(line) as [string, string]
     const set = byParent.get(parent)
     if (set) set.add(session)
     else byParent.set(parent, new Set([session]))

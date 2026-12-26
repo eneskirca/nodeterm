@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { afterEach, beforeEach, describe, it, expect } from 'vitest'
 import {
   buildSessionList,
   buildStatusList,
@@ -19,7 +19,11 @@ import {
   type SessionGroup
 } from './sessionList'
 import type { AgentNodeStatus } from '../state/agentStatus'
+import { createAgentStatusSession } from '../state/agentStatus'
 import { useAgentNodes } from '../state/agentNodes'
+import { applyAgentEvent } from '../state/applyAgentEvent'
+import { WORKING_STALE_MS } from '@shared/agents/stale'
+import type { NormalizedAgentEvent } from '@shared/agents/normalize'
 import { fanoutWorksFor, parseWorkingFanoutSig, workingFanoutSigOf } from './completionAlert'
 import type { AgentStatusLookup } from '../session/agent-status-lookup'
 
@@ -593,6 +597,29 @@ describe('groupSignalCounts', () => {
     expect(projectSignalCounts(after)).toEqual({ attention: 0, unread: 0, working: 1 })
   })
 
+  it('asks the lookup per row with its project and current agent session, in a frame or not', () => {
+    const framed: ProjectInput[] = [
+      {
+        id: 'p1',
+        name: 'Alpha',
+        color: '#111',
+        nodes: [node('g', { kind: 'group', title: 'Frame' }), node('in', { parentId: 'g' }), node('out')]
+      }
+    ]
+    const st = lookupFromMap({
+      in: { unread: false, state: 'done', sessionId: 'sess-in' },
+      out: { unread: false, state: 'done', sessionId: 'sess-out' }
+    })
+    const calls: [string, string, string | undefined][] = []
+    buildSessionList(framed, null, 'p1', st, '', (p, n, sid) => {
+      calls.push([p, n, sid])
+      return false
+    })
+    // The session id is what keeps a card left by an earlier CLI in the pane from lifting the row.
+    expect(calls).toContainEqual(['p1', 'in', 'sess-in'])
+    expect(calls).toContainEqual(['p1', 'out', 'sess-out'])
+  })
+
   it('is zero for a frame with nothing running or waiting', () => {
     const quiet: ProjectInput[] = [
       {
@@ -682,6 +709,62 @@ describe('buildStatusList', () => {
     })
     expect(calls).toContainEqual(['p1', 'd1', 'sess-d1'])
     expect(calls).toContainEqual(['p2', 'w1', undefined])
+  })
+
+  it('lifts a live node no project has saved yet, asked with the active project', () => {
+    // A node just created on the active canvas: in `liveActiveNodes`, in no project's stored nodes.
+    const live = [node('fresh', { title: 'fresh', agentId: 'claude' })]
+    const st = lookupFromMap({ ...status, fresh: { unread: false, state: 'done', sessionId: 'sess-fresh' } })
+    const calls: [string, string, string | undefined][] = []
+    const sections = buildStatusList(proj, live, 'p2', st, '', (p, n, sid) => {
+      calls.push([p, n, sid])
+      return n === 'fresh'
+    })
+    expect(calls).toContainEqual(['p2', 'fresh', 'sess-fresh'])
+    expect(sections.find((s) => s.kind === 'working')!.rows.map((r) => r.id)).toContain('fresh')
+  })
+
+  it('does not lift a row last seen asking the user before a reload', () => {
+    // After a reload the host replays the running subagent cards, but the session's own state is
+    // unknown until its next hook. One whose last event was an approval is most likely still
+    // waiting: it keeps its Unknown row and its "seen" clock instead of reading Running.
+    const asked = (state: 'blocked' | 'waiting'): Record<string, AgentNodeStatus> => ({
+      ...status,
+      i1: { unread: false, lastSeen: { at: 50, state, restored: true } }
+    })
+    for (const state of ['blocked', 'waiting'] as const) {
+      const sections = buildStatusList(proj, null, 'p1', lookupFromMap(asked(state)), '', fanoutOf('i1'))
+      const row = sections.find((s) => s.kind === 'unknown')!.rows.find((r) => r.id === 'i1')!
+      expect(row.statusClock).toBe('restored')
+      expect(row.lastSeenState).toBe(state)
+      expect(row.statusUpdatedAt).toBe(50)
+    }
+    // Last seen finished (the reported case, after a reload): Running while its subagents work.
+    const finished: Record<string, AgentNodeStatus> = {
+      ...status,
+      i1: { unread: false, lastSeen: { at: 50, state: 'done', restored: true } }
+    }
+    const sections = buildStatusList(proj, null, 'p1', lookupFromMap(finished), '', fanoutOf('i1'))
+    expect(sections.find((s) => s.kind === 'working')!.rows.map((r) => r.id)).toContain('i1')
+  })
+
+  it('does not lift a session whose CLI is known to be gone', () => {
+    // Subagents run inside the parent's process. A card still working under a session we exited,
+    // that announced its exit or that was seen dead can only be a lost end.
+    const gone: Partial<AgentNodeStatus>[] = [
+      { dropped: true },
+      { hibernated: true },
+      { paused: true },
+      { sessionEnded: true }
+    ]
+    for (const fact of gone) {
+      const st = { ...status, d1: { ...status.d1, ...fact } }
+      const sections = buildStatusList(proj, null, 'p1', lookupFromMap(st), '', fanoutOf('d1'))
+      const idle = sections.find((s) => s.kind === 'idle')!.rows.find((r) => r.id === 'd1')
+      expect(idle, JSON.stringify(fact)).toBeDefined()
+      // Not lifted, so it keeps the clock of its finished turn.
+      expect(idle!.statusUpdatedAt).toBe(200)
+    }
   })
 
   it('never lifts a parent that needs the user out of Need attention', () => {
@@ -936,5 +1019,122 @@ describe('the sidebar chain: card store → signature → lookup → status list
     useAgentNodes.getState().finish('c2', {})
     expect(sectionOf()).toBe('idle')
     useAgentNodes.setState({ byId: {} })
+  })
+})
+
+describe('what releases a row lifted to Running: real events, real stores', () => {
+  // The risk of the lift is a session that reads Running for good. Every way a working card ends or
+  // goes is driven here through the reducer the app runs (`applyAgentEvent`) and the same chain the
+  // sidebar runs, so "which event clears it" is pinned and not only described.
+  const N = 'lifted-parent'
+  const proj: ProjectInput[] = [
+    { id: 'p1', name: 'Alpha', color: '#111', nodes: [node(N, { agentId: 'claude' })] }
+  ]
+  let status: ReturnType<typeof createAgentStatusSession>['store']
+  const resetCards = (): void =>
+    useAgentNodes.setState({ byId: {}, activityById: {}, lastActivityAt: {}, expanded: {}, autoHideFinished: false })
+
+  const apply = (e: Partial<NormalizedAgentEvent>): void => {
+    applyAgentEvent(status, useAgentNodes, { nodeId: N, agentId: 'claude', kind: 'state', ...e }, {
+      observationRemote: false
+    })
+  }
+  const sectionOf = (): string | undefined => {
+    const fanout = parseWorkingFanoutSig(workingFanoutSigOf(useAgentNodes.getState().byId))
+    const sections = buildStatusList(
+      proj,
+      null,
+      'p1',
+      (_p, id) => status.getState().byId[id],
+      '',
+      (_p, n, sid) => fanoutWorksFor(fanout, n, sid)
+    )
+    return sections.find((sec) => sec.rows.some((r) => r.id === N))?.kind
+  }
+  /** A turn that launched one background subagent and ended while it runs. */
+  const fanOutThenStop = (): void => {
+    apply({ sessionId: 's1', state: 'working', newTurn: true })
+    apply({ sessionId: 's1', kind: 'subagent-start', toolUseId: 'c1', subagentType: 'general-purpose' })
+    apply({ sessionId: 's1', state: 'done' })
+  }
+
+  beforeEach(() => {
+    status = createAgentStatusSession(undefined).store
+    resetCards()
+  })
+  afterEach(resetCards)
+
+  it('the subagent end releases it', () => {
+    fanOutThenStop()
+    expect(sectionOf()).toBe('working')
+    apply({ sessionId: 's1', kind: 'subagent-end', toolUseId: 'c1' })
+    expect(sectionOf()).toBe('idle')
+  })
+
+  it('the stale sweep releases it when the end never arrives', () => {
+    fanOutThenStop()
+    const startedAt = useAgentNodes.getState().byId['c1'].startedAt
+    useAgentNodes.getState().sweepStaleWorking(startedAt + WORKING_STALE_MS - 1)
+    expect(sectionOf()).toBe('working')
+    useAgentNodes.getState().sweepStaleWorking(startedAt + WORKING_STALE_MS + 1)
+    expect(sectionOf()).toBe('idle')
+  })
+
+  it('streamed output keeps it Running past the window, counted from the last chunk', () => {
+    fanOutThenStop()
+    const startedAt = useAgentNodes.getState().byId['c1'].startedAt
+    const lastChunk = startedAt + WORKING_STALE_MS
+    useAgentNodes.setState({ lastActivityAt: { c1: lastChunk } })
+    useAgentNodes.getState().sweepStaleWorking(lastChunk + WORKING_STALE_MS - 1)
+    expect(sectionOf()).toBe('working')
+    useAgentNodes.getState().sweepStaleWorking(lastChunk + WORKING_STALE_MS + 1)
+    expect(sectionOf()).toBe('idle')
+  })
+
+  it('the session end releases it at once', () => {
+    fanOutThenStop()
+    apply({ sessionId: 's1', kind: 'session', sessionPhase: 'end' })
+    expect(useAgentNodes.getState().byId['c1']).toBeUndefined()
+    expect(sectionOf()).toBe('unknown')
+  })
+
+  it('a new CLI in the same pane does not inherit it, even with no SessionEnd in between', () => {
+    fanOutThenStop()
+    apply({ sessionId: 's2', kind: 'session', sessionPhase: 'start' })
+    // The old card is still in the store (nothing ended it), but it is not this session's work.
+    expect(useAgentNodes.getState().byId['c1']?.state).toBe('working')
+    expect(sectionOf()).toBe('unknown')
+    apply({ sessionId: 's2', state: 'done' })
+    expect(sectionOf()).toBe('idle')
+  })
+
+  it('a CLI seen dead in its pane releases it at once, and a cleared alarm lifts it again', () => {
+    fanOutThenStop()
+    expect(sectionOf()).toBe('working')
+    // The liveness check found a bare shell where the agent was (the DROPPED chip on the node).
+    status.getState().setDropped(N, true)
+    expect(useAgentNodes.getState().byId['c1']?.state).toBe('working')
+    expect(sectionOf()).toBe('idle')
+    status.getState().setDropped(N, false)
+    expect(sectionOf()).toBe('working')
+  })
+
+  it('a paused or hibernated session is not held Running by the cards it left', () => {
+    fanOutThenStop()
+    status.getState().setPaused(N, true)
+    expect(sectionOf()).toBe('idle')
+    status.getState().setPaused(N, false)
+    status.getState().setHibernated(N, true)
+    expect(sectionOf()).toBe('idle')
+  })
+
+  it('a question from the parent wins while the subagent runs, and the row is Running again once answered', () => {
+    fanOutThenStop()
+    apply({ sessionId: 's1', state: 'blocked' })
+    expect(sectionOf()).toBe('attention')
+    apply({ sessionId: 's1', state: 'waiting' })
+    expect(sectionOf()).toBe('attention')
+    apply({ sessionId: 's1', state: 'done' })
+    expect(sectionOf()).toBe('working')
   })
 })

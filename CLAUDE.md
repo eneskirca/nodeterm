@@ -4311,6 +4311,20 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   - Surfaces: Desktop full; Server Edition per browser profile (localStorage, like `unread`); relay
     tabs keep a keyless store and persist nothing; kanban has no clock-ordered view, so nothing to
     wire there; Mobile N/A (its own state).
+  - **A session whose background subagents still work reads Running (#1502): sidebar only.**
+    Claude's `Stop` ends the parent's turn while its async subagents run, so its own state says
+    `done` (or nothing, after a reload replays the cards). `toRow` lifts such a row to `working`
+    when the sidebar's lookup (`fanoutWorksFor` over `useAgentNodes`) holds a `working` card of
+    this node AND this session, and only a READ row: `waiting`/`blocked` stay attention, an unread
+    result stays under Unread, an unknown row last seen waiting/blocked is left alone, and so is
+    one whose CLI is known gone (`dropped`/`hibernated`/`paused`/`sessionEnded`). A lifted
+    row has NO clock (its clocks describe the finished turn): no age, last in Running. It is
+    released by whatever ends or drops the card: the subagent's end, `SessionEnd` or node removal
+    (`clearForParent`), and for an end that never arrives `sweepStaleWorking`, 20 min after the
+    card's last streamed chunk. Relay tabs are excluded (no cards in this store). The canvas badge,
+    the kanban badge and its Running chip (`cardBadge`), the notch and the status mirror the phone
+    reads still show the session's OWN state; lifting one of them needs the same decay first.
+    Tests: `sessionList.test.ts`, `SessionsSidebar.fanout.test.tsx`.
 - **Session name ⇄ node title** — **two lists, because the two directions are separate facts**:
   `TITLE_READ_CAPABLE` (`canReadTitle` — claude, **codex**, grok, **gemini**) is the READ leg,
   `RENAME_CAPABLE` (`canRename` — claude, grok) the WRITE leg, and **read ⊇ write** is an invariant

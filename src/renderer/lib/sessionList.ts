@@ -236,7 +236,7 @@ export function groupSignalCounts(group: GroupBucket): SignalCounts {
 
 /**
  * `fanoutWorking`: this session has a background subagent card still in `working`
- * (`parentsWithWorkingFanout`). Claude ends the parent's turn while its async subagents run, so its
+ * (`fanoutWorksFor`). Claude ends the parent's turn while its async subagents run, so its
  * own state reads `done` (or nothing, after a reload) although work is still going on. Such a
  * session is Running. A question or approval (`waiting` / `blocked`) still wins: the user must act.
  */
@@ -418,7 +418,18 @@ function toRow(
   // turn and is waiting for a new user prompt; `unread` only controls notification/read affordances.
   // A working background subagent lifts a finished session to Running only once its result has been
   // read: an unread one stays under Unread, with its badge, until the user has looked.
-  const lifted = fanoutWorking && !status?.unread
+  // Nor a session whose state is unknown and whose last hook event was a question or an approval
+  // (after a reload the running cards are replayed, the session's own state is not): it is most
+  // likely still waiting, and Running would bury the one hint the row has left, its "seen" clock.
+  const lastSaid = status?.state === undefined ? status?.lastSeen?.state : undefined
+  const askedWhenLastSeen = lastSaid === 'waiting' || lastSaid === 'blocked'
+  // Nor a session whose CLI is known to be gone: we exited it (`hibernated`, `paused`), it announced
+  // its exit (`sessionEnded`) or its pane was seen at a bare shell (`dropped`, usually the OOM
+  // killer). The same four facts as `agentProcessInPane`. Subagents run inside that process, so a
+  // card still `working` there is one whose end can no longer arrive; without this the row read
+  // Running over a dead session until the stale sweep, while its node said DROPPED.
+  const cliGone = !!(status?.hibernated || status?.paused || status?.dropped || status?.sessionEnded)
+  const lifted = fanoutWorking && !status?.unread && !askedWhenLastSeen && !cliGone
   const statusKind = sessionStatusKind(status?.state, lifted)
   // The status clocks belong to the session's own state. A row lifted to Running by its subagents
   // has no clock for THAT state, so it shows no age rather than the age of its finished turn.
