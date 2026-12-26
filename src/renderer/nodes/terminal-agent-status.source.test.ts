@@ -41,7 +41,7 @@ describe('TerminalNode reads its own session store', () => {
     expect(enterNow).toContain('agentStatusStore.getState().setActive(id, true)')
     expect(enterNow).toContain('agentStatusStore.getState().clearUnread(id)')
 
-    const dwell = between(src, 'const onBodyEnter = () => {', 'const onBodyLeave = () => {')
+    const dwell = between(src, 'const takeKeyboardByDwell = () => {', '\n  }\n')
     expect(dwell).toContain('agentStatusStore.getState().setActive(id, true)')
     expect(dwell).toContain('agentStatusStore.getState().clearUnread(id)')
 

@@ -84,7 +84,7 @@ beforeEach(() => {
     remove: vi.fn(async () => {})
   }
   ;(window as unknown as { nodeTerminal: unknown }).nodeTerminal = {
-    usage: { fetch: async () => null },
+    usage: { fetch: async () => null, onUpdate: () => () => {} },
     ssh: { list: async () => [prod, idle] },
     settings: { save: async () => {} },
     codexAccounts: codexApi,
@@ -196,5 +196,31 @@ describe('AccountsSection — Claude on an SSH host', () => {
     act(() => byLabel('Remove account')!.click())
     await act(async () => buttonIn(document.querySelector('.confirm') as HTMLElement, 'Remove')!.click())
     expect(claudeApi.remove).toHaveBeenCalledWith('a1', { projectId: 'p1' })
+  })
+
+  it('restarts another project’s sessions without owing the host a kill for later', async () => {
+    // Their nodes STAY and may be joined live, where nothing settles a debt: one recorded here
+    // would end the session at some later connect (issue #1420).
+    const killSessions = vi.fn(async () => {})
+    Object.assign((window as unknown as { nodeTerminal: object }).nodeTerminal, {
+      sshProject: { killSessions }
+    })
+    render({ claude: [{ id: 'a1', label: 'Server login', host: PROD, createdAt: 0 }] })
+    act(() =>
+      useProjects.setState((s) => ({
+        projects: [
+          ...s.projects,
+          {
+            id: 'p2',
+            name: 'other',
+            nodes: [{ id: 'n2', kind: 'terminal', agentId: 'claude', accountId: 'a1' }],
+            ssh: { server: prod, remoteCwd: '/srv/2' }
+          } as never
+        ]
+      }))
+    )
+    act(() => byLabel('Remove account')!.click())
+    await act(async () => buttonIn(document.querySelector('.confirm') as HTMLElement, 'Remove')!.click())
+    expect(killSessions.mock.calls).toEqual([['p1', ['n2'], { recordUndelivered: false }]])
   })
 })

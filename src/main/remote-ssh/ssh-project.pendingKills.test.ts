@@ -16,6 +16,7 @@ vi.mock('electron', () => ({
 }))
 
 import { SshProjectManager } from './ssh-project'
+import { sshRunExitCode } from './ssh-run-exit'
 import { remoteTmuxPathPrologue } from '../../shared/ssh'
 import { SESSION_SOCKET_REF, sessionSocketProbe } from '../../core/remote-ssh/control-master'
 import { initPlatform, resetPlatformForTests } from '../../core/platform'
@@ -114,3 +115,29 @@ describe('SshProjectManager: settling owed remote kills on connect', () => {
     expect(connectBody).toContain('this.settleOwedKills(projectId)')
   })
 })
+
+// The manager's one-shot runner turns "the child ended" into a number, and the payment above
+// believes exactly two numbers. It used to report a child killed by its own timeout as 1 — tmux's
+// "can't find session" — so a drain over a hung link read every debt as already paid and deleted it
+// while the sessions kept running (issue #1420: leaked sessions, and an empty debt file).
+describe('sshRunExitCode: only a real exit status is an answer', () => {
+  const answered = (code: number): boolean => code === 0 || code === 1
+
+  it('passes a real exit status through', () => {
+    expect(sshRunExitCode(null)).toBe(0)
+    expect(sshRunExitCode(Object.assign(new Error('exit'), { code: 1 }))).toBe(1)
+    expect(sshRunExitCode(Object.assign(new Error('exit'), { code: 255 }))).toBe(255)
+  })
+
+  it('a child killed by the timeout has NO exit status, and is never 0 or 1', () => {
+    // What node hands the callback for `execFile(…, { timeout })`: code null, killed, SIGTERM.
+    const timedOut = Object.assign(new Error('Command failed'), { code: null, killed: true, signal: 'SIGTERM' })
+    expect(answered(sshRunExitCode(timedOut))).toBe(false)
+  })
+
+  it('a child that never started is not an answer either', () => {
+    expect(answered(sshRunExitCode(Object.assign(new Error('spawn ssh ENOENT'), { code: 'ENOENT' })))).toBe(false)
+    expect(typeof sshRunExitCode(Object.assign(new Error('spawn ssh ENOENT'), { code: 'ENOENT' }))).toBe('number')
+  })
+})
+

@@ -55,6 +55,7 @@ import { scopeWorkspaceToProject } from '../../shared/relay-workspace-scope'
 import { outOfProjectScope } from './relay-project-scope'
 import { HOST_ONLY_REFUSAL, isHostOnlyChannel } from '../../shared/host-control'
 import type { Workspace } from '../../shared/types'
+import { wholeWorkspacePeers } from './whole-workspace-peers'
 
 /**
  * How a mutually-approved peer joins the shell's core, and how it leaves. The shell owns every step
@@ -253,6 +254,7 @@ export function connectRelayHost(opts: ConnectRelayHostOptions): RelayHostSessio
       for (let i = 0; i < count; i++) opts.attach.cast(clientId, IPC.boardLogUnsubscribe, [projectId])
     }
     boardLogSubs.clear()
+    wholeWorkspacePeers.delete(clientId)
     opts.attach.detach(clientId)
     clientId = null
   }
@@ -352,6 +354,11 @@ export function connectRelayHost(opts: ConnectRelayHostOptions): RelayHostSessio
     }
     const id = opts.attach.attach(sink)
     clientId = id
+    // Served the WHOLE workspace: bound to no project, and under no per-session policy at all (not
+    // "a policy that happens to allow it" — any hook means someone narrows this peer's view). Only
+    // these peers are told about the host's other projects (whole-workspace-peers.ts). Unlisted in
+    // `detach`, the one teardown.
+    if (!opts.sharedProjectId && !opts.hooks) wholeWorkspacePeers.add(id)
     opts.onOpen(session)
     // What the peer sent while the pin was being written, in arrival order, exactly as if it had
     // arrived now. A frame that ends the session stops the rest.

@@ -2,6 +2,7 @@ import type { FontWeight, ITheme } from '@xterm/xterm'
 import type { ClientId } from '@shared/presence'
 import type {
   PaneCursor,
+  PtyCreateResult,
   Settings,
   TerminalCursorInactiveStyle,
   TerminalCursorStyle
@@ -539,6 +540,9 @@ export function seedPaint(opts: {
 export interface ResyncTarget {
   write(data: string, done?: () => void): void
   reset(): void
+  /** xterm's own record of the modes the stream set. Read just before the reset, to carry the
+   *  one mode the repaint must not lose and nothing re-sends. Optional for a bare test double. */
+  readonly modes?: { readonly bracketedPasteMode: boolean }
 }
 
 /** The banner that marks the seam where a slow client's backlog was dropped. */
@@ -559,6 +563,31 @@ export const CO_ATTACH_MOUSE_SEQ = '\x1b[?1000h\x1b[?1002h\x1b[?1006h'
  *  `PtyCreateResult.coAttachAltScreen`. Must precede the paint: entering the alternate buffer
  *  clears the display. */
 export const CO_ATTACH_ALT_SCREEN_SEQ = '\x1b[?1049h'
+
+/**
+ * Bracketed paste, enabled in a joiner's fresh xterm when `PtyCreateResult.coAttachPaste` is set
+ * (issue #1480). xterm frames a paste only while its own copy of this mode is on — every user
+ * paste goes through that one rule: the paste chord, the context menu, a dropped or pasted file's
+ * path (`term.paste`), in the canvas node, the card modal and the browser alike — and a view that
+ * subscribed mid-stream never saw the stream turn it on. Core says whether it is on; this is how
+ * the emulator is told. Never written on a guess: an app that did not ask must not be sent a frame.
+ */
+export const CO_ATTACH_PASTE_SEQ = '\x1b[?2004h'
+
+/**
+ * Every input mode a co-attach JOINER's fresh xterm is owed, written AFTER its screen is painted
+ * (the alternate-screen switch is separate because it has to come BEFORE the paint). One function
+ * for both xterm owners — `TerminalNode` and the card modal's `ModalTerminal` — so a mode the
+ * stream sets once cannot be restored in one view and forgotten in the other.
+ */
+export function coAttachModesSeq(
+  result: Pick<PtyCreateResult, 'coAttachMouse' | 'coAttachPaste'>
+): string {
+  return (
+    (result.coAttachMouse ? CO_ATTACH_MOUSE_SEQ : '') +
+    (result.coAttachPaste ? CO_ATTACH_PASTE_SEQ : '')
+  )
+}
 
 /**
  * The capture generation of the LAST repaint issued for a terminal, so a deferred repaint can tell
@@ -595,6 +624,9 @@ const resyncGeneration = new WeakMap<ResyncTarget, number>()
  * `tmuxClient` (PtyCreateResult.tmuxClient): the reset also drops a tmux client out of the alternate
  * buffer and clears its mouse tracking; set, both are re-applied between the reset and the paint.
  * Omitted, nothing is re-applied (a plain shell / session host, or a core that does not say).
+ *
+ * Bracketed paste is the one mode carried across the reset for EVERY session, tmux or not: it is
+ * read off the emulator before the reset and written back after it (issue #1480).
  */
 export function repaintResync(
   term: ResyncTarget,
@@ -607,7 +639,15 @@ export function repaintResync(
   term.write('', () => {
     if (alive && !alive()) return
     if (resyncGeneration.get(term) !== generation) return // a newer capture supersedes this one
+    // `reset()` clears bracketed paste too, and a capture is text: it carries no modes. Without
+    // this the terminal pasted UNFRAMED from the first resync on — every newline an Enter to the
+    // agent in the pane (issue #1480) — because tmux enables the mode on a client once, at attach.
+    // Carried over rather than asserted, so it is right for every backend: a tmux client had it
+    // on, a plain shell had whatever its app last asked for, and an app that did not ask is never
+    // sent a frame. Read HERE, behind the queued writes, so it reflects everything already parsed.
+    const framesPaste = term.modes?.bracketedPasteMode === true
     term.reset()
+    if (framesPaste) term.write(CO_ATTACH_PASTE_SEQ)
     // `reset()` also dropped us to the NORMAL buffer and cleared mouse tracking, and tmux will not
     // re-send either (it emits them once, at attach). For a tmux client, re-enter the alternate
     // buffer and re-enable the mouse BEFORE the paint — entering the alt buffer clears the display.

@@ -563,6 +563,21 @@ export function probeSaysAbsent(err: unknown): boolean {
   return (err as { code?: unknown } | null)?.code === 1
 }
 /**
+ * Did the HOST turn this ssh child away because its connection already carries all the sessions it
+ * allows (`MaxSessions`), and the child's own fallback login did not get through either?
+ *
+ * Different from no answer, and safer: the command never reached a shell and never will, while one
+ * that timed out may still land when the link thaws. Matched on the two sentences the transports
+ * write (OpenSSH's mux client; `native-mux.ts` on Windows) AND ssh's own 255: a refused child whose
+ * fallback login worked prints the same line and then exits with the remote command's status.
+ */
+export function sshSessionRefused(code: unknown, stderr: unknown): boolean {
+  return (
+    code === 255 &&
+    /Session open refused by peer|the server refused more sessions/.test(String(stderr ?? ''))
+  )
+}
+/**
  * Every tmux socket a nodeterm session can be living on, on ONE machine — used when we are asked to
  * end a session by NAME and do not know which socket holds it.
  *

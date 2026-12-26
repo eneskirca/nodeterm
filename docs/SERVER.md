@@ -191,7 +191,28 @@ detached** `nt-*` sessions when
 
 - host **available memory** drops below a watermark (default 10% of RAM, floor 1 GB) — the
   primary, pressure-driven trigger; or
-- the **detached session count** exceeds a cap (default 48) — the accumulation backstop.
+- the count of **this instance's own** detached sessions exceeds a cap (default: a quarter of host
+  RAM divided by a nominal session, between 8 and 48; 48 on macOS) — the accumulation backstop.
+
+**The cap covers only sessions this instance spawned.** The socket is shared: a desktop whose SSH
+project lives on this host, a phone, or a second nodeterm on the same machine keep their sessions on
+it too, and for a desktop "detached" may only mean that the laptop is asleep. Those sessions are
+neither counted nor taken by the cap, on either socket; real pressure (memory, or pty devices) can
+still reap them. A session is another instance's when its tmux environment carries an
+`SSH_CONNECTION` or a `NODETERM_HOOK_ENDPOINT` that is not this process's own. Each reap logs one
+line that names the term that fired and its figures (`reason: 2 over the cap (…)`, `reason: memory
+pressure, …`, `reason: pty pressure`).
+
+Two consequences to know:
+
+- **Run the server as a service, not by hand from a desktop's SSH terminal.** Started that way it
+  carries the same `SSH_CONNECTION` as that desktop, so the desktop's plain terminals count as the
+  server's own: the cap counts them and can reap them. (Its agent sessions are still told apart by
+  their hook endpoint.) The installer's systemd service does not have this problem.
+- **Leftover sessions on the legacy `nodeterm-rmt` socket are no longer cleaned while memory is
+  healthy.** They arrived over SSH, so they are another instance's, and only real pressure reaps
+  them. To clear abandoned ones yourself, list them with `tmux -L nodeterm-rmt ls` and end each with
+  `tmux -L nodeterm-rmt kill-session -t '=<name>'`.
 
 **Attached sessions are never touched**, a grace window (default 6 h since last activity) protects
 recent work, kills are re-verified against a fresh listing, and each sweep reaps at most a small

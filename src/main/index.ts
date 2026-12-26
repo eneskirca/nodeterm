@@ -303,18 +303,14 @@ import { isAsyncSubagentLaunch, isCursorPayload, grokRawFields, type NormalizedA
 import { applyGrokHookSession } from '../core/grok-hook-session'
 import { agentAccountColor } from '../shared/agents/account-color'
 import { capabilityAgentId } from '../shared/agents/config'
-import {
-  setRemoteTranscriptReader,
-  TITLE_TAIL_BYTES,
-  SESSION_ID_RE
-} from '../core/transcript-reader'
+import { setRemoteTranscriptReader, TITLE_TAIL_BYTES } from '../core/transcript-reader'
 import {
   locateRemoteTranscriptCommand,
   remoteTranscriptRoots
 } from '../core/remote-transcript-locate'
 import { readChatCatalog, registerChatCatalogIpc, type ChatCatalogDeps } from '../core/chat-catalog'
 import { registerRecentConversationsIpc } from '../core/recent-conversations'
-import { readChatTranscript, registerTranscriptIpc, resolveTranscript, type TranscriptIpcDeps } from '../core/transcript-ipc'
+import { readChatTranscript, registerTranscriptIpc, type TranscriptIpcDeps } from '../core/transcript-ipc'
 import { createReadRemoteGrokChat } from '../core/remote-grok-chat'
 import { createHostChat, mirrorChatSendRefusal } from './remote/host-chat'
 import type { ChatSendOutcome, HostChatReply, RendererChatStatus } from '../shared/mobile-chat'
@@ -331,7 +327,7 @@ import {
 import { createReadRemoteCodexPage } from './remote-codex-chat-page'
 import { createRemoteContextTail } from './remote-context-tail'
 import { createRemoteSubagentTail } from './remote-subagent-tail'
-import { RemoteFile, type RemoteFileRef } from './remote-ssh/remote-file'
+import { remoteFileOver, type RemoteFileRef } from './remote-ssh/remote-file'
 import { createRemoteTitleReader } from './remote-title-reader'
 import {
   checkMasterArgs,
@@ -3098,9 +3094,9 @@ app.whenReady().then(async () => {
   // (so reads reuse the live master); resolved lazily — sshProjectManager is created below but
   // these are only invoked once a remote hook POST arrives, long after init. Fail-open: a read
   // before the manager exists returns a non-zero code (RemoteFile maps that to empty).
-  const remoteFile = new RemoteFile((args) =>
-    sshProjectManager ? sshProjectManager.sshRun(args) : Promise.resolve({ code: 1, stdout: '' })
-  )
+  // `remoteFileOver` also decides the queue each read stands in: the context tails' polls are
+  // background, a read a person asked for (⌘M, search, a title) is not — see `SshChildPriority`.
+  const remoteFile = remoteFileOver(() => sshProjectManager)
   const remoteContextTail = createRemoteContextTail(win, remoteFile, { onTaskNotification, onToolResult, onTurnInterrupted, onRemoteControl })
   const remoteCodexContextTail = createRemoteContextTail((usage) => {
     const scoped = remoteCodexContext.publish(usage)
@@ -3561,8 +3557,9 @@ app.whenReady().then(async () => {
   // Session budget: reap long-idle DETACHED nt- tmux sessions on THIS machine under memory
   // pressure or past a count cap (core/session-budget.ts — the tmux counterpart of the WebGL
   // budget). Attached sessions are never touched; a reaped node cold-restores on next open.
+  // The cap covers this instance's own sessions; another nodeterm's go only under real pressure.
   // Local sockets only — a remote SSH host's sessions are reaped by that host's own
-  // nodeterm-server, never across the wire. Timer is unref'd; no explicit stop needed.
+  // nodeterm-server (under pressure), never across the wire. Timer is unref'd; no explicit stop needed.
   // `shadowed` subtracts our own control-mode shadows from tmux's attached flag: a shadow is a real
   // tmux client but NOT a watcher, so a shadowed session must stay exactly as cullable as an idle
   // detached one (see PtyManager.shadowedTmuxSessions).
@@ -4838,7 +4835,12 @@ app.whenReady().then(async () => {
     }
   })
   setMirrorUsageProvider(() =>
-    buildMirrorUsage(usageService.snapshot(), settingsStore.get().claudeAccounts ?? [], Date.now())
+    buildMirrorUsage(
+      usageService.snapshot(),
+      settingsStore.get().claudeAccounts ?? [],
+      Date.now(),
+      settingsStore.get().systemAccountLabel
+    )
   )
   initTelemetry(() => settingsStore.get())
   // The free-tier open-project limit (core/project-limit.ts). Its state goes to THIS machine's
@@ -5261,6 +5263,7 @@ app.whenReady().then(async () => {
   // (core/remote-ssh/native/agent-add.ts). Read at each unlock, so a toggle applies to the next one.
   setNativeWindowsAgentOptIn(() => settingsStore.get().windowsSshAgentAddKeys === true)
   sshProjectManager = initSshProject(
+    workspaceStore,
     (projectId) => {
       // On (re)connect, reconcile the server's .nodeterm/project.json with our offline cache by rev.
       // A non-null result means the remote won → adopt it in the renderer (Task 7's listener does the

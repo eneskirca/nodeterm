@@ -108,7 +108,7 @@ describe('registry invariants', () => {
       { id: 'canvas.deleteSelection', title: 'Delete selection', group: 'Canvas', scope: 'canvas',
         darwin: ['Delete', 'Backspace'], other: ['Delete', 'Backspace'], allowBareKey: true },
       { id: 'canvas.fitAll', title: 'Fit all nodes in view', group: 'Canvas', scope: 'canvas',
-        darwin: [], other: [] },
+        darwin: [], other: [], allowInTerminal: true },
       { id: 'canvas.tidy', title: 'Tidy canvas', group: 'Canvas', scope: 'canvas',
         darwin: ['Cmd+Shift+A'], other: ['Cmd+Shift+A'] },
       { id: 'canvas.tidyLineage', title: 'Arrange by lineage', group: 'Canvas', scope: 'canvas',
@@ -627,9 +627,9 @@ describe('resolveCommandForKeyEvent', () => {
   })
   it('terminal focus admits terminal scope over a canvas command sharing the chord', () => {
     // Cmd+F sits on terminal.find; a canvas-scope override claims the same chord. The
-    // terminal-focus gate drops canvas.fitAll before its bindings are ever read — this
+    // terminal-focus gate drops canvas.tidy before its bindings are ever read — this
     // witnesses the gate, NOT registry order (that is the tie test below).
-    const o = { 'canvas.fitAll': ['Cmd+F'] }
+    const o = { 'canvas.tidy': ['Cmd+F'] }
     expect(resolveCommandForKeyEvent(
       ev({ metaKey: true, key: 'f' }), ctx({ terminal: true }), o, true
     )).toBe('terminal.find')

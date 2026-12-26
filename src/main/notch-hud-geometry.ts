@@ -1,9 +1,9 @@
 // Pure, Electron-free geometry for the macOS Notch HUD (docs/notch-hud.md).
 //
 // Split out of notch-hud.ts so vitest can cover notch DETECTION without an Electron runtime: the
-// controller reads `screen.getPrimaryDisplay()` and hands the plain numbers here. Everything the
-// HUD window and its renderer position themselves by is decided in this module: `hudGeometry`
-// places the WINDOW (and detects the notch), `hudPlacement` places the CAPSULE and its expanded
+// controller hands `screen` and the plain settings here. Everything the HUD window and its
+// renderer position themselves by is decided in this module: `pickHudDisplay` chooses the DISPLAY,
+// `hudGeometry` places the WINDOW (and detects the notch), `hudPlacement` places the CAPSULE and its expanded
 // panel inside that window from the user's side / vertical-offset settings.
 
 import type { NotchAlign } from '../shared/notch-hud'
@@ -16,13 +16,17 @@ export interface Rect {
   height: number
 }
 
-export interface HudGeometryInput {
+/** The part of Electron's `Display` the HUD reads. */
+export interface HudDisplay {
   /** display.bounds — the full display, menu bar included. */
   bounds: Rect
   /** display.workArea — excludes the menu bar / notch strip. */
   workArea: Rect
   /** display.internal — a notch only ever exists on a built-in panel. */
   internal: boolean
+}
+
+export interface HudGeometryInput extends HudDisplay {
   /** Already-sanitized settings.notchWidth. */
   notchWidth: number
   /** Already-sanitized settings.notchOffsetY (px, positive = down). Only the window HEIGHT depends
@@ -69,6 +73,34 @@ export const NOTCH_BAR_RATIO = 0.03
  *  start below it: the fused capsule reserves it as padding, the floating pill clears it. */
 export const HUD_WINDOW_HEIGHT = 460
 
+/** Whether this display has a physical notch: a built-in panel whose reserved strip is a
+ *  notch-sized SHARE of it (see NOTCH_BAR_RATIO). */
+function detectNotch({ bounds, workArea, internal }: HudDisplay): boolean {
+  const inset = workArea.y - bounds.y
+  return internal && inset > 0 && bounds.height > 0 && inset / bounds.height >= NOTCH_BAR_RATIO
+}
+
+/**
+ * The display the HUD lives on: the one with the notch, primary or not (issue #1277), else the
+ * primary one (lid closed, or no notched panel at all).
+ *
+ * It asks for a DETECTED notch, not merely for the built-in panel. When macOS reserves no strip on
+ * a non-primary built-in (no menu bar there with "Displays have separate Spaces" off), its notch
+ * cannot be seen from here, and a pill laid out for a notchless display would sit behind it. A pill
+ * on the primary display is at least visible.
+ *
+ * The side / offset settings are deliberately not an input: dragging the offset slider must not
+ * make the capsule jump to another monitor.
+ */
+export function pickHudDisplay(screen: {
+  getPrimaryDisplay(): HudDisplay
+  getAllDisplays(): HudDisplay[]
+}): HudDisplay {
+  const primary = screen.getPrimaryDisplay()
+  if (detectNotch(primary)) return primary
+  return screen.getAllDisplays().find(detectNotch) ?? primary
+}
+
 /**
  * Decide where the HUD window sits and which of the two layouts its renderer should draw.
  *
@@ -79,8 +111,6 @@ export function hudGeometry(input: HudGeometryInput): HudGeometry {
   const b = input.bounds
   const inset = input.workArea.y - b.y
   const bar = Math.max(NOTCH_BAR_FLOOR, inset)
-  // A physical notch requires a built-in panel whose reserved strip is a notch-sized SHARE of it.
-  const hasNotch = input.internal && inset > 0 && b.height > 0 && inset / b.height >= NOTCH_BAR_RATIO
   // A capsule lowered by `offsetY` drags its expanded panel down with it, so the window grows by the
   // same amount — otherwise the panel's bottom rows would be clipped by the window edge. A RAISED
   // capsule (negative) needs nothing extra, and offset 0 keeps the historical height bit-for-bit.
@@ -93,7 +123,7 @@ export function hudGeometry(input: HudGeometryInput): HudGeometry {
     bar,
     notchWidth: input.notchWidth,
     notchCenterX: Math.round(b.width / 2),
-    hasNotch
+    hasNotch: detectNotch(input)
   }
 }
 

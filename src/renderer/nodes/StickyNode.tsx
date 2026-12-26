@@ -10,6 +10,7 @@ import { NoteMarkdown } from '../components/NoteMarkdown'
 import { relativeTime } from '../lib/relativeTime'
 import { useSettings } from '../state/settings'
 import { backedFillStyle } from '@shared/canvas-backing'
+import { ContentGuardHost } from './useContentGuard'
 
 /**
  * A sticky note node: a colored, resizable card with free-text content.
@@ -156,55 +157,57 @@ export function StickyNode({ id, data, selected }: NodeProps<CanvasNode>) {
         </Tooltip>
       </div>
 
-      {editingText ? (
-        <textarea
-          className="sticky-node__body nodrag nowheel"
-          value={data.text ?? ''}
-          placeholder="Write a note…"
-          spellCheck={false}
-          autoFocus
-          // A hand edit clears the agent-sync stamp: it vouches for "an agent wrote this", which
-          // stops being true on the first keystroke.
-          onChange={(e) =>
-            updateNodeData(id, { text: e.target.value, textUpdatedAt: undefined, textUpdatedBy: undefined })
-          }
-          onBlur={() => setEditingText(false)}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') {
-              e.preventDefault()
-              setEditingText(false)
+      <ContentGuardHost>
+        {editingText ? (
+          <textarea
+            className="sticky-node__body nodrag nowheel"
+            value={data.text ?? ''}
+            placeholder="Write a note…"
+            spellCheck={false}
+            autoFocus
+            // A hand edit clears the agent-sync stamp: it vouches for "an agent wrote this", which
+            // stops being true on the first keystroke.
+            onChange={(e) =>
+              updateNodeData(id, { text: e.target.value, textUpdatedAt: undefined, textUpdatedBy: undefined })
             }
-          }}
-        />
-      ) : (
-        <div
-          className="sticky-node__view nodrag nowheel"
-          role="button"
-          tabIndex={0}
-          onClick={(e) => {
-            // A link click opens externally (main's will-navigate guard); it must not ALSO flip
-            // the note into edit mode under the reader.
-            if ((e.target as HTMLElement).closest('a')) return
-            // Finishing a drag-selection fires a click at the common ancestor — flipping into the
-            // textarea there would destroy the selection the user just made to copy it.
-            const sel = window.getSelection()
-            if (sel && !sel.isCollapsed) return
-            setEditingText(true)
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && (e.target as HTMLElement).tagName !== 'A') {
-              e.preventDefault()
+            onBlur={() => setEditingText(false)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault()
+                setEditingText(false)
+              }
+            }}
+          />
+        ) : (
+          <div
+            className="sticky-node__view nodrag nowheel"
+            role="button"
+            tabIndex={0}
+            onClick={(e) => {
+              // A link click opens externally (main's will-navigate guard); it must not ALSO flip
+              // the note into edit mode under the reader.
+              if ((e.target as HTMLElement).closest('a')) return
+              // Finishing a drag-selection fires a click at the common ancestor — flipping into the
+              // textarea there would destroy the selection the user just made to copy it.
+              const sel = window.getSelection()
+              if (sel && !sel.isCollapsed) return
               setEditingText(true)
-            }
-          }}
-        >
-          {((data.text as string) ?? '') !== '' ? (
-            <NoteMarkdown text={data.text as string} className="sticky-node__md" />
-          ) : (
-            <span className="sticky-node__placeholder">Write a note…</span>
-          )}
-        </div>
-      )}
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && (e.target as HTMLElement).tagName !== 'A') {
+                e.preventDefault()
+                setEditingText(true)
+              }
+            }}
+          >
+            {((data.text as string) ?? '') !== '' ? (
+              <NoteMarkdown text={data.text as string} className="sticky-node__md" />
+            ) : (
+              <span className="sticky-node__placeholder">Write a note…</span>
+            )}
+          </div>
+        )}
+      </ContentGuardHost>
       {typeof stampAt === 'number' && (
         <div className="sticky-node__stamp" title={new Date(stampAt).toLocaleString()}>
           ↻ {(data.textUpdatedBy as string) || 'agent'} · {relativeTime(stampAt, now)}

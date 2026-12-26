@@ -7,7 +7,6 @@
 // would log out whatever CLI session owns it.
 import { promises as fs } from 'fs'
 import os from 'os'
-import path from 'path'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { IPC } from '../../shared/ipc'
@@ -172,6 +171,23 @@ async function resolveCreds(accountId?: string): Promise<OAuthCreds> {
   return creds
 }
 
+/**
+ * Which login an account's config dir currently names, read from its identity file alone (a local
+ * file: no Keychain, no network). `claude /login` rewrites it, so comparing two reads tells
+ * whether a cached snapshot still belongs to the login on disk. Includes the organization, because
+ * a login can switch that under the same email. Null = could not be read, which proves nothing.
+ */
+async function loginKey(accountId?: string): Promise<string | null> {
+  try {
+    const configDir = accountId ? claudeConfigDirFor(accountId) : undefined
+    const { identityFile } = usageCredsPaths(os.homedir(), configDir)
+    const acct = JSON.parse(await fs.readFile(identityFile, 'utf-8')).oauthAccount
+    return JSON.stringify([acct?.emailAddress ?? acct?.email ?? null, acct?.organizationUuid ?? null])
+  } catch {
+    return null
+  }
+}
+
 /** The OAuth access token alone (keychain → {config}/.credentials.json), or null. */
 export async function resolveClaudeAccessToken(accountId?: string): Promise<string | null> {
   return (await resolveCreds(accountId)).accessToken
@@ -269,7 +285,8 @@ export interface UsageService {
   fetch(accountId?: string): Promise<ClaudeUsage>
   /** Always a fresh fetch, bypassing the debounce. */
   refresh(accountId?: string): Promise<ClaudeUsage>
-  /** Refresh the system account if the debounce has elapsed — for shell focus/attach events. */
+  /** Refresh the system account if the debounce has elapsed or another login took its place —
+   *  for shell focus/attach events. */
   refreshIfStale(): void
   /** Every cached usage row (system account first). Feeds the agent-status mirror's `usage` block. */
   snapshot(): { accountId: string | null; usage: ClaudeUsage }[]
@@ -289,6 +306,18 @@ export function startUsageService(opts: UsageServiceOptions = {}): UsageService 
   const last = new Map<string, ClaudeUsage>()
   const lastFetchAt = new Map<string, number>()
   const inFlight = new Map<string, Promise<ClaudeUsage>>()
+  /** `loginKey` as it stood when the cached snapshot's read began. */
+  const loginAt = new Map<string, string | null>()
+
+  /** Whether the cache may answer for this account: read recently, and for the login still on
+   *  disk. Age alone kept answering the previous login after a `claude /login` (issue #1539). An
+   *  unreadable identity file is not evidence of a new login, so it leaves the cache standing. */
+  const cacheIsCurrent = async (accountId?: string): Promise<boolean> => {
+    const key = accountId ?? ''
+    if (!last.has(key) || Date.now() - (lastFetchAt.get(key) ?? 0) >= REFETCH_DEBOUNCE_MS) return false
+    const login = await loginKey(accountId)
+    return login === null || login === loginAt.get(key)
+  }
 
   const push = (key: string, fresh: ClaudeUsage): ClaudeUsage => {
     const now = Date.now()
@@ -324,7 +353,12 @@ export function startUsageService(opts: UsageServiceOptions = {}): UsageService 
     const pending = inFlight.get(key)
     if (pending) return pending
     // push() is inside the shared promise so a coalesced caller gets the HELD snapshot too.
-    const p = fetchUsage(accountId).then((u) => push(key, u))
+    // The login is noted BEFORE the credentials are read: one that lands in between then looks
+    // changed on the next check and is read again, instead of being taken for already seen.
+    const p = loginKey(accountId)
+      .then((login) => loginAt.set(key, login))
+      .then(() => fetchUsage(accountId))
+      .then((u) => push(key, u))
     inFlight.set(key, p)
     try {
       return await p
@@ -334,10 +368,7 @@ export function startUsageService(opts: UsageServiceOptions = {}): UsageService 
   }
 
   platform().handle(IPC.usageFetch, async (accountId?: string) => {
-    const key = accountId ?? ''
-    const cached = last.get(key)
-    if (cached && Date.now() - (lastFetchAt.get(key) ?? 0) < REFETCH_DEBOUNCE_MS) return cached
-    return run(accountId)
+    return (await cacheIsCurrent(accountId)) ? last.get(accountId ?? '') : run(accountId)
   })
   platform().handle(IPC.usageRefresh, (accountId?: string) => run(accountId))
 
@@ -574,7 +605,9 @@ export function startUsageService(opts: UsageServiceOptions = {}): UsageService 
     fetch: (accountId?: string) => run(accountId),
     refresh: (accountId?: string) => run(accountId),
     refreshIfStale: () => {
-      if (Date.now() - (lastFetchAt.get('') ?? 0) >= REFETCH_DEBOUNCE_MS) void run().catch(() => {})
+      void cacheIsCurrent()
+        .then((current) => (current ? undefined : run()))
+        .catch(() => {})
     },
     snapshot: () =>
       // System account (key '') first, then managed accounts in insertion order.

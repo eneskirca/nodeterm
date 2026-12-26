@@ -374,6 +374,22 @@ export interface PtyCreateResult {
    */
   coAttachMouse?: boolean
   /**
+   * This create JOINED a live session whose output stream has BRACKETED PASTE enabled right now, so
+   * the fresh xterm must be told (`CO_ATTACH_PASTE_SEQ`) — issue #1480. xterm frames a paste
+   * (`ESC[200~ … ESC[201~`) only while its OWN copy of the mode is on, and a view that subscribes
+   * mid-stream (the kanban card modal, a second window, a reloaded page) never saw the enable:
+   * tmux writes `ESC[?2004h` to a client once, at attach, and re-sends it for nothing. Unframed,
+   * every newline of a multi-line paste reaches the agent in the pane as an Enter.
+   *
+   * Unlike the two flags around it this is NOT gated on tmux: it is what core read off the stream
+   * itself (`core/paste-mode-tracker.ts`), so it is equally right for a tmux or Zellij client (the
+   * multiplexer's constant — it strips the frame for a pane that did not ask), for a remote login
+   * shell on a host without tmux, and for a local plain shell (the shell's own request). Absent =
+   * the stream has it off, or a core older than this field: the joiner pastes unframed, as before.
+   * Never set on a spawn — that client reads the enable off its own stream.
+   */
+  coAttachPaste?: boolean
+  /**
    * A TMUX-BACKED joiner must switch its fresh xterm to the ALTERNATE buffer before painting.
    * tmux emits `\e[?1049h` to a client only at that client's own attach; a joiner (a renderer
    * reload re-joins the same still-alive tmux client, and the kanban card modal is always a
@@ -462,8 +478,15 @@ export interface PtyCreateResult {
    * `'new-only'`: `PtyCreateOptions.newOnly` was set (a relay guest's create for a node it
    * introduced) and a session already exists under this node's name, or its existence could not be
    * checked. Nothing was joined or started, and the existing session was left untouched.
+   *
+   * `'end-refused'`: a kill was still owed for this node's old remote session and the host refused
+   * to carry it (its `MaxSessions` is used up). Nothing was started, so the node does not come back
+   * on the session the user ended; the request is kept and the next create tries again.
+   *
+   * `'ended'`: this same client ended the node while the create was waiting on the host. (Another
+   * client's delete answers `closed`.)
    */
-  unavailable?: 'ssh' | 'codex-account' | 'join-only' | 'held-elsewhere' | 'new-only'
+  unavailable?: 'ssh' | 'codex-account' | 'join-only' | 'held-elsewhere' | 'new-only' | 'end-refused' | 'ended'
   /**
    * Core already put the persisted scrollback (and the "session restored" separator) into the new
    * tmux pane — see `PtyCreateOptions.restoreScrollback`. The caller must NOT replay the snapshot
@@ -2078,7 +2101,8 @@ export interface Settings {
    *  the folder; see `Project.storeInAppData`). A folder that already has a project.json is adopted
    *  as it is, in its folder, whatever this says. Existing projects move from the tab menu. */
   newProjectStorage: import('./project-storage').NewProjectStorage
-  /** ms to dwell over a terminal before it takes pointer focus (pan-across guard). */
+  /** ms to dwell over a node's content before it takes the pointer: a pan that only crosses the node
+   *  keeps going until then (`useHoverDwell`; a terminal also takes the keyboard). */
   panHoverDelay: number
   /** Issue #757. Whether a terminal node's keyboard focus follows the POINTER (the long-standing
    *  behaviour and the default): a `panHoverDelay` dwell takes it and leaving the node gives it
@@ -2316,6 +2340,10 @@ export interface Settings {
   /** Custom display label for the SYSTEM Claude account (~/.claude) in pickers/settings.
    *  Empty = unset → fall back to the detected login email, else "System account". */
   systemAccountLabel: string
+  /** Custom display label for the SYSTEM Codex account (~/.codex) in pickers/settings — the
+   *  Codex twin of `systemAccountLabel`. Empty = unset → detected login email, else "System
+   *  account". */
+  systemCodexAccountLabel: string
   /** Agent ids hidden from the Add menus. */
   disabledAgents: AgentId[]
   /** Usage providers hidden from the pill + popover (Settings → Usage toggles). Hiding is a
@@ -2473,7 +2501,7 @@ export interface Settings {
    *  `auxiliaryTopLeftArea`), so the capsule has to assume one — this is the knob that makes it sit
    *  flush on YOUR Mac. Bigger = the capsule sits further left. */
   notchWidth: number
-  /** Which side of the primary display the capsule sits on. `center` (default) hugs the physical
+  /** Which side of its display the capsule sits on. `center` (default) hugs the physical
    *  notch; `left` / `right` draw a floating pill at that edge. Re-validated at use
    *  (`sanitizeNotchAlign`, shared/notch-hud.ts): an unknown string means `center`. */
   notchAlign: NotchAlign
@@ -2631,6 +2659,7 @@ export const DEFAULT_SETTINGS: Settings = {
   claudeAccounts: [],
   codexAccounts: [],
   systemAccountLabel: '',
+  systemCodexAccountLabel: '',
   // All three builtin agents (Claude/Codex/Gemini) show in the Add menus out of the box.
   // Existing users keep whatever they've saved (their persisted disabledAgents overrides this).
   disabledAgents: [],
@@ -2845,11 +2874,16 @@ export interface SshProjectApi {
    * one an SSH project spawns on (shared with a nodeterm running ON the host). Opt-in for ONE
    * caller — the session-memory panel, whose rows are swept off both sockets. Project deletion
    * stays narrow: the legacy `nodeterm-rmt` holds only what an older build left behind.
+   *
+   * Never silent (issue #1420): with no live master, or when the host gives no answer, the kill is
+   * recorded and paid on that host's next connect. It resolves either way and opens no connection.
+   * `recordUndelivered: false` opts out, for a caller whose nodes stay and may be live here (an
+   * account removal): nothing settles a debt when such a node joins its running session.
    */
   killSessions(
     projectId: string,
     nodeIds: string[],
-    opts?: { everySocket?: boolean }
+    opts?: { everySocket?: boolean; recordUndelivered?: boolean }
   ): Promise<void>
   /** List remote sub-directories of `path` (default ~). */
   listDir(projectId: string, path: string): Promise<{ path: string; dirs: string[] }>
@@ -4019,7 +4053,8 @@ export interface CodexAccountsApi {
   identity(id: string, ctx?: AccountSshCtx): Promise<{ email: string | null } | null>
   /** Read a machine's system (`~/.codex`) account identity. No arg ⇒ this Mac. `{ projectId }` ⇒
    *  the connected SSH host behind that project; a host whose system identity cannot be resolved
-   *  resolves `null` (fail-closed — a remote machine panel never borrows this Mac's login). */
+   *  resolves `null` (fail-closed — a remote machine panel never borrows this Mac's login).
+   *  `{ email: null }` is an answer (signed out, or a login without an email); `null` is not one. */
   systemIdentity(ctx?: { projectId?: string }): Promise<{ email: string | null } | null>
   /** Remove a managed account: stop its daemon and delete its home. Refused while a switch
    *  reservation holds it or a concurrent removal is in flight (Property 10). With an SSH `ctx`,
@@ -4593,6 +4628,17 @@ export interface HostedSessionApi {
   onSharedChanged(listener: (p: { projectIds: string[] }) => void): () => void
 }
 
+/**
+ * What a SEAT's relay session hears from its host: a Team Access relay tab (desktop to desktop) has
+ * it (`NodeTerminalApi.seat`), nothing else does. There is no request in it — the host decides who
+ * is told (only peers it serves its whole workspace to), so there is nothing here to ask for.
+ */
+export interface SeatSessionApi {
+  /** The host's tab bar changed (it opened, closed, reopened or deleted a project). A bare nudge:
+   *  load the workspace again to see what a seat's tabs should now be. An older host never sends it. */
+  onTabsChanged(listener: () => void): () => void
+}
+
 /** A paired device as exposed to the renderer — the bearer token is never included. */
 export interface PairedDevice {
   id: string
@@ -4833,6 +4879,9 @@ export interface NodeTerminalApi {
   /** The hosted team verbs of THIS session's host — present only on a relay tab joined by a hosted
    *  team's join code; absent everywhere else (local, Server Edition, Team Access relay tabs). */
   hosted?: HostedSessionApi
+  /** What a seat hears from its host — present only on a Team Access relay tab (desktop to
+   *  desktop); absent everywhere else (local, Server Edition, a hosted team's relay tab). */
+  seat?: SeatSessionApi
   handoff: HandoffApi
   pairing: PairingApi
   presence: PresenceApi

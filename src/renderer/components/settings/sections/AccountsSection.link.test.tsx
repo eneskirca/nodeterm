@@ -74,7 +74,7 @@ beforeEach(() => {
   // member (a throw takes the whole section down with it, this row included). `settings.save`
   // catches the coalesced 300 ms write every `update()` schedules.
   ;(window as unknown as { nodeTerminal: unknown }).nodeTerminal = {
-    usage: { fetch: async () => null },
+    usage: { fetch: async () => null, onUpdate: () => () => {} },
     ssh: { list: async () => [] },
     codexAccounts: { systemIdentity: async () => null, identity: async () => null },
     claudeAccounts: { link: (dir: string) => link(dir) },
