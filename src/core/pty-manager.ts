@@ -95,6 +95,7 @@ import { END_REFUSED_MESSAGE } from '../shared/pty-refusal'
 import {
   claimPendingRemoteKill,
   recordPendingRemoteKill,
+  remoteKillHost,
   remoteKillOwed,
   requestAgeSeconds,
   type PendingRemoteKill
@@ -3432,7 +3433,7 @@ export class PtyManager {
     persistKey: string
   ): Promise<boolean> {
     const outcome = await claimPendingRemoteKill(
-      sshHostKey(sshRemote.conn),
+      remoteKillHost(sshRemote.conn),
       sessionName(persistKey),
       async (session, owed) => {
         const ssh = findSsh()
@@ -3519,7 +3520,7 @@ export class PtyManager {
     // A name this machine still owes a kill is not one to attach to early: its spawn ends that
     // session first (`settleOwedKillBeforeSpawn`), and the one created in its place needs the full
     // connect's setup facts, exactly like any other cold start.
-    if (await remoteKillOwed(sshHostKey(sshRemote.conn), sessionName(persistKey))) return false
+    if (await remoteKillOwed(remoteKillHost(sshRemote.conn), sessionName(persistKey))) return false
     return (
       (await this.remoteSessions.verdict(
         sshRemote.controlPath,
@@ -4124,7 +4125,7 @@ export class PtyManager {
       if (!plan.setupDone) {
         const verdict = await this.remoteSessionVerdict(sshRemote, name).catch(() => 'unknown' as const)
         // An owed kill ends this session at its spawn, which would then CREATE one mid-setup.
-        if (verdict !== 'present' || (await remoteKillOwed(sshHostKey(sshRemote.conn), name))) {
+        if (verdict !== 'present' || (await remoteKillOwed(remoteKillHost(sshRemote.conn), name))) {
           return {
             kind: 'refused',
             reason: 'still-connecting',
@@ -7725,6 +7726,7 @@ export class PtyManager {
       intent === 'delete'
         ? recordPendingRemoteKill({
             hostKey: plan.hostKey,
+            port: plan.port,
             session,
             reason,
             projectId: plan.projectId

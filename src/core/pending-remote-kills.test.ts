@@ -12,6 +12,8 @@ import {
   settlePendingRemoteKills,
   claimPendingRemoteKill,
   requestRemoteKill,
+  remoteKillHost,
+  remoteKillHostLabel,
   remoteKillOwed,
   requestAgeSeconds,
   PENDING_REMOTE_KILL_MAX,
@@ -424,6 +426,177 @@ describe('pending remote kills', () => {
       expect(requestAgeSeconds(1_000, 91_500)).toBe(90)
       expect(requestAgeSeconds(2_000, 1_000)).toBeNull()
       expect(requestAgeSeconds(Number.NaN, 1_000)).toBeNull()
+    })
+  })
+
+  // Issue #1420. `user@host` alone does not name a machine: one address with a forwarded port per
+  // container or VM puts several behind it. The debt's key used to stop at `user@host`, so a
+  // request recorded for one of them was paid to whichever connected next.
+  describe('a debt is owed to one endpoint: host AND port', () => {
+    const ON_22 = { hostKey: HOST, port: 22 }
+    const ON_2222 = { hostKey: HOST, port: 2222 }
+    const writeRaw = (text: string): Promise<void> => fs.writeFile(file(), text, 'utf8')
+    const onFile = async (): Promise<Array<Record<string, unknown>>> => JSON.parse(await fs.readFile(file(), 'utf8'))
+    const owe = (host: { hostKey: string; port?: number }, session: string): Promise<void> =>
+      recordPendingRemoteKill({ ...host, session, reason: 'not-connected' })
+
+    it('the port is written down with the request', async () => {
+      await owe(ON_2222, 'nt-a')
+      await requestRemoteKill(ON_22, 'nt-b', { reason: 'delivery-failed', projectId: 'p1' }, async () => false)
+
+      expect(await onFile()).toMatchObject([
+        { hostKey: HOST, port: 2222, session: 'nt-a' },
+        { hostKey: HOST, port: 22, session: 'nt-b', reason: 'delivery-failed', projectId: 'p1' }
+      ])
+    })
+
+    it('a connect on another port neither sees nor pays it; the one it was recorded for does', async () => {
+      await owe(ON_2222, 'nt-a')
+      const kill = vi.fn(async () => true)
+
+      expect(await pendingRemoteKillsFor(ON_22)).toEqual([])
+      expect(await drainPendingRemoteKills(ON_22, kill)).toEqual({ settled: [], owed: 0 })
+      expect(kill).not.toHaveBeenCalled()
+      expect((await readPendingRemoteKills()).map((e) => e.session)).toEqual(['nt-a'])
+
+      expect(await drainPendingRemoteKills(ON_2222, kill)).toEqual({ settled: ['nt-a'], owed: 1 })
+      expect(kill).toHaveBeenCalledTimes(1)
+      expect(await readPendingRemoteKills()).toEqual([])
+    })
+
+    it('a node starting on another port owes nothing there, and leaves the request where it is', async () => {
+      // A name of its own: a "paid a moment ago" mark outlives the test that left it.
+      await owe(ON_2222, 'nt-other-port')
+      const kill = vi.fn(async () => true)
+
+      expect(await remoteKillOwed(ON_22, 'nt-other-port')).toBe(false)
+      expect(await claimPendingRemoteKill(ON_22, 'nt-other-port', kill)).toBe('none')
+      expect(kill).not.toHaveBeenCalled()
+      // Not voided either: it is another machine's request.
+      expect(await remoteKillOwed(ON_2222, 'nt-other-port')).toBe(true)
+      expect(await claimPendingRemoteKill(ON_2222, 'nt-other-port', kill)).toBe('paid')
+      expect(kill).toHaveBeenCalledTimes(1)
+    })
+
+    it('settling a name on one port leaves the same name owed on the other', async () => {
+      await owe(ON_22, 'nt-a')
+      await owe(ON_2222, 'nt-a')
+      expect(await readPendingRemoteKills()).toHaveLength(2)
+
+      await settlePendingRemoteKills(ON_22, ['nt-a'])
+
+      expect(await readPendingRemoteKills()).toMatchObject([{ port: 2222, session: 'nt-a' }])
+    })
+
+    it('a payment running on one port does not hold back a node on the other', async () => {
+      await owe(ON_2222, 'nt-in-flight')
+      let release!: (gone: boolean) => void
+      const drain = drainPendingRemoteKills(ON_2222, () => new Promise<boolean>((resolve) => (release = resolve)))
+      await vi.waitFor(() => expect(release).toBeTypeOf('function'))
+
+      // Same account, same address, same session name, another machine: nothing to wait for.
+      expect(await remoteKillOwed(ON_22, 'nt-in-flight')).toBe(false)
+      expect(await claimPendingRemoteKill(ON_22, 'nt-in-flight', async () => true)).toBe('none')
+      // On its own port it is in flight, and a node there waits for it.
+      expect(await remoteKillOwed(ON_2222, 'nt-in-flight')).toBe(true)
+      release(true)
+      await drain
+    })
+
+    describe('an entry written before ports were recorded', () => {
+      // Byte for byte what the previous build wrote.
+      const legacy = (session: string): string =>
+        `[{"hostKey":"${HOST}","session":"${session}","reason":"not-connected","projectId":"p1","at":${Date.now() - 60_000}}]`
+
+      it('is owed on every port of its host, as it always was', async () => {
+        await writeRaw(legacy('nt-a'))
+        expect((await pendingRemoteKillsFor(ON_22)).map((e) => e.session)).toEqual(['nt-a'])
+        expect((await pendingRemoteKillsFor(ON_2222)).map((e) => e.session)).toEqual(['nt-a'])
+        expect(await remoteKillOwed(ON_2222, 'nt-a')).toBe(true)
+
+        const kill = vi.fn(async () => true)
+        expect(await drainPendingRemoteKills(ON_2222, kill)).toEqual({ settled: ['nt-a'], owed: 1 })
+        expect(await readPendingRemoteKills()).toEqual([])
+      })
+
+      it('is still not owed on another HOST', async () => {
+        await writeRaw(legacy('nt-a'))
+        expect(await pendingRemoteKillsFor({ hostKey: 'deploy@h2.test', port: 22 })).toEqual([])
+      })
+
+      it('is replaced by a new request for the same name, which says where exactly', async () => {
+        await writeRaw(legacy('nt-a'))
+        await owe(ON_2222, 'nt-a')
+        const entries = await readPendingRemoteKills()
+        expect(entries).toHaveLength(1)
+        expect(entries[0]).toMatchObject({ hostKey: HOST, port: 2222, session: 'nt-a' })
+        expect(await pendingRemoteKillsFor(ON_22)).toEqual([])
+      })
+    })
+
+    it('a caller that names no port asks about the whole host (the old call shape)', async () => {
+      await owe(ON_2222, 'nt-a')
+      expect((await pendingRemoteKillsFor(HOST)).map((e) => e.session)).toEqual(['nt-a'])
+      expect(await remoteKillOwed(HOST, 'nt-a')).toBe(true)
+    })
+
+    it('a spawn and the payment it must wait for still meet when only one of them names a port', async () => {
+      // The in-flight guard is matched like an entry on file, not by an exact key: otherwise one
+      // machine named two ways would let a node start under a kill that is still on the wire.
+      let release!: (gone: boolean) => void
+      const kill = requestRemoteKill(ON_22, 'nt-a', null, () => new Promise<boolean>((r) => (release = r)))
+      await vi.waitFor(() => expect(release).toBeTypeOf('function'))
+      expect(await remoteKillOwed(HOST, 'nt-a')).toBe(true)
+      let claimed: string | undefined
+      const claim = claimPendingRemoteKill(HOST, 'nt-a', async () => true).then((r) => (claimed = r))
+      await new Promise((r) => setTimeout(r, 20))
+      expect(claimed).toBeUndefined()
+      release(true)
+      await kill
+      await claim
+      expect(claimed).toBe('paid')
+    })
+
+    it('a paid mark is found by a spawn on the same port only', async () => {
+      await owe(ON_2222, 'nt-paid-mark')
+      await drainPendingRemoteKills(ON_2222, async () => true)
+      expect(await claimPendingRemoteKill(ON_22, 'nt-paid-mark', async () => true)).toBe('none')
+      expect(await claimPendingRemoteKill(ON_2222, 'nt-paid-mark', async () => true)).toBe('paid')
+    })
+
+    it.each([
+      ['a string', '"2222"'],
+      ['zero', '0'],
+      ['out of range', '70000'],
+      ['a fraction', '22.5'],
+      ['null', 'null']
+    ])('a port on file that is %s is no port: the entry keeps its host-wide meaning', async (_what, port) => {
+      await writeRaw(`[{"hostKey":"${HOST}","port":${port},"session":"nt-a","reason":"not-connected","at":${Date.now()}}]`)
+      expect((await pendingRemoteKillsFor(ON_22)).map((e) => e.session)).toEqual(['nt-a'])
+      expect((await pendingRemoteKillsFor(ON_2222)).map((e) => e.session)).toEqual(['nt-a'])
+    })
+
+    it('a settled entry the disk would not let go of is skipped on its own port only', async () => {
+      await owe(ON_22, 'nt-a')
+      await owe(ON_2222, 'nt-a')
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      disk.full = true
+      try {
+        await settlePendingRemoteKills(ON_22, ['nt-a'])
+      } finally {
+        disk.full = false
+      }
+      warn.mockRestore()
+      expect(await pendingRemoteKillsFor(ON_22)).toEqual([])
+      expect((await pendingRemoteKillsFor(ON_2222)).map((e) => e.port)).toEqual([2222])
+    })
+
+    it('remoteKillHost: the port a connection is dialed on, 22 when it names none', () => {
+      expect(remoteKillHost({ host: 'h1.test', user: 'deploy' })).toEqual({ hostKey: HOST, port: 22 })
+      expect(remoteKillHost({ host: 'h1.test', user: 'deploy', port: 2222 })).toEqual({ hostKey: HOST, port: 2222 })
+      expect(remoteKillHostLabel(ON_22)).toBe(HOST)
+      expect(remoteKillHostLabel(ON_2222)).toBe(`${HOST}:2222`)
+      expect(remoteKillHostLabel(HOST)).toBe(HOST)
     })
   })
 

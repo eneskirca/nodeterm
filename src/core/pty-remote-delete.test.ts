@@ -162,6 +162,49 @@ describe('deleting a remote node with no live client', () => {
     })
   })
 
+  // Issue #1420: the debt says WHICH endpoint. `user@host` alone can be several machines, one per
+  // forwarded port, and the kill must wait for the one this node ran on.
+  describe('the debt names the port the node was on', () => {
+    it('from the persisted owner, for a project that is not connected', async () => {
+      const m = await manager()
+      m.setRemoteNodeOwner((nodeId) =>
+        nodeId === NODE ? { projectId: 'p1', hostKey: 'deploy@example.test', port: 2222 } : null
+      )
+
+      await m.destroySession(null, NODE)
+
+      const { readPendingRemoteKills, pendingRemoteKillsFor } = await import('./pending-remote-kills')
+      expect(await readPendingRemoteKills()).toMatchObject([
+        { session: sessionName(NODE), hostKey: 'deploy@example.test', port: 2222, reason: 'not-connected' }
+      ])
+      expect(await pendingRemoteKillsFor({ hostKey: 'deploy@example.test', port: 22 })).toEqual([])
+    })
+
+    it.skipIf(!HAS_SSH)('from the connection the kill went over, when the host gave no answer', async () => {
+      const m = await manager((args) =>
+        args.join(' ').includes('kill-session')
+          ? Object.assign(new Error('ssh: Control socket connect: No such file'), { code: 255 })
+          : null
+      )
+      m.setRemoteNodeOwner((nodeId) =>
+        nodeId === NODE
+          ? {
+              projectId: 'p1',
+              hostKey: 'deploy@example.test',
+              remote: { conn: { ...CONN, port: 2222 }, controlPath: '/tmp/cm-p1' }
+            }
+          : null
+      )
+
+      await m.destroySession(null, NODE)
+
+      const { readPendingRemoteKills } = await import('./pending-remote-kills')
+      expect(await readPendingRemoteKills()).toMatchObject([
+        { session: sessionName(NODE), port: 2222, reason: 'delivery-failed' }
+      ])
+    })
+  })
+
   it('a RECYCLE still kills remotely but never owes a debt', async () => {
     // A recycle keeps the node (worktree move, model switch, "pause & end session"), so a kill
     // deferred to some later reconnect would land on the session the node has since RESPAWNED

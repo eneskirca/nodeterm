@@ -32,7 +32,10 @@ const HOST = 'deploy@h.example.com'
 
 /** `conns` is private; a test is the one caller allowed to seed it, since `connect()` would need a
  *  real ssh. Same pattern as ssh-project.killSessions.test.ts. */
-function managerWithConn(code: (session: string) => number): {
+function managerWithConn(
+  code: (session: string) => number,
+  on: { host: string; user: string; port?: number } = conn
+): {
   mgr: SshProjectManager
   runs: string[][]
 } {
@@ -43,7 +46,7 @@ function managerWithConn(code: (session: string) => number): {
   }
   const mgr = new SshProjectManager({ run } as never)
   ;(mgr as unknown as { conns: Map<string, unknown> }).conns.set('p1', {
-    conn,
+    conn: on,
     controlPath: '/s.sock',
     master: { kill: () => undefined }
   })
@@ -74,6 +77,58 @@ describe('SshProjectManager: settling owed remote kills on connect', () => {
     expect(runs.map((r) => r.at(-1))).toEqual([remoteTmuxKillOwedArgs(conn, '/s.sock', 'nt-abc', 0).at(-1)])
     expect(runs[0].at(-1)).toContain("kill-session -t '=nt-abc'")
     expect(await pendingRemoteKillsFor(HOST)).toEqual([])
+  })
+
+  // Issue #1420: `user@host` is not a machine. One address with a forwarded port per container or
+  // VM puts several behind it, and a request recorded for one of them used to be paid to whichever
+  // connected next.
+  describe('a debt is paid only to the endpoint it was recorded for', () => {
+    const OTHER_PORT = { ...conn, port: 2222 }
+    const owedOn = (port: number): Promise<string[]> =>
+      pendingRemoteKillsFor({ hostKey: HOST, port }).then((entries) => entries.map((e) => e.session))
+
+    it('a debt for another port of the same user@host is not asked of this one, and stays owed', async () => {
+      await recordPendingRemoteKill({ hostKey: HOST, port: 2222, session: 'nt-abc', reason: 'not-connected' })
+      const { mgr, runs } = managerWithConn(() => 0)
+
+      await settle(mgr)
+
+      expect(runs).toEqual([])
+      expect(await owedOn(2222)).toEqual(['nt-abc'])
+    })
+
+    it('and is paid when the port it was recorded for connects', async () => {
+      await recordPendingRemoteKill({ hostKey: HOST, port: 2222, session: 'nt-abc', reason: 'not-connected' })
+      const { mgr, runs } = managerWithConn(() => 0, OTHER_PORT)
+
+      await settle(mgr)
+
+      expect(runs.map((r) => r.at(-1))).toEqual([remoteTmuxKillOwedArgs(OTHER_PORT, '/s.sock', 'nt-abc', 0).at(-1)])
+      expect(runs[0]).toEqual(expect.arrayContaining(['-p', '2222']))
+      expect(await owedOn(2222)).toEqual([])
+    })
+
+    it('a connection that names no port is the default one', async () => {
+      await recordPendingRemoteKill({ hostKey: HOST, port: 22, session: 'nt-abc', reason: 'not-connected' })
+      await recordPendingRemoteKill({ hostKey: HOST, port: 2222, session: 'nt-def', reason: 'not-connected' })
+      const { mgr, runs } = managerWithConn(() => 0, { host: conn.host, user: conn.user })
+
+      await settle(mgr)
+
+      expect(runs).toHaveLength(1)
+      expect(await owedOn(22)).toEqual([])
+      expect(await owedOn(2222)).toEqual(['nt-def'])
+    })
+
+    it('an entry from before ports were recorded is paid by whichever port of its host connects', async () => {
+      await recordPendingRemoteKill({ hostKey: HOST, session: 'nt-abc', reason: 'not-connected' })
+      const { mgr, runs } = managerWithConn(() => 0, OTHER_PORT)
+
+      await settle(mgr)
+
+      expect(runs).toHaveLength(1)
+      expect(await pendingRemoteKillsFor(HOST)).toEqual([])
+    })
   })
 
   // Issue #1420: the request is paid at some later connect, and the same `nt-<id>` may have been

@@ -291,6 +291,50 @@ describe('a remote spawn settles the kill owed for its own name first', () => {
     })
   })
 
+  // Issue #1420: `user@host` is not a machine. The same account and address behind another port
+  // is another one, and its debts are not this node's to pay or to wait for.
+  describe('a debt recorded for another port of the same user@host', () => {
+    const oweOn = (port: number): Promise<void> =>
+      recordPendingRemoteKill({ hostKey: HOST, port, session: SESSION, reason: 'not-connected', projectId: 'p9' })
+    const owedOn = async (port: number): Promise<string[]> =>
+      (await pendingRemoteKillsFor({ hostKey: HOST, port })).map((e) => e.session)
+
+    it('is not paid by this spawn, does not hold it back, and is still owed afterwards', async () => {
+      await oweOn(2222)
+
+      const res = await create()
+
+      expect(res.unavailable).toBeUndefined()
+      // No kill at all, and the ordinary order of a spawn that owes nothing.
+      expect(events.filter((e) => e.startsWith('kill'))).toEqual([])
+      expect(killLines).toEqual([])
+      expect(await owedOn(2222)).toEqual([SESSION])
+    })
+
+    it('is paid by a spawn on that port, over that connection', async () => {
+      await oweOn(2222)
+      const there = { ...CONN, port: 2222 }
+
+      const res = await create({ sshRemote: { controlPath, conn: there, remoteCwd: '/srv/app' } })
+
+      expect(res.unavailable).toBeUndefined()
+      expect(events.slice(0, 2)).toEqual([`kill ${SESSION}`, 'freshness read'])
+      expect(killLines).toHaveLength(1)
+      expect(await owedOn(2222)).toEqual([])
+    })
+
+    it('a spawn on the default port pays what is owed on port 22, and leaves the other alone', async () => {
+      await oweOn(22)
+      await oweOn(2222)
+
+      await create()
+
+      expect(killLines).toHaveLength(1)
+      expect(await owedOn(22)).toEqual([])
+      expect(await owedOn(2222)).toEqual([SESSION])
+    })
+  })
+
   it('an ordinary spawn owes nothing and sends no kill', async () => {
     await create()
     expect(events).toEqual(['freshness read', 'spawn /usr/bin/ssh'])
@@ -317,6 +361,10 @@ describe('a remote spawn settles the kill owed for its own name first', () => {
     const remote = { controlPath, conn: CONN }
 
     expect(await manager.remoteSessionConfirmed(NODE, remote)).toBe(true)
+    // A request recorded for another port of the same user@host is another machine's: no wait.
+    await recordPendingRemoteKill({ hostKey: HOST, port: 2222, session: SESSION, reason: 'not-connected' })
+    expect(await manager.remoteSessionConfirmed(NODE, remote)).toBe(true)
+    expect(await manager.remoteSessionConfirmed(NODE, { controlPath, conn: { ...CONN, port: 2222 } })).toBe(false)
     await owe()
     expect(await manager.remoteSessionConfirmed(NODE, remote)).toBe(false)
   })

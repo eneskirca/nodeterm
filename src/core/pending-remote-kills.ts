@@ -3,6 +3,7 @@ import { promises as fs } from 'fs'
 import { platform } from './platform'
 import { writeFileAtomic } from './fs-atomic'
 import type { RemoteEndDeferReason } from './remote-end'
+import { sshHostKey, type SshConnection } from '../shared/ssh'
 
 /**
  * Remote sessions this machine still owes a `kill-session`.
@@ -19,9 +20,9 @@ import type { RemoteEndDeferReason } from './remote-end'
  * where it has always been visible — the session-memory panel lists every `nt-` session on the
  * host — and it is now also listed here, by name, with the reason it was not killed.
  *
- * Keyed by `hostKey` (`user@host`), not by project: several projects share one host's `$HOME` and
- * one tmux server, so a host reached again through ANY of them can settle every session owed on
- * it. `projectId` rides along as provenance only.
+ * Keyed by host (`user@host` and the port, see `RemoteKillHost`), not by project: several projects
+ * share one host's `$HOME` and one tmux server, so a host reached again through ANY of them can
+ * settle every session owed on it. `projectId` rides along as provenance only.
  *
  * Two writers, one store: a node delete (`PtyManager.endRemoteSession`, whose late write is safe
  * because every spawn of the name waits for the delete to finish) and the by-name kill
@@ -33,8 +34,14 @@ import type { RemoteEndDeferReason } from './remote-end'
  * but the store itself is shell-neutral and lives in core for that reason.
  */
 export interface PendingRemoteKill {
-  /** `user@host` — what the drain matches on. */
+  /** `user@host` — what the drain matches on, together with `port`. */
   hostKey: string
+  /**
+   * The port the host is reached on, 22 when the connection names none (`remoteKillHost`).
+   * ABSENT on an entry written before ports were recorded, and such an entry is owed to `hostKey`
+   * on whatever port, which is what it always meant. See `RemoteKillHost` for why it is here.
+   */
+  port?: number
   /** The tmux session NAME (`nt-<nodeId>`), already sanitized by `sessionName`. */
   session: string
   reason: RemoteEndDeferReason | 'delivery-failed'
@@ -58,6 +65,63 @@ export interface PendingRemoteKill {
 export const PENDING_REMOTE_KILL_MAX = 500
 
 const FILE = 'pending-remote-kills.json'
+
+/**
+ * WHERE a kill is owed: the account and host, and the port they are reached on (issue #1420).
+ *
+ * `user@host` alone does not name a machine. One address with a forwarded port per container or
+ * VM, or a gateway that hands each port to a different box, puts several behind the same
+ * `user@host`, and a request recorded for one of them used to be paid to whichever was connected
+ * next: its sessions were asked about on a machine that never had them (and, where the same
+ * project had been copied to both, ended there), while the ones meant kept running.
+ *
+ * Deliberately NOT part of this key:
+ * - a jump host. It travels in the connection's free-form extra options, which cannot be compared
+ *   reliably, and no other identity in the app takes it into account either (`sshAttachmentId`,
+ *   the project's own endpoint match). Two machines that share user, address and port behind
+ *   different jump hosts are still one key.
+ * - what an ssh config alias resolves to. The alias is compared as the literal text the user
+ *   typed; ssh reads the config, this app does not. Two aliases for one machine are two keys (a
+ *   debt waits for the alias it was recorded under), and an alias re-pointed at another machine
+ *   keeps its key. The port is exact all the same: the app always passes `-p`, 22 by default.
+ *
+ * `sshHostKey` itself stays portless on purpose: it scopes managed accounts to a remote `$HOME`,
+ * where two ports of one machine must share. Only the debt needs to tell endpoints apart.
+ */
+export interface RemoteKillHost {
+  hostKey: string
+  /** Absent = not known to the asker; it then stands for every port of `hostKey`. */
+  port?: number
+}
+/** A bare `user@host` is a host with no port on record. */
+export type RemoteKillHostRef = string | RemoteKillHost
+
+/** The debt key of the machine a connection reaches. The ONE place a port is derived from one. */
+export function remoteKillHost(conn: Pick<SshConnection, 'host' | 'user' | 'port'>): RemoteKillHost {
+  return { hostKey: sshHostKey(conn), port: conn.port ?? 22 }
+}
+
+const hostOf = (ref: RemoteKillHostRef): RemoteKillHost => (typeof ref === 'string' ? { hostKey: ref } : ref)
+
+/** For a log line: the port is shown only when it is not the default. */
+export function remoteKillHostLabel(ref: RemoteKillHostRef): string {
+  const { hostKey, port } = hostOf(ref)
+  return port === undefined || port === 22 ? hostKey : `${hostKey}:${port}`
+}
+
+/**
+ * Is `entry` owed at `at`? The same `user@host`, and the same port. An entry without a port
+ * predates them and is owed on every port of its host; an asker without one asks about them all.
+ */
+function owedAt(entry: RemoteKillHost, at: RemoteKillHost): boolean {
+  return (
+    entry.hostKey === at.hostKey &&
+    (entry.port === undefined || at.port === undefined || entry.port === at.port)
+  )
+}
+
+const isPort = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isInteger(value) && value > 0 && value < 65536
 
 function filePath(): string {
   return path.join(platform().userDataDir, FILE)
@@ -104,7 +168,11 @@ async function read(): Promise<PendingRemoteKill[]> {
     const raw = await fs.readFile(filePath(), 'utf8')
     const parsed: unknown = JSON.parse(raw)
     return Array.isArray(parsed)
-      ? parsed.filter(isPending).filter((e) => !settledButOnFile.has(payKey(e.hostKey, e.session)))
+      ? parsed
+          .filter(isPending)
+          // A port that is not one is no port: the entry keeps its old, host-wide meaning.
+          .map((e) => (e.port === undefined || isPort(e.port) ? e : { ...e, port: undefined }))
+          .filter((e) => !settledButOnFile.has(payKey(e, e.session)))
       : []
   } catch {
     return []
@@ -121,15 +189,17 @@ export function readPendingRemoteKills(): Promise<PendingRemoteKill[]> {
   return serialize(read)
 }
 
-/** What is owed on one host. */
-export async function pendingRemoteKillsFor(hostKey: string): Promise<PendingRemoteKill[]> {
-  return (await readPendingRemoteKills()).filter((e) => e.hostKey === hostKey)
+/** What is owed on one host (`owedAt`). */
+export async function pendingRemoteKillsFor(host: RemoteKillHostRef): Promise<PendingRemoteKill[]> {
+  const at = hostOf(host)
+  return (await readPendingRemoteKills()).filter((e) => owedAt(e, at))
 }
 
 /**
- * Record one undelivered kill. Idempotent per `(hostKey, session)` — re-deleting the same node, or
+ * Record one undelivered kill. Idempotent per host and session — re-deleting the same node, or
  * a drain attempt that failed again, refreshes the existing entry instead of stacking duplicates
- * that would each cost their own ssh round trip at drain time.
+ * that would each cost their own ssh round trip at drain time. An entry from before ports were
+ * recorded is replaced too: the new one says where, and when, more exactly.
  *
  * Never throws: this runs inside a teardown whose other half has already committed, and a failed
  * bookkeeping write must not turn a delete the user watched succeed into a rejected promise.
@@ -137,12 +207,11 @@ export async function pendingRemoteKillsFor(hostKey: string): Promise<PendingRem
 export function recordPendingRemoteKill(entry: Omit<PendingRemoteKill, 'at'>): Promise<void> {
   return serialize(async () => {
     try {
-      const entries = (await read()).filter(
-        (e) => !(e.hostKey === entry.hostKey && e.session === entry.session)
-      )
+      const entries = (await read()).filter((e) => !(e.session === entry.session && owedAt(e, entry)))
       entries.push({ ...entry, at: Date.now() })
       // A new request for the name: an older entry stuck on file speaks for it again.
-      settledButOnFile.delete(payKey(entry.hostKey, entry.session))
+      settledButOnFile.delete(payKey(entry, entry.session))
+      settledButOnFile.delete(payKey({ hostKey: entry.hostKey }, entry.session))
       await write(entries)
     } catch (error) {
       console.warn(
@@ -155,18 +224,20 @@ export function recordPendingRemoteKill(entry: Omit<PendingRemoteKill, 'at'>): P
 
 /** Forget debts that have been settled (or that we have decided will never be). Holds even when the
  *  file cannot be rewritten (`settledButOnFile`), so it never rejects over a failed write. */
-export function settlePendingRemoteKills(hostKey: string, sessions: string[]): Promise<void> {
+export function settlePendingRemoteKills(host: RemoteKillHostRef, sessions: string[]): Promise<void> {
+  const at = hostOf(host)
   const done = new Set(sessions)
   return serialize(async () => {
     const entries = await read()
-    const left = entries.filter((e) => !(e.hostKey === hostKey && done.has(e.session)))
-    if (left.length === entries.length) return
+    const settled = entries.filter((e) => owedAt(e, at) && done.has(e.session))
+    if (!settled.length) return
     try {
-      await write(left)
+      await write(entries.filter((e) => !settled.includes(e)))
     } catch (error) {
-      for (const session of done) settledButOnFile.add(payKey(hostKey, session))
+      // By the ENTRY's own host and port: that is what the file still says.
+      for (const e of settled) settledButOnFile.add(payKey(e, e.session))
       console.warn(
-        `[pty] could not rewrite the list of undelivered remote kills for ${hostKey}; ${entries.length - left.length} settled one(s) are skipped until it can be`,
+        `[pty] could not rewrite the list of undelivered remote kills for ${remoteKillHostLabel(at)}; ${settled.length} settled one(s) are skipped until it can be`,
         error instanceof Error ? error.message : String(error)
       )
     }
@@ -217,8 +288,36 @@ export function requestAgeSeconds(since: number, now: number = Date.now()): numb
  * the process that started it. Holds the LAST one per name: a request made while another payment
  * runs is chained behind it (`requestRemoteKill`).
  */
-const paying = new Map<string, Promise<KillAnswer>>()
-const payKey = (hostKey: string, session: string): string => `${hostKey}\n${session}`
+const paying = new Map<string, OnRecord & { run: Promise<KillAnswer> }>()
+function payKey(host: RemoteKillHost, session: string): string {
+  return `${host.hostKey}\n${host.port ?? ''}\n${session}`
+}
+
+/** What the two in-memory maps below hold per name: which host it is about. */
+interface OnRecord {
+  host: RemoteKillHost
+  session: string
+}
+
+/**
+ * What a map holds for `session` at `at`, found by the rule an entry on file is matched by
+ * (`owedAt`): a payment running for a host with no port on record is everybody's, and an asker
+ * with no port finds one on any port. Otherwise a spawn and the payment it must wait for could
+ * name one machine two ways and miss each other.
+ */
+function onRecord<T extends OnRecord>(
+  map: Map<string, T>,
+  at: RemoteKillHost,
+  session: string
+): [key: string, value: T] | undefined {
+  const key = payKey(at, session)
+  const exact = map.get(key)
+  if (exact) return [key, exact]
+  for (const [k, v] of map) if (v.session === session && owedAt(v.host, at)) return [k, v]
+  return undefined
+}
+const payingAt = (at: RemoteKillHost, session: string): Promise<KillAnswer> | undefined =>
+  onRecord(paying, at, session)?.[1].run
 
 /**
  * Names paid a moment ago, so a spawn that follows a payment it did not make still learns the
@@ -228,12 +327,13 @@ const payKey = (hostKey: string, session: string): string => `${hostKey}\n${sess
  * window only has to outlast that cache, and an entry is consumed by the first spawn that asks.
  */
 export const RECENTLY_PAID_MS = 5_000
-const recentlyPaid = new Map<string, number>()
+const recentlyPaid = new Map<string, OnRecord & { when: number }>()
 
-function takeRecentlyPaid(key: string): boolean {
+function takeRecentlyPaid(at: RemoteKillHost, session: string): boolean {
   const now = Date.now()
-  for (const [k, at] of recentlyPaid) if (now - at > RECENTLY_PAID_MS) recentlyPaid.delete(k)
-  return recentlyPaid.delete(key)
+  for (const [k, paid] of recentlyPaid) if (now - paid.when > RECENTLY_PAID_MS) recentlyPaid.delete(k)
+  const found = onRecord(recentlyPaid, at, session)
+  return found ? recentlyPaid.delete(found[0]) : false
 }
 
 /**
@@ -245,24 +345,23 @@ function takeRecentlyPaid(key: string): boolean {
  * been claimed by a respawn, or paid by another project's drain of the same host, in between.
  * Never rejects.
  */
-function payOne(hostKey: string, session: string, kill: SendKill): Promise<KillAnswer> {
-  const key = payKey(hostKey, session)
-  const current = paying.get(key)
+function payOne(host: RemoteKillHost, session: string, kill: SendKill): Promise<KillAnswer> {
+  const current = payingAt(host, session)
   if (current) return current
-  return occupy(key, async () => {
-    const entry = (await pendingRemoteKillsFor(hostKey)).find((e) => e.session === session)
+  return occupy(host, session, async () => {
+    const entry = (await pendingRemoteKillsFor(host)).find((e) => e.session === session)
     if (!entry) return false
     // A debt is paid with its age, so the host ends only a session that is older than the request
     // (`remoteTmuxKillOwedArgs`). One that cannot be dated can never be paid safely: sent without
     // an age it would end whatever runs under the name today. It is dropped, and said.
     if (requestAgeSeconds(entry.at) === null) {
-      await settlePendingRemoteKills(hostKey, [session])
+      await settlePendingRemoteKills(host, [session])
       console.warn(
-        `[pty] the end request owed for ${session} on ${hostKey} was dropped: it is dated in the future, so it cannot be compared with the session's start`
+        `[pty] the end request owed for ${session} on ${remoteKillHostLabel(host)} was dropped: it is dated in the future, so it cannot be compared with the session's start`
       )
       return 'spared'
     }
-    return killAndSettle(hostKey, session, (name) => kill(name, { since: entry.at }))
+    return killAndSettle(host, session, (name) => kill(name, { since: entry.at }))
   })
 }
 
@@ -275,39 +374,40 @@ function payOne(hostKey: string, session: string, kill: SendKill): Promise<KillA
  * user asked to end is still there.
  */
 async function killAndSettle(
-  hostKey: string,
+  host: RemoteKillHost,
   session: string,
   kill: SendKill
 ): Promise<KillAnswer> {
   const answer = await kill(session)
   if (answer === 'spared') {
     // A session IS there: a "paid a moment ago" mark for the name no longer describes the host.
-    recentlyPaid.delete(payKey(hostKey, session))
-    await settlePendingRemoteKills(hostKey, [session])
+    takeRecentlyPaid(host, session)
+    await settlePendingRemoteKills(host, [session])
     console.warn(
-      `[pty] the end request owed for ${session} on ${hostKey} was dropped: the session there was started or entered after the request, so it was left running`
+      `[pty] the end request owed for ${session} on ${remoteKillHostLabel(host)} was dropped: the session there was started or entered after the request, so it was left running`
     )
     return answer
   }
   if (answer !== true) return answer
-  recentlyPaid.set(payKey(hostKey, session), Date.now())
-  await settlePendingRemoteKills(hostKey, [session])
+  recentlyPaid.set(payKey(host, session), { host, session, when: Date.now() })
+  await settlePendingRemoteKills(host, [session])
   return true
 }
 
-/** Hold `key` in `paying` for as long as `work` runs. Synchronous up to the reservation, so a spawn
- *  asking in the same tick already sees it. Never rejects: a throw is "still owed". */
-function occupy(key: string, work: () => Promise<KillAnswer>): Promise<KillAnswer> {
+/** Hold the name in `paying` for as long as `work` runs. Synchronous up to the reservation, so a
+ *  spawn asking in the same tick already sees it. Never rejects: a throw is "still owed". */
+function occupy(host: RemoteKillHost, session: string, work: () => Promise<KillAnswer>): Promise<KillAnswer> {
+  const key = payKey(host, session)
   const run = work().catch(() => false)
-  paying.set(key, run)
+  paying.set(key, { host, session, run })
   void run.then(() => {
-    if (paying.get(key) === run) paying.delete(key)
+    if (paying.get(key)?.run === run) paying.delete(key)
   })
   return run
 }
 
 /**
- * End `session` on `hostKey` now, owing it unless the host proves it gone. Resolves the
+ * End `session` on `host` now, owing it unless the host proves it gone. Resolves the
  * `KillAnswer`: only `true` means it is. For a caller that has a connection to send over.
  *
  * The debt is written BEFORE the kill goes out and never after it (issue #1420). Written after a
@@ -324,17 +424,17 @@ function occupy(key: string, work: () => Promise<KillAnswer>): Promise<KillAnswe
  * live, where nothing settles a debt). It is still reserved, so the ordering holds.
  */
 export function requestRemoteKill(
-  hostKey: string,
+  host: RemoteKillHostRef,
   session: string,
   debt: Pick<PendingRemoteKill, 'reason' | 'projectId'> | null,
   kill: SendKill
 ): Promise<KillAnswer> {
-  const key = payKey(hostKey, session)
-  const before = paying.get(key)
-  return occupy(key, async () => {
+  const at = hostOf(host)
+  const before = payingAt(at, session)
+  return occupy(at, session, async () => {
     await before
-    if (debt) await recordPendingRemoteKill({ hostKey, session, ...debt })
-    return killAndSettle(hostKey, session, kill)
+    if (debt) await recordPendingRemoteKill({ hostKey: at.hostKey, port: at.port, session, ...debt })
+    return killAndSettle(at, session, kill)
   })
 }
 
@@ -355,12 +455,13 @@ export function requestRemoteKill(
  * must never fail because a cleanup could not.
  */
 export async function drainPendingRemoteKills(
-  hostKey: string,
+  host: RemoteKillHostRef,
   kill: SendKill
 ): Promise<{ settled: string[]; owed: number }> {
+  const at = hostOf(host)
   let owed: PendingRemoteKill[] = []
   try {
-    owed = await pendingRemoteKillsFor(hostKey)
+    owed = await pendingRemoteKillsFor(at)
   } catch {
     return { settled: [], owed: 0 }
   }
@@ -368,23 +469,24 @@ export async function drainPendingRemoteKills(
   // One at a time: every kill is an ssh exec on the host's one multiplexed connection, and a
   // reconnect is exactly when that connection is busiest.
   for (const entry of owed) {
-    if ((await payOne(hostKey, entry.session, kill)) === true) settled.push(entry.session)
+    if ((await payOne(at, entry.session, kill)) === true) settled.push(entry.session)
   }
   return { settled, owed: owed.length }
 }
 
 /** Is a kill owed (or being paid right now) for this name on this host? */
-export async function remoteKillOwed(hostKey: string, session: string): Promise<boolean> {
-  if (paying.has(payKey(hostKey, session))) return true
+export async function remoteKillOwed(host: RemoteKillHostRef, session: string): Promise<boolean> {
+  const at = hostOf(host)
+  if (payingAt(at, session)) return true
   try {
-    return (await pendingRemoteKillsFor(hostKey)).some((e) => e.session === session)
+    return (await pendingRemoteKillsFor(at)).some((e) => e.session === session)
   } catch {
     return false
   }
 }
 
 /**
- * This machine is about to START `session` on `hostKey` again. Whatever it owed that name is dealt
+ * This machine is about to START `session` on `host` again. Whatever it owed that name is dealt
  * with HERE, before the spawn, and is gone afterwards — unless the answer is `refused`, and then the
  * spawn must not happen.
  *
@@ -419,28 +521,28 @@ export async function remoteKillOwed(hostKey: string, session: string): Promise<
  * Never throws; a failed bookkeeping read must not fail a spawn.
  */
 export async function claimPendingRemoteKill(
-  hostKey: string,
+  host: RemoteKillHostRef,
   session: string,
   kill: SendKill
 ): Promise<'none' | 'paid' | 'voided' | 'refused' | 'spared'> {
   try {
-    const key = payKey(hostKey, session)
+    const at = hostOf(host)
     // Nothing owed now — but a drain may have paid this name a moment ago (see `recentlyPaid`).
-    if (!(await remoteKillOwed(hostKey, session))) return takeRecentlyPaid(key) ? 'paid' : 'none'
-    let gone = await payOne(hostKey, session, kill)
+    if (!(await remoteKillOwed(at, session))) return takeRecentlyPaid(at, session) ? 'paid' : 'none'
+    let gone = await payOne(at, session, kill)
     // A request that queued up behind that payment is on the wire now; it must land first too.
-    for (let next = paying.get(key); next; next = paying.get(key)) gone = await next
+    for (let next = payingAt(at, session); next; next = payingAt(at, session)) gone = await next
     // Only while it is really on file: a refused recycle (`debt: null`) has nothing to keep, and
     // holding its node back would wait for a payment nobody owes.
-    if (gone === 'refused' && (await remoteKillOwed(hostKey, session))) return 'refused'
+    if (gone === 'refused' && (await remoteKillOwed(at, session))) return 'refused'
     // Unconditional: `payOne` forgets the entry only on proof, and the spawn must not leave one.
-    await settlePendingRemoteKills(hostKey, [session])
-    takeRecentlyPaid(key)
+    await settlePendingRemoteKills(at, [session])
+    takeRecentlyPaid(at, session)
     if (gone === true) return 'paid'
     // Already logged where the answer arrived (`killAndSettle`).
     if (gone === 'spared') return 'spared'
     console.warn(
-      `[pty] the end request owed for ${session} on ${hostKey} was dropped: the host did not answer and the node is starting again, so it may attach to the old session`
+      `[pty] the end request owed for ${session} on ${remoteKillHostLabel(at)} was dropped: the host did not answer and the node is starting again, so it may attach to the old session`
     )
     return 'voided'
   } catch {

@@ -36,9 +36,13 @@ import { SSH_RUN_NO_EXIT_STATUS, sshRunExitCode } from './ssh-run-exit'
 import {
   drainPendingRemoteKills,
   recordPendingRemoteKill,
+  remoteKillHost,
+  remoteKillHostLabel,
   requestAgeSeconds,
   requestRemoteKill,
-  type KillAnswer
+  type KillAnswer,
+  type RemoteKillHost,
+  type RemoteKillHostRef
 } from '../../core/pending-remote-kills'
 import { mediaCachePruneList, remoteMediaCacheName } from '../../core/remote-ssh/media-cache'
 import { allowMediaPath } from '../media-protocol'
@@ -725,9 +729,9 @@ export class SshProjectManager {
     opts?: { quiet?: boolean }
   ): Promise<ConnectResult> {
     // Which machine this scope means, kept after the master is gone: a kill that cannot be sent
-    // is keyed by host (see `killSessions`), and a host attachment's endpoint is written down
-    // nowhere else. Before the first await, so even a dial that fails outright has named it.
-    this.dialedHosts.set(projectId, sshHostKey(conn))
+    // is keyed by host and port (see `killSessions`), and a host attachment's endpoint is written
+    // down nowhere else. Before the first await, so even a dial that fails outright has named it.
+    this.dialedHosts.set(projectId, remoteKillHost(conn))
     if (opts?.quiet) this.quiet.add(projectId)
     else this.quiet.delete(projectId)
     const inFlight = this.inFlight.get(projectId)
@@ -781,8 +785,10 @@ export class SshProjectManager {
   /**
    * Deliver the remote kills this machine still owes the host behind `projectId`.
    *
-   * Keyed by HOST, not by project: several projects share one host's `$HOME` and one tmux server,
-   * so whichever of them reconnects first can settle every session owed there. An entry is dropped
+   * Keyed by HOST (and its port, `RemoteKillHost`: a debt recorded for one forwarded port is not
+   * asked of the machine behind another), not by project: several projects share one host's
+   * `$HOME` and one tmux server, so whichever of them reconnects first can settle every session
+   * owed there. An entry is dropped
    * only on an answer — tmux's own exit 0 (killed) or exit 1 ("can't find session" / "no server
    * running", i.e. already gone), or the host's word that the session there was started or entered
    * after the request and was left running. Anything else is a failed READ, never evidence of absence, and
@@ -796,7 +802,7 @@ export class SshProjectManager {
   private async settleOwedKills(projectId: string): Promise<void> {
     const c = this.conns.get(projectId)
     if (!c) return
-    await drainPendingRemoteKills(sshHostKey(c.conn), async (session, owed) => {
+    await drainPendingRemoteKills(remoteKillHost(c.conn), async (session, owed) => {
       // `owed` is always there for a drain. Without a date there is nothing safe to send.
       const age = owed ? requestAgeSeconds(owed.since) : null
       if (age === null) return false
@@ -1617,7 +1623,7 @@ export class SshProjectManager {
     if (!c) {
       // No master ⇒ nothing to send over, and dialing a fresh connection per id is not this
       // call's to decide. But the request was made, so it is OWED (see `oweKills`), never dropped.
-      if (owe) await this.oweKills(projectId, this.hostKeyOf(projectId), nodeIds.map(sessionName))
+      if (owe) await this.oweKills(projectId, this.debtHostOf(projectId), nodeIds.map(sessionName))
       return
     }
     // `=== true`, not truthy: this value arrives from a renderer over IPC / the ws bridge.
@@ -1625,13 +1631,13 @@ export class SshProjectManager {
     // tmux's own 0 (killed) and 1 ("can't find session") are ANSWERS. ssh's 255, a 127, a timeout
     // and a runner that rejects are not: the session is still running and nobody was told.
     const answered = (args: string[]): Promise<KillAnswer> => this.r.run(args).then(killAnswer, () => false)
-    const hostKey = sshHostKey(c.conn)
+    const host = remoteKillHost(c.conn)
     // Recorded before it is sent and never after, and ordered against a respawn of the same name:
     // see `requestRemoteKill`. Every name is reserved in this tick, before the first await.
     const debt = owe ? { reason: 'delivery-failed' as const, projectId } : null
     const delivered = await Promise.all(
       nodeIds.map((id) =>
-        requestRemoteKill(hostKey, sessionName(id), debt, async (session) => {
+        requestRemoteKill(host, sessionName(id), debt, async (session) => {
           const runs = everySocket
             ? remoteTmuxKillEverySocketArgs(c.conn, c.controlPath, session)
             : [remoteTmuxKillArgs(c.conn, c.controlPath, session)]
@@ -1644,26 +1650,35 @@ export class SshProjectManager {
     const lost = delivered.filter((a) => a !== true).length
     if (lost)
       console.warn(
-        `[ssh-project] ${lost} remote session kill(s) on ${hostKey} got no answer or were refused` +
+        `[ssh-project] ${lost} remote session kill(s) on ${remoteKillHostLabel(host)} got no answer or were refused` +
           (owe ? '; owed until that host reconnects or the node starts again' : '')
       )
   }
 
   /**
-   * The machine a scope means WITHOUT a live master: the shell's persisted answer for an SSH
-   * project (the same source a node delete keys its debt by, so both paths name one host one way),
-   * else the endpoint this manager last dialed the scope at — which is all there is for a host
-   * attachment, since it has no project row. `undefined` = unknown, and then nothing can be keyed.
+   * The machine a scope means WITHOUT a live master, as a debt is keyed (`user@host` and port):
+   * the shell's persisted answer for an SSH project (the same source a node delete keys its debt
+   * by, so both paths name one host one way), else the endpoint this manager last dialed the scope
+   * at — which is all there is for a host attachment, since it has no project row. `undefined` =
+   * unknown, and then nothing can be keyed.
+   *
+   * The persisted answer comes first even when the two differ. They cannot differ through the app:
+   * a project's endpoint is fixed when it is created, every connect of it dials that endpoint, and
+   * a different endpoint opens a different project. Only an index edited by hand could separate
+   * them, and after a restart the persisted one is all there is anyway.
    */
-  private hostKeyOf(scopeId: string): string | undefined {
-    return this.scopeHostKey?.(scopeId) ?? this.dialedHosts.get(scopeId)
+  private debtHostOf(scopeId: string): RemoteKillHost | undefined {
+    const saved = this.scopeHostKey?.(scopeId)
+    if (saved) return typeof saved === 'string' ? { hostKey: saved } : saved
+    return this.dialedHosts.get(scopeId)
   }
-  private dialedHosts = new Map<string, string>()
-  private scopeHostKey: ((scopeId: string) => string | undefined) | null = null
+  private dialedHosts = new Map<string, RemoteKillHost>()
+  private scopeHostKey: ((scopeId: string) => RemoteKillHostRef | undefined) | null = null
 
   /** Wire the persisted "which host is this SSH project on?" answer (`initSshProject` does, from the
-   *  shell's workspace index). Same late-binding shape as `PtyManager.setRemoteNodeOwner`. */
-  setScopeHostKey(resolve: ((scopeId: string) => string | undefined) | null): void {
+   *  shell's workspace index, with the port). Same late-binding shape as
+   *  `PtyManager.setRemoteNodeOwner`. A bare `user@host` is a host with no port on record. */
+  setScopeHostKey(resolve: ((scopeId: string) => RemoteKillHostRef | undefined) | null): void {
     this.scopeHostKey = resolve
   }
 
@@ -1684,11 +1699,11 @@ export class SshProjectManager {
    */
   private async oweKills(
     scopeId: string,
-    hostKey: string | undefined,
+    host: RemoteKillHost | undefined,
     sessions: string[]
   ): Promise<void> {
     if (!sessions.length) return
-    if (!hostKey) {
+    if (!host) {
       // A debt is keyed by host; a guessed key would aim a later kill at somebody else's machine.
       console.warn(
         `[ssh-project] ${sessions.length} remote session kill(s) for ${scopeId} were not delivered, and its host is not known here, so they could not be recorded`
@@ -1698,11 +1713,11 @@ export class SshProjectManager {
     // All queued in this tick, so a respawn that asks next finds every name on file.
     await Promise.all(
       sessions.map((session) =>
-        recordPendingRemoteKill({ hostKey, session, reason: 'not-connected', projectId: scopeId })
+        recordPendingRemoteKill({ ...host, session, reason: 'not-connected', projectId: scopeId })
       )
     )
     console.warn(
-      `[ssh-project] ${sessions.length} remote session kill(s) on ${hostKey} were not sent (not connected); owed until that host reconnects`
+      `[ssh-project] ${sessions.length} remote session kill(s) on ${remoteKillHostLabel(host)} were not sent (not connected); owed until that host reconnects`
     )
   }
 
@@ -3310,7 +3325,7 @@ export function initSshProject(
   )
   mgr.setScopeHostKey((scopeId) => {
     const server = savedProjects.projectTargetInfo(scopeId)?.ssh?.server
-    return server ? sshHostKey(server) : undefined
+    return server ? remoteKillHost(server) : undefined
   })
   ipcMain.handle(
     IPC.sshKillSessions,

@@ -341,6 +341,7 @@ import { planRemoteWorkspacePoll } from './remote-workspace-poll'
 import { planSshPrewarm, runSshPrewarm } from '../core/remote-ssh/ssh-prewarm'
 import { sessionName } from '../core/tmux-naming'
 import { posixQuote, sshHostKey, type SshConnection } from '../shared/ssh'
+import { remoteKillHost } from '../core/pending-remote-kills'
 import { buildHandoff, type HandoffRemote } from './handoff'
 import { contextLinkShimPath, initContextLink, setNodeTranscript } from '../core/context-link'
 import { wireClaudePaneOrigin } from '../core/agents/claude-pane-origin'
@@ -668,7 +669,9 @@ ptyManager.setRemoteNodeOwner((nodeId) => {
   const ref = sshProjectManager?.refForProject(projectId)
   return {
     projectId,
-    hostKey: sshHostKey(ref?.conn ?? server),
+    // Host AND port: a debt for this node must be paid to this endpoint, not to another machine
+    // that shares its `user@host` behind a different port.
+    ...remoteKillHost(ref?.conn ?? server),
     remote: ref ? { conn: ref.conn, controlPath: ref.controlPath } : undefined
   }
 })
