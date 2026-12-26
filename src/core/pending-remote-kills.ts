@@ -40,8 +40,9 @@ export interface PendingRemoteKill {
   reason: RemoteEndDeferReason | 'delivery-failed'
   /**
    * ms epoch at which the request was made, by this machine's clock. Load-bearing: a debt is paid
-   * with its AGE, and the host ends only a session that is older than that (`OwedKill`). There is
-   * no age cap and none is needed: an old request can only end a session that is older still.
+   * with its AGE, and the host ends only a session that was started, and last attached to, longer
+   * ago than that (`OwedKill`). There is no age cap and none is needed: an old request can only
+   * end a session that is older still.
    */
   at: number
   /** Which project the node belonged to. Provenance; never the match key. */
@@ -180,9 +181,10 @@ export function settlePendingRemoteKills(hostKey: string, sessions: string[]): P
  * - `'refused'`: the host turned the attempt away before it ran (`sshSessionRefused`). Not an
  *   answer about the session, but a certain one about the kill: it did not happen and never will by
  *   itself. The request stands, and nothing may start under the name as if it had been honoured.
- * - `'spared'`: the host looked and left the session running, because it was started AFTER the
- *   request (`remoteTmuxKillOwedArgs`). An answer, and a final one: the request was about a session
- *   that is no longer there, so it is void. Only a kill that pays a debt can come back with it.
+ * - `'spared'`: the host looked and left the session running, because it was started, or somebody
+ *   attached to it, AFTER the request (`remoteTmuxKillOwedArgs`). An answer, and a final one: the
+ *   request was about a session nobody was in, and that is no longer what is there, so it is void.
+ *   Only a kill that pays a debt can come back with it.
  */
 export type KillAnswer = boolean | 'refused' | 'spared'
 
@@ -268,7 +270,7 @@ function payOne(hostKey: string, session: string, kill: SendKill): Promise<KillA
  * Send one kill; on an answer, forget the debt. On silence or a refusal, touch nothing.
  *
  * Two answers settle it: proof that the session is gone, and `'spared'`, the host's word that the
- * session there was started after the request. The second leaves a session running, so it is not
+ * session there was started or entered after the request. The second leaves a session running, so it is not
  * carried to the next spawn as "paid" and it is logged: nothing else will say why a session the
  * user asked to end is still there.
  */
@@ -283,7 +285,7 @@ async function killAndSettle(
     recentlyPaid.delete(payKey(hostKey, session))
     await settlePendingRemoteKills(hostKey, [session])
     console.warn(
-      `[pty] the end request owed for ${session} on ${hostKey} was dropped: the session there was started after the request, so it was left running`
+      `[pty] the end request owed for ${session} on ${hostKey} was dropped: the session there was started or entered after the request, so it was left running`
     )
     return answer
   }
@@ -345,9 +347,9 @@ export function requestRemoteKill(
  * reintroduce the silent leak one layer up.
  *
  * `kill` is handed the request's date (`OwedKill`) and must send the kill that carries its age. A
- * session started after the request is left running and the entry is dropped (`'spared'`): what
- * the three outcomes do to the record is, in one place, gone or absent = settled, newer = void,
- * the host could not tell = kept.
+ * session started or entered after the request is left running and the entry is dropped
+ * (`'spared'`): what the three outcomes do to the record is, in one place, gone or absent =
+ * settled, newer = void, the host could not tell = kept.
  *
  * Best-effort by contract, and never throws: it runs off the back of a `connected` event, which
  * must never fail because a cleanup could not.
@@ -404,10 +406,11 @@ export async function remoteKillOwed(hostKey: string, session: string): Promise<
  *   and a kept entry under a running node is the kill that lands on live work later. Refusing the
  *   start keeps the request and the rule. The caller says so on screen; the next try, or that
  *   host's next connect, pays it.
- * - `spared`: the host answered that the session under the name was started AFTER the request, and
- *   left it running. The entry is dropped: the request was about a session that is gone. The caller
- *   starts, and attaches to that session like any other that is already there. Under a project
- *   file shared through the host it is the same node, opened from another computer.
+ * - `spared`: the host answered that the session under the name was started, or attached to, AFTER
+ *   the request, and left it running. The entry is dropped: the request was about a session nobody
+ *   has been in since. The caller starts, and attaches to that session like any other that is
+ *   already there. Under a project file shared through the host it is the same node, opened from
+ *   another computer.
  * - `none`: nothing was owed. The only case that costs no ssh round trip, and the ordinary one.
  *
  * A kill already on the wire (a drain's, or a `requestRemoteKill`) is waited for to its end, however

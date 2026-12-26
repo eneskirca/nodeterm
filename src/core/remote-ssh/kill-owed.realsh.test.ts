@@ -2,15 +2,17 @@
 //
 // A kill that pays a debt is sent long after it was asked for, and it must end only a session that
 // is older than the request: an SSH project's file lives on the host, so another computer may have
-// started the same `nt-<id>` again in between. The decision is made by generated shell on the
-// host, and only execution proves what that shell does, so every case below runs the exact line
-// `remoteTmuxKillOwedArgs` builds.
+// started the same `nt-<id>` again in between, or attached to the one that was still there. The
+// decision is made by generated shell on the host, and only execution proves what that shell does,
+// so every case below runs the exact line `remoteTmuxKillOwedArgs` builds.
 //
 // Private sockets in a private TMUX_TMPDIR. A delegating `tmux` on PATH re-points the two
 // production socket names at them and refuses every other, so neither production name is bound
 // anywhere. A `date` on PATH can be shifted, which makes a session "old" without waiting for it.
+// Everything else is tmux's own answer: the session ids, the attach times and the last, atomic
+// step are real, because that step compares what tmux said a moment ago with what it says now.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { execFileSync } from 'child_process'
+import { execFileSync, spawn, type ChildProcess } from 'child_process'
 import fs from 'fs'
 import path from 'path'
 import {
@@ -40,7 +42,9 @@ const REAL_TMUX = (() => {
 let binDir = ''
 let tmuxTmp = ''
 let emptyTmuxTmp = ''
+let tmuxLog = ''
 let serial = 0
+const clients: ChildProcess[] = []
 
 /** The last argv element of an `ssh …` argv IS the remote command line. */
 const line = (session: string, ageSeconds: number): string =>
@@ -50,7 +54,7 @@ const line = (session: string, ageSeconds: number): string =>
 function run(remote: string, env: Record<string, string> = {}, shell = '/bin/sh'): number {
   try {
     execFileSync(shell, ['-c', remote], {
-      env: { PATH: `${binDir}:/usr/bin:/bin`, HOME: '/home/u', TMUX_TMPDIR: tmuxTmp, ...env },
+      env: { PATH: `${binDir}:/usr/bin:/bin`, HOME: '/home/u', TMUX_TMPDIR: tmuxTmp, NT_TMUX_LOG: tmuxLog, ...env },
       stdio: ['ignore', 'ignore', 'ignore']
     })
     return 0
@@ -80,8 +84,31 @@ const start = (name = `nt-kow-${++serial}`, socket = SOCKET): string => {
   return name
 }
 
+/** A real client on the session, so tmux itself stamps it as attached to. Control mode needs no tty. */
+const attach = async (name: string): Promise<void> => {
+  clients.push(
+    spawn(REAL_TMUX!, ['-L', SOCKET, '-C', 'attach-session', '-t', `=${name}`], {
+      env: { ...process.env, TMUX_TMPDIR: tmuxTmp },
+      stdio: ['pipe', 'ignore', 'ignore']
+    })
+  )
+  await expect
+    .poll(() => tm(SOCKET, 'display-message', '-p', '-t', `=${name}:`, '#{session_attached}'), { timeout: 10_000 })
+    .toBe('1')
+}
+
 /** The stub clock runs this far ahead, so a session started a moment ago reads as this old. */
 const OLD = { NT_DATE_SHIFT: '1000' }
+/** Only the START reads as this much older; when it was last attached to stays tmux's own answer. */
+const STARTED_LONG_AGO = { NT_TMUX_OLDER: '1000' }
+/** Seconds ago, as the epoch second tmux would print. */
+const ago = (seconds: number): number => Math.floor(Date.now() / 1000) - seconds
+/** What the line asked tmux to do, one invocation per line, since the last call. */
+const asked = (): string[] => {
+  const lines = fs.existsSync(tmuxLog) ? fs.readFileSync(tmuxLog, 'utf8').split('\n').filter(Boolean) : []
+  fs.rmSync(tmuxLog, { force: true })
+  return lines
+}
 
 beforeAll(() => {
   if (!REAL_TMUX) return
@@ -90,8 +117,15 @@ beforeAll(() => {
   fs.mkdirSync(binDir)
   tmuxTmp = makeTmuxTmpdir('ntko-', SOCKET)
   emptyTmuxTmp = makeTmuxTmpdir('ntke-', SOCKET)
-  // Re-point the production names, refuse everything else. `NT_TMUX_CREATED` replaces what tmux
-  // answers the creation-time read with: a host whose tmux says nothing, or says something else.
+  tmuxLog = path.join(root, 'tmux.log')
+  // Re-point the production names, refuse everything else, and log what was asked. The knobs:
+  //  NT_TMUX_SAYS             the read of a session is answered with this text instead (a tmux
+  //                           that says nothing, or something that is not what was asked for)
+  //  NT_TMUX_OLDER            the session's START reads as this many seconds older
+  //  NT_TMUX_ENTER_AFTER_READ a real client attaches right after the read was answered
+  //  NT_TMUX_NO_COMPARE       a tmux whose formats have no `#{==:}`
+  //  NT_TMUX_IF_SHELL_FAILS   a tmux whose `if-shell` fails and does nothing
+  const real = `'${REAL_TMUX}' -L "$s"`
   fs.writeFileSync(
     path.join(binDir, 'tmux'),
     [
@@ -103,11 +137,24 @@ beforeAll(() => {
       '  *) exit 99 ;;',
       'esac',
       'shift 2',
-      'if [ "$1" = "display-message" ] && [ "${NT_TMUX_CREATED+set}" = "set" ]; then',
-      '  printf \'%s\\n\' "$NT_TMUX_CREATED"',
+      '[ -n "${NT_TMUX_LOG:-}" ] && printf \'%s\\n\' "$*" >> "$NT_TMUX_LOG"',
+      'if [ "$1" = "display-message" ] && [ "$3" = "-t" ]; then',
+      '  if [ "${NT_TMUX_SAYS+set}" = "set" ]; then printf \'%s\\n\' "$NT_TMUX_SAYS"; exit 0; fi',
+      `  out=$(${real} "$@") || exit $?`,
+      '  if [ -n "${NT_TMUX_OLDER:-}" ]; then out="$(( ${out%% *} - NT_TMUX_OLDER )) ${out#* }"; fi',
+      '  if [ -n "${NT_TMUX_ENTER_AFTER_READ:-}" ]; then',
+      `    ( sleep 5 | ${real} -C attach-session -t "\${4%:}" ) >/dev/null 2>&1 &`,
+      '    n=0',
+      `    while [ "$(${real} display-message -p -t "$4" '#{session_attached}')" != 1 ] && [ "$n" -lt 50 ]; do`,
+      '      sleep 0.1; n=$((n + 1))',
+      '    done',
+      '  fi',
+      '  printf \'%s\\n\' "$out"',
       '  exit 0',
       'fi',
-      `exec '${REAL_TMUX}' -L "$s" "$@"`,
+      'if [ "$1" = "display-message" ] && [ -n "${NT_TMUX_NO_COMPARE:-}" ]; then echo "a,a"; exit 0; fi',
+      'if [ "$1" = "if-shell" ] && [ -n "${NT_TMUX_IF_SHELL_FAILS:-}" ]; then exit 1; fi',
+      `exec ${real} "$@"`,
       ''
     ].join('\n'),
     { mode: 0o755 }
@@ -129,6 +176,7 @@ beforeAll(() => {
 })
 
 afterAll(() => {
+  for (const client of clients) client.kill()
   if (!REAL_TMUX || !tmuxTmp) return
   for (const socket of [SOCKET, LEGACY]) {
     try {
@@ -145,10 +193,16 @@ afterAll(() => {
 describe.skipIf(!REAL_TMUX)('the owed kill line (real /bin/sh, real tmux)', () => {
   it('ends a session that is older than the request', () => {
     const name = start()
+    const id = tm(SOCKET, 'display-message', '-p', '-t', `=${name}:`, '#{session_id}')
+    asked()
     // The request was made 100 s ago, the session reads as 1000 s old.
     expect(run(line(name, 100), OLD)).toBe(0)
     expect(alive(name)).toBe(false)
     expect(remoteKillAnswer(0, false)).toBe(true)
+    // Ended by the one tmux command that also checks, on the session's id and never its name.
+    const did = asked()
+    expect(did).toContain(`if-shell -F -t ${id}: #{==:#{session_last_attached},} kill-session -t '${id}'`)
+    expect(did.filter((l) => l.startsWith('kill-session'))).toEqual([])
   })
 
   it('leaves a session that was started after the request, and says so', () => {
@@ -168,8 +222,10 @@ describe.skipIf(!REAL_TMUX)('the owed kill line (real /bin/sh, real tmux)', () =
 
   it('needs more than the margin: a session started a moment before the request stays', () => {
     const name = start()
-    const justInside = { NT_DATE_SHIFT: String(100 + REMOTE_KILL_AGE_MARGIN_S) }
-    const justPast = { NT_DATE_SHIFT: String(100 + REMOTE_KILL_AGE_MARGIN_S + 2) }
+    // One second either side of the edge: the two clocks tick in whole seconds, and one may tick
+    // between the session's start and the line's own reading.
+    const justInside = { NT_DATE_SHIFT: String(100 + REMOTE_KILL_AGE_MARGIN_S - 1) }
+    const justPast = { NT_DATE_SHIFT: String(100 + REMOTE_KILL_AGE_MARGIN_S + 1) }
     expect(run(line(name, 100), justInside)).toBe(REMOTE_KILL_SPARED_EXIT)
     expect(alive(name)).toBe(true)
     expect(run(line(name, 100), justPast)).toBe(0)
@@ -191,15 +247,93 @@ describe.skipIf(!REAL_TMUX)('the owed kill line (real /bin/sh, real tmux)', () =
 
   it.each([
     ['nothing', ''],
-    ['something that is not a time', 'soon'],
-    ['a time with something after it', '1798315362 x'],
-    ['zero', '0']
-  ])('does NOT end the session when tmux answers %s for its start', (_what, says) => {
+    ['something that is not a time', 'soon  $1'],
+    ['a time with something stuck to it', '1798315362x  $1'],
+    ['zero', '0  $1'],
+    ['a start and nothing else', '1798315362'],
+    ['an attach time that is not a time', `${ago(1000)} never $1`],
+    ['an id that is not an id', `${ago(1000)}  12`],
+    ['an id with something stuck to it', `${ago(1000)}  $1;x`]
+  ])('does NOT end the session when tmux answers %s', (_what, says) => {
     const name = start()
-    expect(run(line(name, 100), { ...OLD, NT_TMUX_CREATED: says })).toBe(REMOTE_KILL_UNREAD_EXIT)
+    asked()
+    expect(run(line(name, 100), { ...OLD, NT_TMUX_SAYS: says })).toBe(REMOTE_KILL_UNREAD_EXIT)
     expect(alive(name)).toBe(true)
-    // Not an answer: the request stands.
+    // Not even attempted, and not an answer: the request stands.
+    expect(asked().filter((l) => /^(if-shell|kill-session)/.test(l))).toEqual([])
     expect(remoteKillAnswer(REMOTE_KILL_UNREAD_EXIT, false)).toBe(false)
+  })
+
+  // The request usually finds the old session still there (that is why it is owed), and another
+  // computer then ATTACHES to it instead of starting one. It is not new, but it is in use.
+  describe('entered counts like started', () => {
+    it('leaves a session that somebody attached to after the request', async () => {
+      const name = start()
+      await attach(name)
+      // Started 1000 s ago, the request is 100 s old, and somebody attached a moment ago.
+      expect(run(line(name, 100), STARTED_LONG_AGO)).toBe(REMOTE_KILL_SPARED_EXIT)
+      expect(alive(name)).toBe(true)
+    })
+
+    it('ends a session whose last attach was before the request', async () => {
+      const name = start()
+      await attach(name)
+      const at = tm(SOCKET, 'display-message', '-p', '-t', `=${name}:`, '#{session_last_attached}')
+      expect(at).toMatch(/^\d+$/)
+      asked()
+      // Both the start and the attach read as 1000 s old; the request is 100 s old.
+      expect(run(line(name, 100), OLD)).toBe(0)
+      expect(alive(name)).toBe(false)
+      expect(asked().some((l) => l.includes(`#{==:#{session_last_attached},${at}}`))).toBe(true)
+    })
+
+    it('needs more than the margin here too', async () => {
+      const name = start()
+      await attach(name)
+      const justInside = { ...STARTED_LONG_AGO, NT_DATE_SHIFT: String(100 + REMOTE_KILL_AGE_MARGIN_S - 1) }
+      const justPast = { ...STARTED_LONG_AGO, NT_DATE_SHIFT: String(100 + REMOTE_KILL_AGE_MARGIN_S + 1) }
+      expect(run(line(name, 100), justInside)).toBe(REMOTE_KILL_SPARED_EXIT)
+      expect(alive(name)).toBe(true)
+      expect(run(line(name, 100), justPast)).toBe(0)
+      expect(alive(name)).toBe(false)
+    })
+
+    // The frozen-link case: the kill and the terminal that started again reach the host together,
+    // and the terminal attaches while the kill line is between its read and its kill.
+    it('an attach that lands between the read and the kill is seen by tmux itself: the session stays', () => {
+      const name = start()
+      asked()
+      expect(run(line(name, 100), { ...OLD, NT_TMUX_ENTER_AFTER_READ: '1' })).toBe(REMOTE_KILL_SPARED_EXIT)
+      expect(alive(name)).toBe(true)
+      expect(tm(SOCKET, 'display-message', '-p', '-t', `=${name}:`, '#{session_attached}')).toBe('1')
+      const did = asked()
+      // The read said "never attached to" and the line went on to the last step, which declined.
+      expect(did.some((l) => l.startsWith('if-shell -F'))).toBe(true)
+      expect(did.filter((l) => l.startsWith('kill-session'))).toEqual([])
+    })
+  })
+
+  // A host's tmux may be older than the one step this line relies on. It must still be payable.
+  describe('a tmux that cannot check and end in one command', () => {
+    it.each([
+      ['has no comparison in its formats', { NT_TMUX_NO_COMPARE: '1' }],
+      ['fails its if-shell', { NT_TMUX_IF_SHELL_FAILS: '1' }],
+      ['knows no session id', { NT_TMUX_SAYS: `${ago(1000)}  ` }]
+    ])('%s: the session is ended by the plain kill on its exact name', (_what, knob) => {
+      const name = start()
+      asked()
+      expect(run(line(name, 100), { ...OLD, ...knob })).toBe(0)
+      expect(alive(name)).toBe(false)
+      expect(asked()).toContain(`kill-session -t =${name}`)
+    })
+
+    it('still leaves a session started or entered after the request', async () => {
+      const name = start()
+      expect(run(line(name, 2000), { ...OLD, NT_TMUX_NO_COMPARE: '1' })).toBe(REMOTE_KILL_SPARED_EXIT)
+      await attach(name)
+      expect(run(line(name, 100), { ...STARTED_LONG_AGO, NT_TMUX_NO_COMPARE: '1' })).toBe(REMOTE_KILL_SPARED_EXIT)
+      expect(alive(name)).toBe(true)
+    })
   })
 
   it("does NOT end the session when the host's clock cannot be read", () => {
@@ -225,7 +359,7 @@ describe.skipIf(!REAL_TMUX)('the owed kill line (real /bin/sh, real tmux)', () =
     'reads the same under %s',
     (shell) => {
       const name = start()
-      expect(run(line(name, 100), { ...OLD, NT_TMUX_CREATED: '' }, shell)).toBe(REMOTE_KILL_UNREAD_EXIT)
+      expect(run(line(name, 100), { ...OLD, NT_TMUX_SAYS: '' }, shell)).toBe(REMOTE_KILL_UNREAD_EXIT)
       expect(run(line(name, 2000), OLD, shell)).toBe(REMOTE_KILL_SPARED_EXIT)
       expect(alive(name)).toBe(true)
       expect(run(line(name, 100), OLD, shell)).toBe(0)
@@ -244,16 +378,22 @@ describe.skipIf(!REAL_TMUX)('the owed kill line (real /bin/sh, real tmux)', () =
   })
 
   it(
-    'by the real clock: the session that was there is ended, the one started afterwards is not',
+    'by the real clock: the session that was there is ended; one started or entered afterwards is not',
     async () => {
       const name = start()
+      const entered = start()
       // Asked for right now, with the session a moment old: inside the margin, so it stays.
       expect(run(line(name, 0))).toBe(REMOTE_KILL_SPARED_EXIT)
       await new Promise((resolve) => setTimeout(resolve, (REMOTE_KILL_AGE_MARGIN_S + 2) * 1000))
-      // The same request paid a few seconds later: the session is now older than it by the margin.
+      // Somebody opens the second one; tmux stamps the attach itself.
+      await attach(entered)
+      // A request paid now: the untouched session is older than it by the margin and ends, the one
+      // that was just entered stays although it is exactly as old.
       expect(run(line(name, 0))).toBe(0)
       expect(alive(name)).toBe(false)
-      // Another computer starts the name again; the request, now 30 s old, is paid once more.
+      expect(run(line(entered, 0))).toBe(REMOTE_KILL_SPARED_EXIT)
+      expect(alive(entered)).toBe(true)
+      // Another computer starts the first name again; the request, now 30 s old, is paid once more.
       start(name)
       expect(run(line(name, 30))).toBe(REMOTE_KILL_SPARED_EXIT)
       expect(alive(name)).toBe(true)

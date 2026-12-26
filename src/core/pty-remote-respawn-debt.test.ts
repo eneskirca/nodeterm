@@ -239,7 +239,7 @@ describe('a remote spawn settles the kill owed for its own name first', () => {
       expect(events).toEqual([`kill ${SESSION}`, 'freshness read', 'spawn /usr/bin/ssh'])
       expect(await pendingRemoteKillsFor(HOST)).toEqual([])
       // A session the user asked to end is still there, and only the log says why.
-      const said = warn.mock.calls.filter(([line]) => String(line).includes('started after the request'))
+      const said = warn.mock.calls.filter(([line]) => String(line).includes('after the request, so it was left running'))
       expect(said).toHaveLength(1)
       expect(said[0][0]).toContain(SESSION)
     })

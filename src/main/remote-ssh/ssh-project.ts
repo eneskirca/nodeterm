@@ -784,14 +784,14 @@ export class SshProjectManager {
    * Keyed by HOST, not by project: several projects share one host's `$HOME` and one tmux server,
    * so whichever of them reconnects first can settle every session owed there. An entry is dropped
    * only on an answer — tmux's own exit 0 (killed) or exit 1 ("can't find session" / "no server
-   * running", i.e. already gone), or the host's word that the session there was started after the
-   * request and was left running. Anything else is a failed READ, never evidence of absence, and
+   * running", i.e. already gone), or the host's word that the session there was started or entered
+   * after the request and was left running. Anything else is a failed READ, never evidence of absence, and
    * the debt stays for the next connect.
    *
    * **Every payment carries the request's age** (`remoteTmuxKillOwedArgs`): this kill is sent long
    * after it was asked for, and meanwhile another computer may have started the same `nt-<id>`
-   * again, since an SSH project's file lives on the host. Only a session older than the request is
-   * ended.
+   * again, or attached to the one still there, since an SSH project's file lives on the host. Only
+   * a session that was started, and last attached to, before the request is ended.
    */
   private async settleOwedKills(projectId: string): Promise<void> {
     const c = this.conns.get(projectId)

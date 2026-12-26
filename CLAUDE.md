@@ -1131,6 +1131,15 @@ Lifecycle, by intent:
   because `display-message -t '=name:'` answers a missing session with an empty line and exit 0. A
   kill sent the moment it is asked for carries no age: it IS the request. An entry dated in the
   future is dropped unsent, so `at` must stay a real `Date.now()`.
+  **Entered counts like started, and the last step is ONE tmux command.** The same line compares
+  `#{session_last_attached}` (empty = never), because the other computer usually ATTACHES to the
+  session that was still there, and because a kill that timed out on a frozen link still lands at
+  the thaw, together with the terminal that started again. Measured over a real sshd, 40 runs a
+  line, terminals closed: undated kill 0 to 12 (by load), start-only test 37 to 40 (it runs longer,
+  so the terminal always attached first), attach test in shell alone 3, this line 0. So the kill is
+  `if-shell -F` on the session's id ("nobody attached since my read"), with the plain kill as the
+  fallback for a tmux without it. The undated kill keeps the race (a refresh repairs it) and must
+  not get this test: a node deleted seconds after it was opened would be left running.
 - **A remote node is NEVER spawned locally** (`PtyCreateOptions.requireRemote`). `sshRemote` says
   "here is the master to run over"; `requireRemote` says "and if there isn't one, spawn NOTHING".
   Without it, a create with no `sshRemote` falls through to core's local tmux/plain-shell branches

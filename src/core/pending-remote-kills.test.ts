@@ -356,7 +356,7 @@ describe('pending remote kills', () => {
       expect(await pendingRemoteKillsFor(HOST)).toEqual([])
       // The session is still running: a spawn that follows must not be told it was ended.
       expect(await claimPendingRemoteKill(HOST, 'nt-a', async () => true)).toBe('none')
-      const said = warn.mock.calls.filter(([line]) => String(line).includes('started after the request'))
+      const said = warn.mock.calls.filter(([line]) => String(line).includes('after the request, so it was left running'))
       expect(said).toHaveLength(1)
       expect(said[0][0]).toContain('nt-a')
     })

@@ -107,7 +107,7 @@ describe('SshProjectManager: settling owed remote kills on connect', () => {
       // Asked once, never again: the session it was about is gone.
       expect(runs).toHaveLength(1)
       expect(await pendingRemoteKillsFor(HOST)).toEqual([])
-      expect(warn.mock.calls.filter(([l]) => String(l).includes('started after the request'))).toHaveLength(1)
+      expect(warn.mock.calls.filter(([l]) => String(l).includes('after the request, so it was left running'))).toHaveLength(1)
       warn.mockRestore()
     })
 

@@ -3401,9 +3401,19 @@ export class PtyManager {
    * killed twice.
    *
    * **The kill carries the request's age** (`remoteTmuxKillOwedArgs`), like the drain's: the name
-   * may have been started again from another computer since the request, and that session is not
-   * the one the user asked to end. The host leaves it running (`spared`), the entry is dropped and
-   * this node attaches to it like any session that is already there.
+   * may have been started again from another computer since the request, or that computer may be
+   * in the old one, and neither is what the user asked to end. The host leaves it running
+   * (`spared`), the entry is dropped and this node attaches to it like any session that is
+   * already there.
+   *
+   * **A kill that got no answer may still LAND, and that is why the host looks at who entered.**
+   * On a frozen link this kill times out, the entry is voided and the node starts; when the link
+   * thaws, the kill and the node's terminal reach the host together. The line ends the session
+   * only if nobody attached to it since the request, checked and done in one tmux command, so it
+   * either lands before the terminal (a fresh session) or finds the terminal there and stops. An
+   * undated kill has no such test, and one that was already on the wire can still close the
+   * terminal that started behind it (measured on a frozen link: 12, 7 and 0 of 40 in three passes,
+   * by machine load); a refresh starts it again.
    *
    * **Paced by `sshChildGate`, like main's own ssh children.** A reopened project settles every
    * node in the same tick; sent all at once, a stock sshd (`MaxSessions 10`) turned some away
@@ -3451,7 +3461,8 @@ export class PtyManager {
           return true
         } catch (error) {
           // tmux's own "can't find session" is the answer "already gone", and the owed line's own
-          // status says "started after the request, left running"; anything else is not an answer.
+          // status says "started or entered after the request, left running"; anything else is not
+          // an answer.
           const { code, stderr } = error as { code?: unknown; stderr?: unknown }
           return remoteKillAnswer(code, sshSessionRefused(code, stderr))
         }
