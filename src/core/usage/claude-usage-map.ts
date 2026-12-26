@@ -152,7 +152,7 @@ export const HOLD_LAST_GOOD_MAX_MS = 60 * 60 * 1000
  *
  * The held snapshot keeps the old limits AND the old `updatedAt` (so "Updated N ago" describes
  * the numbers, not the failed read) under `status: 'error'` — the UI's existing contract for
- * "last-known data, latest read failed". `rateLimited` reflects the LATEST failure only.
+ * "last-known data, latest read failed". `rateLimited`/`loginExpired` reflect the LATEST failure only.
  *
  * Refuses to hold when doing so would show wrong numbers rather than old ones: a different
  * account answered, the last good read is older than `HOLD_LAST_GOOD_MAX_MS`, or one of its
@@ -169,8 +169,13 @@ export function holdLastGood(
   if (next.email && prev.email && next.email !== prev.email) return next
   if (now - prev.updatedAt > HOLD_LAST_GOOD_MAX_MS) return next
   if (prev.limits.some((l) => l.resetsAt !== null && l.resetsAt <= now)) return next
-  const { rateLimited: _previousFailure, ...numbers } = prev
-  return { ...numbers, status: 'error', ...(next.rateLimited ? { rateLimited: true } : {}) }
+  const { rateLimited: _previousFailure, loginExpired: _previousExpiry, ...numbers } = prev
+  return {
+    ...numbers,
+    status: 'error',
+    ...(next.rateLimited ? { rateLimited: true } : {}),
+    ...(next.loginExpired ? { loginExpired: next.loginExpired } : {})
+  }
 }
 
 /**

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_SETTINGS, type ClaudeUsage, type ProviderUsage, type UsageLimit } from '@shared/types'
 import { useSettings } from '../state/settings'
 import { UsageIndicator } from './UsageIndicator'
@@ -38,13 +38,21 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-async function openWith(usage: Record<string, unknown>) {
+async function mountWith(usage: Record<string, unknown>) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.stubGlobal('nodeTerminal', { usage: { fetch: async () => claude, onUpdate: () => () => {}, ...usage } })
   await act(async () => root.render(<UsageIndicator />))
+}
+
+async function hoverOpen() {
   await act(async () => host.querySelector('.usage-indicator')!.dispatchEvent(
     new MouseEvent('mouseover', { bubbles: true })
   ))
+}
+
+async function openWith(usage: Record<string, unknown>) {
+  await mountWith(usage)
+  await hoverOpen()
 }
 
 async function clickRefresh() {
@@ -73,4 +81,81 @@ it('a failed Claude read on ⟳ does not throw away the providers\' fresh answer
 
   expect(host.textContent).not.toContain('Grok authentication failed (HTTP 401)')
   expect(host.querySelector('button[title="Refresh usage"]')?.hasAttribute('disabled')).toBe(false)
+})
+
+const account = (id: string, extra: object = {}) => ({ id, label: id, createdAt: 0, ...extra })
+const withAccounts = (extra: object = {}) => useSettings.setState({ settings: {
+  ...DEFAULT_SETTINGS, usagePercentMode: 'remaining',
+  claudeAccounts: [account('one'), account('two'), account('box', { host: 'me@box' }), account('new', { pending: true })],
+  ...extra
+} })
+const expired: ClaudeUsage = { ...claude, status: 'error', limits: [], loginExpired: 'renewable' }
+
+it('⟳ refreshes the system row and every local account row, even with the popover closed', async () => {
+  withAccounts()
+  const refresh = vi.fn(async (_id?: string) => claude)
+  await mountWith({ refresh, providers: async () => [] })
+  expect(host.querySelector('.usage-popover')).toBeNull()
+
+  await clickRefresh()
+
+  expect(refresh.mock.calls.map(([id]) => id)).toEqual([undefined, 'one', 'two'])
+})
+
+it('⟳ replaces an expired row in place, without waiting for a slower account', async () => {
+  withAccounts()
+  const refresh = (id?: string) => id === 'two' ? new Promise<ClaudeUsage>(() => {}) : Promise.resolve(claude)
+  await openWith({ fetch: async (id?: string) => (id ? expired : claude), refresh, providers: async () => [] })
+  const empties = () => [...host.querySelectorAll('.usage-popover__empty')].map((e) => e.textContent)
+  expect(empties()).toEqual(Array(2).fill('Login expired — press refresh to renew it.'))
+
+  await clickRefresh()
+
+  expect(empties()).toEqual(['Login expired — press refresh to renew it.'])
+})
+
+it('⟳ leaves the account rows alone while Claude is hidden', async () => {
+  withAccounts({ hiddenUsageProviders: ['claude'] })
+  const refresh = vi.fn(async (_id?: string) => claude)
+  await mountWith({ refresh, providers: async () => [grokRecovered] })
+
+  await clickRefresh()
+
+  expect(refresh.mock.calls.map(([id]) => id)).toEqual([undefined])
+})
+
+describe('with no system login and no other provider', () => {
+  const none: ClaudeUsage = { ...claude, status: 'unavailable', limits: [] }
+  const bridge = (refresh: (id?: string) => Promise<ClaudeUsage>) => ({
+    fetch: async (id?: string) => (id ? expired : none), refresh, providers: async () => []
+  })
+
+  it('names the pill while no account has been read yet, instead of leaving it empty', async () => {
+    withAccounts()
+    await mountWith(bridge(async () => none))
+    expect(host.querySelector('.usage-pill__summary')?.textContent).toBe('Usage')
+  })
+
+  it('keeps ⟳ mounted for local accounts, so an expired login can still be renewed', async () => {
+    withAccounts()
+    const refresh = vi.fn(async (id?: string) => (id ? claude : none))
+    await openWith(bridge(refresh))
+    expect(host.querySelector('.usage-pill__summary')?.textContent).toBe('⚠')
+    expect(host.textContent).toContain('Login expired — press refresh to renew it.')
+
+    await clickRefresh()
+
+    expect(refresh.mock.calls.map(([id]) => id)).toEqual([undefined, 'one', 'two'])
+    expect(host.textContent).not.toContain('Login expired')
+    expect(host.querySelectorAll('.usage-row')).toHaveLength(2)
+  })
+
+  it.each([
+    ['there are no local accounts', { claudeAccounts: [account('box', { host: 'me@box' }), account('new', { pending: true })] }],
+    ['Claude is hidden', { hiddenUsageProviders: ['claude'] }]
+  ])('renders nothing when %s', async (_n, extra) => {
+    withAccounts(extra)
+    await mountWith(bridge(async () => none))
+    expect(host.querySelector('.usage-indicator')).toBeNull()
+  })
 })
