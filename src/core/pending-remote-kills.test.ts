@@ -13,7 +13,9 @@ import {
   claimPendingRemoteKill,
   requestRemoteKill,
   remoteKillOwed,
-  PENDING_REMOTE_KILL_MAX
+  requestAgeSeconds,
+  PENDING_REMOTE_KILL_MAX,
+  type OwedKill
 } from './pending-remote-kills'
 
 const disk = vi.hoisted(() => ({ full: false }))
@@ -296,6 +298,132 @@ describe('pending remote kills', () => {
       expect(await remoteKillOwed(HOST, 'nt-a')).toBe(true)
       expect(await remoteKillOwed('root@h2.test', 'nt-a')).toBe(false)
       expect(await remoteKillOwed(HOST, 'nt-zzz')).toBe(false)
+    })
+  })
+
+  // Issue #1420. A debt is paid at some later connect, and an SSH project's file lives on the
+  // host, so the same `nt-<id>` may have been started again from another computer since. The store
+  // hands every payment the date of its request; the sender turns it into an age and the host ends
+  // only a session that is older (`remoteTmuxKillOwedArgs`).
+  describe('a debt is paid with its date', () => {
+    const writeRaw = (entries: object[]): Promise<void> => fs.writeFile(file(), JSON.stringify(entries), 'utf8')
+    // The return type is left to inference: it carries console.warn's own argument types.
+    const warnings = () => vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    afterEach(() => {
+      vi.restoreAllMocks()
+    })
+
+    it('the drain and a spawn hand the sender when the request was made', async () => {
+      const at = Date.now() - 90_000
+      await writeRaw([
+        { hostKey: HOST, session: 'nt-a', reason: 'not-connected', at },
+        { hostKey: HOST, session: 'nt-b', reason: 'delivery-failed', at: at - 1000 }
+      ])
+      const seen: Array<[string, OwedKill | undefined]> = []
+      const kill = async (session: string, owed?: OwedKill): Promise<boolean> => {
+        seen.push([session, owed])
+        return true
+      }
+
+      expect(await claimPendingRemoteKill(HOST, 'nt-b', kill)).toBe('paid')
+      await drainPendingRemoteKills(HOST, kill)
+
+      expect(seen).toEqual([
+        ['nt-b', { since: at - 1000 }],
+        ['nt-a', { since: at }]
+      ])
+    })
+
+    it('a kill sent the moment it is asked for carries no date: it IS the request', async () => {
+      const seen: Array<OwedKill | undefined> = []
+      await requestRemoteKill(HOST, 'nt-a', { reason: 'delivery-failed' }, async (_session, owed) => {
+        seen.push(owed)
+        return true
+      })
+      expect(seen).toEqual([undefined])
+    })
+
+    it('a session started after the request voids the debt: dropped, never asked again, never called paid', async () => {
+      const warn = warnings()
+      await recordPendingRemoteKill({ hostKey: HOST, session: 'nt-a', reason: 'not-connected' })
+      const asked: string[] = []
+      const spared = async (session: string): Promise<'spared'> => (asked.push(session), 'spared')
+
+      expect(await drainPendingRemoteKills(HOST, spared)).toEqual({ settled: [], owed: 1 })
+      expect(await drainPendingRemoteKills(HOST, spared)).toEqual({ settled: [], owed: 0 })
+
+      expect(asked).toEqual(['nt-a'])
+      expect(await pendingRemoteKillsFor(HOST)).toEqual([])
+      // The session is still running: a spawn that follows must not be told it was ended.
+      expect(await claimPendingRemoteKill(HOST, 'nt-a', async () => true)).toBe('none')
+      const said = warn.mock.calls.filter(([line]) => String(line).includes('started after the request'))
+      expect(said).toHaveLength(1)
+      expect(said[0][0]).toContain('nt-a')
+    })
+
+    it('a spawn is told so too, and starts: the session there is not the one it asked to end', async () => {
+      warnings()
+      await recordPendingRemoteKill({ hostKey: HOST, session: 'nt-a', reason: 'not-connected' })
+      expect(await claimPendingRemoteKill(HOST, 'nt-a', async () => 'spared')).toBe('spared')
+      expect(await pendingRemoteKillsFor(HOST)).toEqual([])
+    })
+
+    it('a spawn that joined a payment already on the wire hears the same answer', async () => {
+      warnings()
+      await recordPendingRemoteKill({ hostKey: HOST, session: 'nt-a', reason: 'not-connected' })
+      let release!: () => void
+      const held = new Promise<void>((resolve) => (release = resolve))
+      let started!: () => void
+      const onTheWire = new Promise<void>((resolve) => (started = resolve))
+      const drain = drainPendingRemoteKills(HOST, async () => {
+        started()
+        await held
+        return 'spared'
+      })
+      await onTheWire
+      const own = vi.fn(async () => true)
+      const spawn = claimPendingRemoteKill(HOST, 'nt-a', own)
+      release()
+
+      expect(await spawn).toBe('spared')
+      await drain
+      expect(own).not.toHaveBeenCalled()
+    })
+
+    it('a record dated in 1970 is paid like any other, with the age it has', async () => {
+      // The first review fed the store exactly this and it was accepted. It still is: the age is
+      // what makes it harmless, since no session is older than a request made in 1970.
+      await writeRaw([{ hostKey: HOST, session: 'nt-a', reason: 'not-connected', at: 1 }])
+      const ages: Array<number | null> = []
+      await drainPendingRemoteKills(HOST, async (_session, owed) => {
+        ages.push(owed ? requestAgeSeconds(owed.since) : null)
+        return 'spared'
+      })
+      expect(ages).toHaveLength(1)
+      expect(ages[0]).toBeGreaterThan(50 * 365 * 86_400)
+    })
+
+    it('a record dated in the future is never sent: it cannot be compared, so it is dropped and said', async () => {
+      const warn = warnings()
+      await writeRaw([
+        { hostKey: HOST, session: 'nt-a', reason: 'not-connected', at: Date.now() + 3_600_000 },
+        { hostKey: HOST, session: 'nt-b', reason: 'not-connected', at: Date.now() + 3_600_000 }
+      ])
+      const kill = vi.fn(async () => true)
+
+      expect(await drainPendingRemoteKills(HOST, kill)).toEqual({ settled: [], owed: 2 })
+      expect(kill).not.toHaveBeenCalled()
+      expect(await pendingRemoteKillsFor(HOST)).toEqual([])
+      expect(warn.mock.calls.filter(([line]) => String(line).includes('dated in the future'))).toHaveLength(2)
+    })
+
+    it('requestAgeSeconds: whole seconds, never negative, never a guess', () => {
+      expect(requestAgeSeconds(1_000, 1_000)).toBe(0)
+      expect(requestAgeSeconds(1_000, 1_999)).toBe(0)
+      expect(requestAgeSeconds(1_000, 2_000)).toBe(1)
+      expect(requestAgeSeconds(1_000, 91_500)).toBe(90)
+      expect(requestAgeSeconds(2_000, 1_000)).toBeNull()
+      expect(requestAgeSeconds(Number.NaN, 1_000)).toBeNull()
     })
   })
 

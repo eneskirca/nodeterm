@@ -23,6 +23,7 @@ import { typedInputScript } from '../typed-input'
 import { canControlCanvas } from '../../shared/agents/config'
 import { COMBINED_PANE_MARKER, PANE_OWNER_FMT, PS_FOREGROUND_FLAGS } from '../agents/pane-owner'
 import { VISIBLE_CAPTURE_FORMAT, capturePaneTarget } from '../capture-route'
+import type { KillAnswer } from '../pending-remote-kills'
 // Dependency-free (no node-pty): safe to import from these pure builders.
 
 /**
@@ -667,6 +668,104 @@ export function remoteTmuxKillEverySocketArgs(
   sessionId: string
 ): string[][] {
   return KILL_TMUX_SOCKETS.map((socket) => remoteTmuxKillArgs(conn, controlPath, sessionId, socket))
+}
+
+/**
+ * Exit statuses of the OWED kill line (`remoteTmuxKillOwedArgs`) that are not tmux's own 0 and 1.
+ * Chosen clear of everything else a kill child can end with: the shell's 2/126/127, the runner's
+ * 124 for "no exit status", 128+n for a signal and ssh's 255.
+ *
+ * - `SPARED`: the host looked and left the session running, because it was started after the
+ *   request was made. An ANSWER: the request is void.
+ * - `UNREAD`: the host could not say when the session was started (tmux printed nothing, or
+ *   something that is not a time). Not an answer: nothing was ended and the request stands.
+ */
+export const REMOTE_KILL_SPARED_EXIT = 96
+export const REMOTE_KILL_UNREAD_EXIT = 97
+
+/**
+ * How much older than the request a session must be before an owed kill ends it, in seconds.
+ *
+ * tmux stamps a session in whole seconds and `date +%s` answers in whole seconds, so two readings
+ * one second apart can be 0.1 s or 1.9 s apart; and the age below is taken before the line travels,
+ * so it is short by the time the line spent on the way. Both errors point the same, wrong, way: a
+ * session started just AFTER the request reads as older than it. The margin absorbs them. Its price
+ * is the opposite case: a session started in the last few seconds before a request that could not
+ * be delivered is left running. That one is visible in the session-memory panel; live work ended
+ * under somebody is not recoverable.
+ */
+export const REMOTE_KILL_AGE_MARGIN_S = 5
+
+/**
+ * `kill-session` for a kill that is OWED (core/pending-remote-kills.ts): it ends the session only
+ * when the session is older than the request, judged on the HOST (issue #1420).
+ *
+ * WHY. A request that could not be delivered is paid at some later connect, and an SSH project's
+ * file lives on the host, so every computer that opens it uses the same `nt-<id>` names. End a
+ * project's sessions on one computer while the host is unreachable, go on working from another, and
+ * the first one's next connect used to end the session the second had since started. A request is
+ * about the session that existed when it was made, never about a later one of the same name.
+ *
+ * `ageSeconds` is how long ago the request was recorded, measured on THIS machine with its own
+ * clock at both ends. The host compares it with the session's age by ITS clock (`session_created`
+ * against `date +%s`), so a clock difference between the two machines cancels out. Measured on tmux
+ * 3.4 and 3.7b: `session_created` is the creation second, `new-session -A` on an existing session
+ * leaves it alone, a session created again gets a new one.
+ *
+ * The line, in order, and what each exit means to `remoteKillAnswer`:
+ *  1. `has-session` fails → its own status (1 = no such session: settled).
+ *  2. `session_created` or the host's clock is not a plain number → `REMOTE_KILL_UNREAD_EXIT`.
+ *     `display-message` answers a target it cannot resolve with an EMPTY line and exit 0 (measured,
+ *     both builds), which is why absence is asked first and an empty answer never kills.
+ *  3. the session is not older than the request by the margin → `REMOTE_KILL_SPARED_EXIT`.
+ *  4. otherwise `kill-session` on the exact name, and its status.
+ *
+ * Targets are exact and single-quoted like every other kill here (`exactTarget`); the pane-shaped
+ * read needs the trailing colon (`=name:`), without it the answer is empty (same measurement).
+ * Plain POSIX sh with no word splitting, so it reads the same under a zsh login shell.
+ */
+export function remoteTmuxKillOwedArgs(
+  conn: SshConnection,
+  controlPath: string,
+  sessionId: string,
+  ageSeconds: number
+): string[] {
+  // A request that cannot be dated must never be sent as if it were made just now: that would end
+  // whatever is there. Throwing is the safe side, the caller reads it as "no answer".
+  if (!Number.isFinite(ageSeconds) || ageSeconds < 0) throw new Error('an owed kill needs the age of its request')
+  // Whole seconds: this number is spliced into a shell test.
+  const olderThan = Math.floor(ageSeconds) + REMOTE_KILL_AGE_MARGIN_S
+  const exact = posixQuote(exactTarget(sessionId))
+  const notANumber = `''|0*|*[!0-9]*) exit ${REMOTE_KILL_UNREAD_EXIT};;`
+  // The socket that holds the session, like the plain kill: an adopted legacy session ends there.
+  const tmux = `tmux -L ${SESSION_SOCKET_REF}`
+  return childArgs(
+    conn,
+    controlPath,
+    sessionTmuxCmd(
+      sessionId,
+      `${tmux} has-session -t ${exact} || exit $?; ` +
+        `_c=$(${tmux} display-message -p -t ${posixQuote(`=${sessionId}:`)} '#{session_created}'); ` +
+        `_n=$(date +%s); ` +
+        `case "$_c" in ${notANumber} esac; ` +
+        `case "$_n" in ${notANumber} esac; ` +
+        `[ "$((_n - _c))" -gt ${olderThan} ] || exit ${REMOTE_KILL_SPARED_EXIT}; ` +
+        `${tmux} kill-session -t ${exact}`
+    )
+  )
+}
+
+/**
+ * What a kill child's exit status says about the session (`KillAnswer`). tmux's own 0 (killed) and
+ * 1 ("can't find session", "no server running") are the only proof that it is gone; the owed line's
+ * `REMOTE_KILL_SPARED_EXIT` is the host's answer that it was left alone on purpose. Everything else
+ * is no answer at all, except a refusal, which keeps its own name so a respawn waiting on this kill
+ * holds back (`sshSessionRefused`).
+ */
+export function remoteKillAnswer(code: unknown, refused: boolean): KillAnswer {
+  if (code === 0 || code === 1) return true
+  if (code === REMOTE_KILL_SPARED_EXIT) return 'spared'
+  return refused ? 'refused' : false
 }
 export function remoteCapturePaneArgs(conn: SshConnection, controlPath: string, sessionId: string, full: boolean): string[] {
   return childArgs(

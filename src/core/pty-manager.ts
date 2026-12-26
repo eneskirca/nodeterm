@@ -51,6 +51,8 @@ import {
   remoteListSessionsArgs,
   parseRemoteSessionNames,
   remoteTmuxKillArgs,
+  remoteTmuxKillOwedArgs,
+  remoteKillAnswer,
   localKillSockets,
   localTmuxKillArgs,
   remoteTmuxPtyArgs,
@@ -94,6 +96,7 @@ import {
   claimPendingRemoteKill,
   recordPendingRemoteKill,
   remoteKillOwed,
+  requestAgeSeconds,
   type PendingRemoteKill
 } from './pending-remote-kills'
 import { probeAgentSockToPin } from './remote-ssh/agent-probe'
@@ -3397,6 +3400,11 @@ export class PtyManager {
    * answer). The drain and this path share one in-flight payment per name, so a name is never
    * killed twice.
    *
+   * **The kill carries the request's age** (`remoteTmuxKillOwedArgs`), like the drain's: the name
+   * may have been started again from another computer since the request, and that session is not
+   * the one the user asked to end. The host leaves it running (`spared`), the entry is dropped and
+   * this node attaches to it like any session that is already there.
+   *
    * **Paced by `sshChildGate`, like main's own ssh children.** A reopened project settles every
    * node in the same tick; sent all at once, a stock sshd (`MaxSessions 10`) turned some away
    * ("Session open refused by peer") and those nodes came back on their OLD sessions. The timeout
@@ -3416,28 +3424,36 @@ export class PtyManager {
     const outcome = await claimPendingRemoteKill(
       sshHostKey(sshRemote.conn),
       sessionName(persistKey),
-      async (session) => {
+      async (session, owed) => {
         const ssh = findSsh()
-        if (!ssh) return false
+        // A claim always pays a dated request. Without the date there is nothing safe to send.
+        if (!ssh || !owed) return false
         try {
-          // The probe ceiling, not the 15 s default: a spawn is WAITING on this, and its timeout
-          // already lands on the safe side (no answer ⇒ voided, the node attaches to what is there).
-          const args = remoteTmuxKillArgs(sshRemote.conn, sshRemote.controlPath, session)
           // Same agent as the terminal's own ssh (`spawnSession`): when the shared connection is
           // full both fall back to a login, and this one must not fail where that one succeeds.
           const agent = process.env.NODETERM_APP_AGENT_SOCK
-          await sshChildGate.run(args, () =>
-            this.confirmedProcessRun(ssh, args, {
-              timeout: PROBE_TIMEOUT_MS,
-              ...(agent ? { env: { ...process.env, SSH_AUTH_SOCK: agent } } : {})
-            })
-          )
+          // The gate reads only the control path off its argv; the line itself is built once the
+          // slot is free, because it carries the request's age and a wait in the queue ages it.
+          await sshChildGate.run(['-o', `ControlPath=${sshRemote.controlPath}`], () => {
+            const age = requestAgeSeconds(owed.since)
+            if (age === null) throw new Error('the request cannot be dated')
+            // The probe ceiling, not the 15 s default: a spawn is WAITING on this, and its timeout
+            // already lands on the safe side (no answer ⇒ voided, the node attaches to what is there).
+            return this.confirmedProcessRun(
+              ssh,
+              remoteTmuxKillOwedArgs(sshRemote.conn, sshRemote.controlPath, session, age),
+              {
+                timeout: PROBE_TIMEOUT_MS,
+                ...(agent ? { env: { ...process.env, SSH_AUTH_SOCK: agent } } : {})
+              }
+            )
+          })
           return true
         } catch (error) {
-          // tmux's own "can't find session" is the answer "already gone"; anything else is not one.
-          if (probeSaysAbsent(error)) return true
+          // tmux's own "can't find session" is the answer "already gone", and the owed line's own
+          // status says "started after the request, left running"; anything else is not an answer.
           const { code, stderr } = error as { code?: unknown; stderr?: unknown }
-          return sshSessionRefused(code, stderr) ? 'refused' : false
+          return remoteKillAnswer(code, sshSessionRefused(code, stderr))
         }
       }
     )

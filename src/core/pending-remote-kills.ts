@@ -38,7 +38,11 @@ export interface PendingRemoteKill {
   /** The tmux session NAME (`nt-<nodeId>`), already sanitized by `sessionName`. */
   session: string
   reason: RemoteEndDeferReason | 'delivery-failed'
-  /** ms epoch, for the age cap and for saying how long a debt has been outstanding. */
+  /**
+   * ms epoch at which the request was made, by this machine's clock. Load-bearing: a debt is paid
+   * with its AGE, and the host ends only a session that is older than that (`OwedKill`). There is
+   * no age cap and none is needed: an old request can only end a session that is older still.
+   */
   at: number
   /** Which project the node belonged to. Provenance; never the match key. */
   projectId?: string
@@ -176,9 +180,34 @@ export function settlePendingRemoteKills(hostKey: string, sessions: string[]): P
  * - `'refused'`: the host turned the attempt away before it ran (`sshSessionRefused`). Not an
  *   answer about the session, but a certain one about the kill: it did not happen and never will by
  *   itself. The request stands, and nothing may start under the name as if it had been honoured.
+ * - `'spared'`: the host looked and left the session running, because it was started AFTER the
+ *   request (`remoteTmuxKillOwedArgs`). An answer, and a final one: the request was about a session
+ *   that is no longer there, so it is void. Only a kill that pays a debt can come back with it.
  */
-export type KillAnswer = boolean | 'refused'
-type SendKill = (session: string) => Promise<KillAnswer>
+export type KillAnswer = boolean | 'refused' | 'spared'
+
+/**
+ * What a sender is told about the request it is paying. Present for a debt (the drain, a respawn's
+ * claim), absent for a kill sent the moment it was asked for: that one IS the request, and what it
+ * finds on the host is what the user asked to end.
+ */
+export interface OwedKill {
+  /** ms epoch at which the request was recorded on this machine. See `requestAgeSeconds`. */
+  since: number
+}
+type SendKill = (session: string, owed?: OwedKill) => Promise<KillAnswer>
+
+/**
+ * How long ago a request was recorded, in whole seconds by this machine's clock, or `null` when it
+ * cannot be said: the record is dated in the future (the clock was set back since, or the file was
+ * edited). A sender takes it at the last moment before the kill leaves, because an age taken early
+ * is too small by the time spent waiting, and too small is the unsafe side: it makes a session
+ * started after the request look older than it.
+ */
+export function requestAgeSeconds(since: number, now: number = Date.now()): number | null {
+  const age = Math.floor((now - since) / 1000)
+  return Number.isFinite(age) && age >= 0 ? age : null
+}
 
 /**
  * Payments on the wire, by host + session. In memory on purpose: it orders work inside ONE process
@@ -219,18 +248,45 @@ function payOne(hostKey: string, session: string, kill: SendKill): Promise<KillA
   const current = paying.get(key)
   if (current) return current
   return occupy(key, async () => {
-    if (!(await pendingRemoteKillsFor(hostKey)).some((e) => e.session === session)) return false
-    return killAndSettle(hostKey, session, kill)
+    const entry = (await pendingRemoteKillsFor(hostKey)).find((e) => e.session === session)
+    if (!entry) return false
+    // A debt is paid with its age, so the host ends only a session that is older than the request
+    // (`remoteTmuxKillOwedArgs`). One that cannot be dated can never be paid safely: sent without
+    // an age it would end whatever runs under the name today. It is dropped, and said.
+    if (requestAgeSeconds(entry.at) === null) {
+      await settlePendingRemoteKills(hostKey, [session])
+      console.warn(
+        `[pty] the end request owed for ${session} on ${hostKey} was dropped: it is dated in the future, so it cannot be compared with the session's start`
+      )
+      return 'spared'
+    }
+    return killAndSettle(hostKey, session, (name) => kill(name, { since: entry.at }))
   })
 }
 
-/** Send one kill; on proof, forget the debt. On silence or a refusal, touch nothing. */
+/**
+ * Send one kill; on an answer, forget the debt. On silence or a refusal, touch nothing.
+ *
+ * Two answers settle it: proof that the session is gone, and `'spared'`, the host's word that the
+ * session there was started after the request. The second leaves a session running, so it is not
+ * carried to the next spawn as "paid" and it is logged: nothing else will say why a session the
+ * user asked to end is still there.
+ */
 async function killAndSettle(
   hostKey: string,
   session: string,
   kill: SendKill
 ): Promise<KillAnswer> {
   const answer = await kill(session)
+  if (answer === 'spared') {
+    // A session IS there: a "paid a moment ago" mark for the name no longer describes the host.
+    recentlyPaid.delete(payKey(hostKey, session))
+    await settlePendingRemoteKills(hostKey, [session])
+    console.warn(
+      `[pty] the end request owed for ${session} on ${hostKey} was dropped: the session there was started after the request, so it was left running`
+    )
+    return answer
+  }
   if (answer !== true) return answer
   recentlyPaid.set(payKey(hostKey, session), Date.now())
   await settlePendingRemoteKills(hostKey, [session])
@@ -284,9 +340,14 @@ export function requestRemoteKill(
  * Pay off what a host owes, now that it is reachable again.
  *
  * `kill` returns whether the session is PROVEN gone — delivered, or answered by tmux's own "can't
- * find session". Anything but `true` leaves the entry exactly where it was, because a failed read (or a
+ * find session". No answer and a refusal leave the entry exactly where it was, because a failed read (or a
  * master that dropped again mid-drain) is never evidence of absence: dropping the debt there would
  * reintroduce the silent leak one layer up.
+ *
+ * `kill` is handed the request's date (`OwedKill`) and must send the kill that carries its age. A
+ * session started after the request is left running and the entry is dropped (`'spared'`): what
+ * the three outcomes do to the record is, in one place, gone or absent = settled, newer = void,
+ * the host could not tell = kept.
  *
  * Best-effort by contract, and never throws: it runs off the back of a `connected` event, which
  * must never fail because a cleanup could not.
@@ -343,6 +404,10 @@ export async function remoteKillOwed(hostKey: string, session: string): Promise<
  *   and a kept entry under a running node is the kill that lands on live work later. Refusing the
  *   start keeps the request and the rule. The caller says so on screen; the next try, or that
  *   host's next connect, pays it.
+ * - `spared`: the host answered that the session under the name was started AFTER the request, and
+ *   left it running. The entry is dropped: the request was about a session that is gone. The caller
+ *   starts, and attaches to that session like any other that is already there. Under a project
+ *   file shared through the host it is the same node, opened from another computer.
  * - `none`: nothing was owed. The only case that costs no ssh round trip, and the ordinary one.
  *
  * A kill already on the wire (a drain's, or a `requestRemoteKill`) is waited for to its end, however
@@ -354,7 +419,7 @@ export async function claimPendingRemoteKill(
   hostKey: string,
   session: string,
   kill: SendKill
-): Promise<'none' | 'paid' | 'voided' | 'refused'> {
+): Promise<'none' | 'paid' | 'voided' | 'refused' | 'spared'> {
   try {
     const key = payKey(hostKey, session)
     // Nothing owed now — but a drain may have paid this name a moment ago (see `recentlyPaid`).
@@ -369,6 +434,8 @@ export async function claimPendingRemoteKill(
     await settlePendingRemoteKills(hostKey, [session])
     takeRecentlyPaid(key)
     if (gone === true) return 'paid'
+    // Already logged where the answer arrived (`killAndSettle`).
+    if (gone === 'spared') return 'spared'
     console.warn(
       `[pty] the end request owed for ${session} on ${hostKey} was dropped: the host did not answer and the node is starting again, so it may attach to the old session`
     )

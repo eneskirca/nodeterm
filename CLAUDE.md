@@ -1119,6 +1119,18 @@ Lifecycle, by intent:
   **The manager's runner never invents an exit status** (`sshRunExitCode`): a child killed on
   timeout has `code: null`, the old `?? 1` made that tmux's "can't find session", and
   `settleOwedKills` then deleted every debt it drained over a hung link.
+  **A debt is PAID WITH ITS AGE** (`remoteTmuxKillOwedArgs`, issue #1420). An SSH project's file
+  lives on the host, so every computer names the same `nt-<id>`: a request made here while the host
+  was unreachable used to end, at this machine's next connect, the session another computer had
+  since started. The drain and the claim send how long ago the request was recorded (`at`, taken
+  when the kill leaves the queue) and the HOST compares it with `#{session_created}` by its own
+  clock, so clock skew cancels. Only a session older than the request by `REMOTE_KILL_AGE_MARGIN_S`
+  is ended. Newer = `'spared'` (exit 96): the entry is dropped, the session stays, a claim's node
+  attaches to it. Gone or absent = settled. A start time the host cannot read (exit 97) = no answer:
+  kept by the drain, voided by a claim like any silence. Absence is asked FIRST (`has-session`),
+  because `display-message -t '=name:'` answers a missing session with an empty line and exit 0. A
+  kill sent the moment it is asked for carries no age: it IS the request. An entry dated in the
+  future is dropped unsent, so `at` must stay a real `Date.now()`.
 - **A remote node is NEVER spawned locally** (`PtyCreateOptions.requireRemote`). `sshRemote` says
   "here is the master to run over"; `requireRemote` says "and if there isn't one, spawn NOTHING".
   Without it, a create with no `sshRemote` falls through to core's local tmux/plain-shell branches

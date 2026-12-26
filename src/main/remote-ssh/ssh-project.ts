@@ -33,7 +33,13 @@ import { removeAtomic, renameAtomic } from '../../core/fs-atomic'
 import { findExecutableSync, shellPathNow } from '../../core/exec-path'
 import { isSafeRemoteHome } from '../../core/remote-safety'
 import { SSH_RUN_NO_EXIT_STATUS, sshRunExitCode } from './ssh-run-exit'
-import { drainPendingRemoteKills, recordPendingRemoteKill, requestRemoteKill, type KillAnswer } from '../../core/pending-remote-kills'
+import {
+  drainPendingRemoteKills,
+  recordPendingRemoteKill,
+  requestAgeSeconds,
+  requestRemoteKill,
+  type KillAnswer
+} from '../../core/pending-remote-kills'
 import { mediaCachePruneList, remoteMediaCacheName } from '../../core/remote-ssh/media-cache'
 import { allowMediaPath } from '../media-protocol'
 import { remoteAccountConfigDir, isSupportedClaudeVersion } from '../../core/claude-accounts-core'
@@ -49,6 +55,8 @@ import {
   checkMasterArgs,
   masterRoundTripArgs,
   remoteTmuxKillArgs,
+  remoteTmuxKillOwedArgs,
+  remoteKillAnswer,
   sshSessionRefused,
   remoteTmuxKillEverySocketArgs,
   childArgs,
@@ -471,10 +479,10 @@ function scpBin(): string {
   return found ?? 'scp'
 }
 
-/** What a kill's ssh child came back with. tmux's own 0 (killed) and 1 ("can't find session") are the
- *  only proof; a refusal keeps its own name, so a respawn waiting on this kill holds back. */
+/** What a kill's ssh child came back with, read off its exit status in one place for both kill
+ *  lines (`remoteKillAnswer`). */
 const killAnswer = (r: { code: number; refused?: boolean }): KillAnswer =>
-  r.code === 0 || r.code === 1 ? true : r.refused ? 'refused' : false
+  remoteKillAnswer(r.code, r.refused === true)
 
 export class SshProjectManager {
   private conns = new Map<string, Conn>()
@@ -775,15 +783,24 @@ export class SshProjectManager {
    *
    * Keyed by HOST, not by project: several projects share one host's `$HOME` and one tmux server,
    * so whichever of them reconnects first can settle every session owed there. An entry is dropped
-   * only on tmux's own answer — exit 0 (killed) or exit 1 ("can't find session" / "no server
-   * running", i.e. already gone). Anything else is a failed READ, never evidence of absence, and
+   * only on an answer — tmux's own exit 0 (killed) or exit 1 ("can't find session" / "no server
+   * running", i.e. already gone), or the host's word that the session there was started after the
+   * request and was left running. Anything else is a failed READ, never evidence of absence, and
    * the debt stays for the next connect.
+   *
+   * **Every payment carries the request's age** (`remoteTmuxKillOwedArgs`): this kill is sent long
+   * after it was asked for, and meanwhile another computer may have started the same `nt-<id>`
+   * again, since an SSH project's file lives on the host. Only a session older than the request is
+   * ended.
    */
   private async settleOwedKills(projectId: string): Promise<void> {
     const c = this.conns.get(projectId)
     if (!c) return
-    await drainPendingRemoteKills(sshHostKey(c.conn), async (session) => {
-      return killAnswer(await this.r.run(remoteTmuxKillArgs(c.conn, c.controlPath, session)))
+    await drainPendingRemoteKills(sshHostKey(c.conn), async (session, owed) => {
+      // `owed` is always there for a drain. Without a date there is nothing safe to send.
+      const age = owed ? requestAgeSeconds(owed.since) : null
+      if (age === null) return false
+      return killAnswer(await this.r.run(remoteTmuxKillOwedArgs(c.conn, c.controlPath, session, age)))
     })
   }
 
