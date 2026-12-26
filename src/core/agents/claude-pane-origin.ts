@@ -126,7 +126,7 @@ export interface PaneOriginGate {
    * Should this event be delivered as the node's? Resolves in arrival order PER NODE, so an event
    * that waits for a tty read never overtakes or is overtaken by the node's next one.
    */
-  admit(nodeId: string, origin: ClaudeHookOrigin | undefined): Promise<boolean>
+  admit(nodeId: string, origin: ClaudeHookOrigin | undefined, agent?: string): Promise<boolean>
   setPaneTtyResolver(fn: ((nodeId: string) => Promise<string | null>) | undefined): void
   forgetNode(nodeId: string): void
 }
@@ -171,7 +171,7 @@ export function createPaneOriginGate(deps: PaneOriginGateDeps = {}): PaneOriginG
     return probe(nodeId)
   }
 
-  const decide = async (nodeId: string, origin: ClaudeHookOrigin | undefined): Promise<boolean> => {
+  const decide = async (nodeId: string, origin: ClaudeHookOrigin | undefined, agent: string): Promise<boolean> => {
     let verdict: ClaudeOriginVerdict
     if (!origin || origin.foreground !== true) verdict = classifyClaudeOrigin(origin, null)
     else {
@@ -179,12 +179,12 @@ export function createPaneOriginGate(deps: PaneOriginGateDeps = {}): PaneOriginG
       verdict = reported ? classifyClaudeOrigin(origin, await paneTty(nodeId, reported)) : 'unknown'
     }
     if (verdict !== 'foreign') return true
-    const key = `${nodeId}\u0000${origin?.pid ?? '?'}`
+    const key = `${nodeId}\u0000${agent}\u0000${origin?.pid ?? '?'}`
     if (!logged.has(key)) {
       if (logged.size > 1000) logged.clear()
       logged.add(key)
       log(
-        `[agent-hooks] ignoring claude hook events for node ${nodeId} from pid ${origin?.pid ?? '?'}: ` +
+        `[agent-hooks] ignoring ${agent} hook events for node ${nodeId} from pid ${origin?.pid ?? '?'}: ` +
           `${origin?.foreground ? `foreground on ${origin.tty}, not the node's pane` : 'not the foreground of a terminal'} ` +
           '(a process that inherited NODETERM_NODE_ID; issue #1112)'
       )
@@ -193,9 +193,9 @@ export function createPaneOriginGate(deps: PaneOriginGateDeps = {}): PaneOriginG
   }
 
   return {
-    admit(nodeId, origin) {
+    admit(nodeId, origin, agent = 'claude') {
       const prev = chains.get(nodeId) ?? Promise.resolve()
-      const next = prev.then(() => decide(nodeId, origin))
+      const next = prev.then(() => decide(nodeId, origin, agent))
       const tail = next.catch(() => true)
       chains.set(nodeId, tail)
       void tail.then(() => {

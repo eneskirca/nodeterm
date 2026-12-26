@@ -4082,6 +4082,42 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   foreground on that pty and reads as foreign; a node whose TUI attaches to a daemon-hosted session
   gets no hook events at all (they were never posted under its id). Mobile: N/A (the mirror simply
   stops receiving foreign events).
+- **An agent CLI started inside ANOTHER built-in agent's node does not speak for it** (issue
+  #1525; `core/agents/nested-agent-origin.ts`). The route decides the agent, so `/hook/codex` never
+  reached the claude gate above: a Claude node's claude ran `codex exec` (a Codex review), codex
+  inherited the pane's env, and its `codex.sh` posts turned the working Claude node into `done` with
+  codex's thread id until claude's next event (reproduced on v0.5.3; one field session stayed that
+  way for hours, cause unknown). The child also inherits the pane's
+  `NODETERM_AGENT_ID` — the one durable statement of the node's agent (`buildPtyEnv`,
+  `remoteHookEnvArgs`; tmux keeps it across app restarts, unlike any in-memory map) — and every
+  NON-claude managed script now posts it as `nodeterm_agent_id`. The hook server drops the event
+  before either listener when the route agent and that label are both BUILT-IN agents and differ.
+  Never judged: claude events (the pane-origin gate owns them, and Cursor legitimately runs
+  `claude.sh` in its own node), a `custom:<uuid>` label (a custom agent on the codex harness posts to
+  `/hook/codex`), and an absent or malformed label (older script, plain terminal, older pane) — fail
+  open. Under the shared app-server the thread-identity prelude re-exports the RECORD's agent, so a
+  rebound hook reports its real node's agent even when the daemon inherited a Claude pane's env.
+  claude's script is byte-identical. **Typed by hand is not nested**: when
+  the label names another built-in agent, the script also posts the tty and foreground flag of the
+  agent that ran the hook (first non-shell ancestor; codex starts hooks in a new session, so the
+  hook's own tty is empty), and one in the foreground of the node's pane is delivered through the
+  same pane-origin gate. MEASURED on codex-cli 0.163.0, Linux: typed in the pane = `+` on the pane
+  tty, under claude's Bash tool = tty `?`. Known residuals: where `ps` cannot answer (Git Bash,
+  BusyBox) or the hook is a shared daemon's child, a hand-typed agent still reads as nested; a
+  nested agent with the SAME label (`codex exec` in a Codex node that runs codex with its own env)
+  or inside a custom-agent or plain-terminal node is not caught; opencode's plugin posts
+  on its own and does not send the label. Desktop local + SSH and Server Edition share the script
+  and the hook server (no shell wiring); Mobile: N/A.
+  **The label must never be INHERITED** (`core/agents/pane-agent-env.ts`): the shared tmux server's
+  global env is the env of the client that started it, and the local client carries the hook env,
+  so a server a Claude node started handed `NODETERM_AGENT_ID=claude` — and the canvas-control grant
+  and the permission wait — to every later plain terminal (measured on tmux 3.7c,
+  `pane-agent-env.realtmux.test.ts`). A codex typed into that terminal was then dropped by the rule
+  above. Every session PtyManager creates, local tmux and SSH alike, now names all three on `-e`,
+  EMPTY when the node has none (`withClearedPaneAgentEnv`), the way `NODETERM_NODE_ID` has always
+  been named; `buildPtyEnv` also deletes the three from the app's own inherited env. `-e`, not
+  update-environment: it holds on a server an older build started, on the remote conf, and on the
+  host socket an SSH project shares with a nodeterm running on that host.
 - **Per-node hook identity** (`src/core/agents/node-auth-*.ts`, `node-token-*.ts`,
   `node-identity-policy.ts` — full write-up in **`docs/node-identity.md`**) — the shared bearer proves
   "a session on this machine", never *which* session, so every node also gets a capability derived

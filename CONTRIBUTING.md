@@ -381,6 +381,12 @@ anything else. Board-level fields survive every transform — `pullLinks` is one
   flag and tty, and only the pane's foreground claude speaks for the node. Do not add a listener
   that runs before that gate, and do not "fix" a stuck node by loosening it: missing facts already
   fail open. Both shells call `wireClaudePaneOrigin` (pinned by `hook-verified-parity.test.ts`).
+  The same holds across agents (#1525): a `codex exec` started by a Claude node's claude posts to
+  `/hook/codex` under the Claude node. Non-claude scripts send the pane's `NODETERM_AGENT_ID` as
+  `nodeterm_agent_id`, and `core/agents/nested-agent-origin.ts` drops an event whose route agent and
+  node agent are both built-in and differ, unless that agent is in the foreground of the node's own
+  pane (typed by hand). Custom-agent labels, claude events and a missing label
+  are never judged by it.
 
 - **Never call the user's machine a Mac in user-visible copy.** Use `thisMachine()` /
   `thisMachineCap()` / `machineNoun()` from `src/renderer/lib/machineName.ts` — "this Mac" on
