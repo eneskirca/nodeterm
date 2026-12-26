@@ -85,6 +85,10 @@ const OTHER_PROVIDERS: { id: string; fetch: () => Promise<ProviderUsage> }[] = [
   { id: 'opencode', fetch: async () => fetchOpencodeUsage(await readProviderCookie('opencode')) }
 ]
 
+/** The smallest `expiresAt` taken for Unix milliseconds: 2001-09-09. Any seconds timestamp of this
+ *  century is three orders of magnitude below it. */
+const MIN_EXPIRY_MS = 1e12
+
 /** Parse a credentials JSON blob; tokens may sit at top level or under `claudeAiOauth`. */
 export function parseCreds(raw: string): OAuthCreds {
   try {
@@ -95,8 +99,11 @@ export function parseCreds(raw: string): OAuthCreds {
       (typeof o.email === 'string' && o.email) ||
       (typeof o.emailAddress === 'string' && o.emailAddress) ||
       null
+    // Claude Code writes Unix MILLISECONDS. A number too small to be one (seconds, a lifetime) is
+    // not an expiry this code can judge: read as "not stated", so the token is sent as it always
+    // was instead of a healthy login being called expired for good.
     const expiresAt =
-      typeof o.expiresAt === 'number' && Number.isFinite(o.expiresAt) && o.expiresAt > 0
+      typeof o.expiresAt === 'number' && Number.isFinite(o.expiresAt) && o.expiresAt >= MIN_EXPIRY_MS
         ? o.expiresAt
         : null
     return { accessToken, expiresAt, email }

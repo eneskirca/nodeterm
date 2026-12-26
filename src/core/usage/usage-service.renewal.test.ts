@@ -100,6 +100,26 @@ describe('parseCreds expiry', () => {
     expect(at(EXPIRED)).toBe(EXPIRED)
     for (const bad of [undefined, null, 0, -1, 'soon']) expect(at(bad)).toBeNull()
   })
+
+  it('does not take seconds (or a lifetime) for a millisecond expiry', () => {
+    const at = (expiresAt: unknown): number | null =>
+      parseCreds(JSON.stringify({ claudeAiOauth: { accessToken: 't', expiresAt } })).expiresAt
+    for (const notMs of [Math.floor(VALID / 1000), 28_800, 999_999_999_999]) expect(at(notMs)).toBeNull()
+    expect(at(1e12)).toBe(1e12)
+  })
+})
+
+describe('a login whose stored expiry is not in milliseconds', () => {
+  // Read as milliseconds, a seconds timestamp is a date in January 1970: the login would be
+  // "expired" for ever, its token never sent, and every refresh would start the CLI for nothing.
+  it('keeps reporting usage, for the system account and a linked one, and starts no CLI', async () => {
+    login('', Math.floor(VALID / 1000))
+    login('a', Math.floor(VALID / 1000))
+    expect((await refresh()).status).toBe('ok')
+    expect((await refresh('a')).status).toBe('ok')
+    expect(renewLogin).not.toHaveBeenCalled()
+    expect(tokensSent()).toEqual(['Bearer old', 'Bearer old'])
+  })
 })
 
 describe('refresh on an expired managed login', () => {
