@@ -4396,12 +4396,15 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
     on an entry whose state is already unknown), so the store's in-place fast path must not take it:
     it replaces the entry (the row loses `restored` and re-sorts at once) without stamping
     `lastEventAt` (an unknown state is not an idle clock).
-  - **A remembered `done` may place a row, never act (#1523).** `lastSeen.known` is the last event's
-    state, or a `done` kept across stateless events (`nextLastSeen`; only `done` is carried, because
+  - **A remembered `done` is said on the row, never acted on (#1523).** `lastSeen.known` is the last
+    event's state, or a `done` kept across stateless events (`nextLastSeen`; only `done` is carried, because
     `waitingBeforeRestart` reads the same row field). A row with no live state and `known ?? state`
-    of `done` goes under Idle, labelled "Last known: Done"; its `statusKind` stays `unknown`.
-    `SessionEnd` clears it. It is a guess: a session that woke while the app was away reads Idle
-    until its next hook event, and nothing expires it, so no gate may read `known`.
+    of `done` stays under **Unknown** and shows "Last known: Done" as text on its meta line, in both
+    grouping modes (`showsLastKnownDone`; not on an unread row, whose check already says finished).
+    `SessionEnd` clears it. **Do not move the row to Idle:** the value is a guess that nothing
+    expires. A session that woke while the app was closed and stopped at an approval sends no hook
+    until someone answers, so Idle would hide it for as long as nobody looks. For the same reason
+    `sessionStatusGroup` takes no remembered state and no gate may read `known`.
   - **Eco never reads it** (so `idleKnown` and `planHibernation` are unchanged). Even a proven-idle
     prompt after boot would not be enough: the background-task stamp and the subagent cards Eco
     also needs are transient and cannot be rebuilt after a restart, and `/exit` kills both
