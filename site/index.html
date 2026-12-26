@@ -6,7 +6,7 @@
     <title>nodeterm — your terminals on an infinite canvas</title>
     <meta
       name="description"
-      content="A node-based terminal manager for macOS. Multiple real terminals as draggable nodes on a single pan/zoom canvas — built for scattered, ADHD-friendly workflows."
+      content="A node-based terminal manager for macOS and Linux. Multiple real terminals as draggable nodes on a single pan/zoom canvas — built for scattered, ADHD-friendly workflows."
     />
     <meta property="og:title" content="nodeterm" />
     <meta property="og:description" content="Your terminals on an infinite canvas." />
@@ -40,7 +40,7 @@
 
     <main>
       <section class="hero">
-        <span class="badge">macOS · Apple Silicon &amp; Intel · Windows soon · Free</span>
+        <span class="badge">macOS · Apple Silicon &amp; Intel · Linux x64 &amp; arm64 · Windows soon · Free</span>
         <h1>Your terminals on an<br /><span class="grad">infinite canvas.</span></h1>
         <p class="lede">
           Multiple real terminals as draggable nodes on a single pan/zoom canvas — a spatial
@@ -62,6 +62,14 @@
           ·
           <a id="dl-intel" href="https://github.com/eneskirca/nodeterm/releases">Intel</a>
           <span id="ver-meta">— free for personal use · macOS 12+</span>
+        </p>
+        <p class="cta-meta">
+          Linux AppImage:
+          <a id="dl-linux-x64" href="https://github.com/eneskirca/nodeterm/releases">x64</a>
+          ·
+          <a id="dl-linux-arm64" href="https://github.com/eneskirca/nodeterm/releases">arm64</a>
+          ·
+          <a href="https://github.com/eneskirca/nodeterm/releases">.deb and .rpm</a>
         </p>
         <p class="cta-meta">Windows support is on the way — the same terminals, canvas, and agents, coming soon.</p>
 
@@ -161,6 +169,22 @@
           /* keep GitHub Releases fallback */
         }
       })()
+      // One feed per Linux architecture. A link stays on GitHub Releases when its feed is missing.
+      for (const [feed, id] of [
+        ['latest-linux.yml', 'dl-linux-x64'],
+        ['latest-linux-arm64.yml', 'dl-linux-arm64']
+      ]) {
+        ;(async () => {
+          try {
+            const res = await fetch('updates/' + feed, { cache: 'no-cache' })
+            if (!res.ok) return
+            const file = ((await res.text()).match(/url:\s*(\S+\.AppImage)\b/) || [])[1]
+            if (file) document.getElementById(id).href = 'updates/' + file
+          } catch (_) {
+            /* keep GitHub Releases fallback */
+          }
+        })()
+      }
     </script>
   </body>
 </html>
