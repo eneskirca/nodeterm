@@ -51,6 +51,21 @@ describe('SettingsStore nested-default merge', () => {
     expect('glassTerminals' in store.get()).toBe(false)
   })
 
+  it.each([
+    [{ appTheme: 'dark' }, 'on', 'system'],
+    [{ appTheme: 'light' }, 'off', 'system'],
+    [{ appTheme: 'auto' }, 'system', 'system'],
+    [{ appTheme: 'liquid-glass', appDarkMode: 'off', reduceMotion: 'on' }, 'off', 'on'],
+    [{ appTheme: 'dark', appDarkMode: 'system', reduceMotion: 'off' }, 'system', 'off'],
+    [{ appDarkMode: 1, reduceMotion: true }, 'system', 'system']
+  ])('loads system preferences from %j', (saved, darkMode, reduceMotion) => {
+    writeFileSync(path.join(dir, 'settings.json'), JSON.stringify(saved), 'utf-8')
+    const store = new SettingsStore()
+    store.init()
+    expect(store.get().appDarkMode).toBe(darkMode)
+    expect(store.get().reduceMotion).toBe(reduceMotion)
+  })
+
   it('turns pty shadow clients ON for an existing settings.json that predates the flag', () => {
     writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ tmuxEnabled: true }), 'utf-8')
     const store = new SettingsStore()

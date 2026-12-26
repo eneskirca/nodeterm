@@ -1,32 +1,22 @@
-/** What the app chrome follows. `auto` takes it from the terminal colour theme. */
-export type AppThemePref = 'auto' | 'dark' | 'light' | 'liquid-glass'
+import { normalizeSystemPreference, resolveSystemPreference } from '@shared/system-preference'
 
-/** Is the Liquid Glass appearance on? It is a theme choice whose light/dark base follows the
- *  terminal theme, exactly like `auto`. */
+// Also read by theme-first-paint.js, before the app can load settings through the bridge.
+export const APP_COLOR_SCHEME_CACHE = 'nt:app-color-scheme'
+
+export function appColorScheme(preference: unknown): 'light' | 'dark' | 'light dark' {
+  const mode = normalizeSystemPreference(preference)
+  if (mode === 'system') return 'light dark'
+  return mode === 'on' ? 'dark' : 'light'
+}
+
 export function isLiquidGlass(pref: unknown): boolean {
   return pref === 'liquid-glass'
 }
 
-/** What actually gets rendered. */
 export type ResolvedAppTheme = 'dark' | 'light'
 
-/**
- * Resolve the app's appearance.
- *
- * `auto` follows the TERMINAL theme, which is the behaviour the light themes were asked for:
- * picking Solarized Light and being left with a black window around it reads as a half-finished
- * setting, because on a canvas the terminal IS most of the window. The explicit values exist
- * because the coupling isn't a law — a light terminal inside dark chrome is a legitimate taste,
- * and so is dark-on-light — so `auto` is a default, not the only option.
- *
- * Defaults to dark on anything unrecognised: `settings.json` is hand-editable, and dark is what
- * every existing install renders today.
- */
-export function resolveAppTheme(pref: AppThemePref, terminalThemeIsDark: boolean): ResolvedAppTheme {
-  if (pref === 'light') return 'light'
-  if (pref === 'dark') return 'dark'
-  if (pref !== 'auto' && pref !== 'liquid-glass') return 'dark'
-  return terminalThemeIsDark ? 'dark' : 'light'
+export function resolveAppTheme(preference: unknown, systemPrefersDark: boolean): ResolvedAppTheme {
+  return resolveSystemPreference(preference, systemPrefersDark) ? 'dark' : 'light'
 }
 
 /**

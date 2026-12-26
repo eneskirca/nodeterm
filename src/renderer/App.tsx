@@ -40,8 +40,10 @@ import {
 } from './lib/glassContrast'
 import { useGlassA11y } from './lib/useGlassA11y'
 import { GlassRefraction } from './components/GlassRefraction'
-import { isLiquidGlass } from './lib/appTheme'
+import { appColorScheme, isLiquidGlass } from './lib/appTheme'
 import { pulseBoardRunning } from './lib/boardRunningPulse'
+import { applyReducedMotion } from './lib/reducedMotion'
+import { useReducedMotion } from './lib/useReducedMotion'
 
 export default function App() {
   // Apply the terminal-rendering setting to the two GPU coordinators, live. 'auto' is
@@ -108,9 +110,19 @@ export default function App() {
   // chrome), and a theme switch never paints the old theme's fill. The setGlassChrome in the first
   // glass effect re-renders synchronously, still before paint.
   const appTheme = useAppTheme()
+  const darkMode = useSettings((s) => s.settings.appDarkMode)
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = appTheme
-  }, [appTheme])
+    const scheme = appColorScheme(darkMode)
+    document.documentElement.style.colorScheme = scheme
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')
+    if (meta) meta.content = scheme
+  }, [appTheme, darkMode])
+
+  const reducedMotion = useReducedMotion()
+  useLayoutEffect(() => {
+    applyReducedMotion(document.documentElement, reducedMotion)
+  }, [reducedMotion])
 
   // Settings → Appearance → Pulse RUNNING on board cards. Off ⇒ `data-nt-board-pulse='off'`, which
   // the `.kanban-badge--running` rule in styles.css keys off; absent leaves the pulse as before.
