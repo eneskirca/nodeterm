@@ -260,6 +260,89 @@ describe('http layer', () => {
   })
 })
 
+// A browser's form post says `Accept: text/html`; a script's does not. The same refusal has to
+// read as a page in the first and stay machine-readable in the second.
+describe('setup: a refused submit explains itself to a browser', () => {
+  const FORM = { 'content-type': 'application/x-www-form-urlencoded' }
+  const BROWSER = { ...FORM, accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' }
+  const postSetup = (headers: Record<string, string>, body: string): Promise<Response> =>
+    fetch(`${base}/auth/setup`, { method: 'POST', headers, body, redirect: 'manual' })
+
+  it('too short a password returns the setup form with the reason, and the token is still good', async () => {
+    const tok = auth.setupToken()
+    const res = await postSetup(BROWSER, `token=${tok}&password=`)
+    expect(res.status).toBe(403)
+    expect(res.headers.get('content-type')).toContain('text/html')
+    const html = await res.text()
+    expect(html).toContain('at least 8 characters')
+    // The form came back ready to resubmit: same action, same token.
+    expect(html).toContain('action="/auth/setup"')
+    expect(html).toContain(`name="token" value="${tok}"`)
+    expect(auth.isConfigured()).toBe(false)
+    const retry = await postSetup(BROWSER, `token=${tok}&password=hunter22-secret`)
+    expect(retry.status).toBe(303)
+    expect(auth.isConfigured()).toBe(true)
+  })
+
+  it('a stale token returns a page that points at the server console, and never the live token', async () => {
+    const live = auth.setupToken()
+    const res = await postSetup(BROWSER, `token=${'0'.repeat(32)}&password=hunter22-secret`)
+    expect(res.status).toBe(403)
+    expect(res.headers.get('content-type')).toContain('text/html')
+    const html = await res.text()
+    expect(html).toContain('server console')
+    expect(html).not.toContain(live)
+    // Nothing to resubmit: a form carrying a dead token could only fail again.
+    expect(html).not.toContain('<form')
+    expect(auth.isConfigured()).toBe(false)
+  })
+
+  it('a stale token wins over a short password: no form is offered for a token that cannot work', async () => {
+    auth.setupToken()
+    const html = await (await postSetup(BROWSER, `token=${'0'.repeat(32)}&password=`)).text()
+    expect(html).toContain('server console')
+    expect(html).not.toContain('<form')
+  })
+
+  it('an already configured server returns a page with a way to sign in', async () => {
+    await setupAndLogin()
+    const res = await postSetup(BROWSER, `token=whatever&password=hunter22-secret`)
+    expect(res.status).toBe(403)
+    expect(res.headers.get('content-type')).toContain('text/html')
+    expect(await res.text()).toContain('href="/login"')
+  })
+
+  it('a caller that did not ask for html keeps the JSON answers', async () => {
+    const tok = auth.setupToken()
+    const short = await postSetup(FORM, `token=${tok}&password=short`)
+    expect(short.status).toBe(403)
+    expect(await short.json()).toEqual({ error: 'invalid_setup' })
+    const stale = await postSetup(FORM, `token=${'0'.repeat(32)}&password=hunter22-secret`)
+    expect(stale.status).toBe(403)
+    expect(await stale.json()).toEqual({ error: 'invalid_setup' })
+    await setupAndLogin()
+    const again = await postSetup(FORM, `token=whatever&password=hunter22-secret`)
+    expect(again.status).toBe(403)
+    expect(await again.json()).toEqual({ error: 'already_configured' })
+  })
+
+  it('GET /setup on a configured server shows a readable page with a way to sign in', async () => {
+    await setupAndLogin()
+    const res = await fetch(`${base}/setup`, { headers: { accept: 'text/html' } })
+    expect(res.status).toBe(403)
+    const html = await res.text()
+    expect(html).toContain('href="/login"')
+    // The old body was white text on the browser's default white page: nothing to read.
+    expect(html).toContain('background:#0b0d10')
+  })
+
+  it('the setup form refuses an empty password before it is sent', async () => {
+    const tok = auth.setupToken()
+    const html = await (await fetch(`${base}/setup?token=${tok}`)).text()
+    expect(html).toMatch(/<input[^>]*name="password"[^>]*\srequired[\s>]/)
+  })
+})
+
 describe('http layer with proxy header trust', () => {
   const HDR = 'Cf-Access-Authenticated-User-Email'
   const SECRET = 'q'.repeat(48)
