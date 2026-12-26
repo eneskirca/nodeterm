@@ -11275,7 +11275,7 @@ bundle itself (`/Applications/nodeterm.app`) carries `nodeterm`. `scripts/uninst
 under `…/nodeterm` and never found the desktop's data; `scripts/uninstall.test.ts` now ties its
 `APP_NAME` to package.json `name`.
 
-**Linux ships AppImage + deb + rpm**, all unsigned, all built by `release-linux` on a plain
+**Linux ships AppImage + deb + rpm + pacman**, all unsigned, all built by `release-linux` on a plain
 `ubuntu-latest` runner (`npm run dist:linux` locally). Three things about it are easy to get wrong:
 
 - **The packages are named `node-terminal`, the AppImage is named `nodeterm`.** electron-builder's
@@ -11293,6 +11293,16 @@ under `…/nodeterm` and never found the desktop's data; `scripts/uninstall.test
   electron-builder emits (gtk3, libnotify, nss, libXScrnSaver, `(libXtst or libXtst6)`, xdg-utils,
   at-spi2-core, `(libuuid or libuuid1)`) resolves on Fedora 44 with nothing extra pulled in;
   verified by installing the built rpm, which also proved rpm 6.0.2 accepts fpm's spec.
+- **The pacman target shells out to the system `bsdtar`, and its default dependency list is
+  wrong for Arch.** fpm writes the package's `.MTREE` with `bsdtar`, so `release-linux` installs
+  `libarchive-tools`; without it the target dies in fpm with exit code 127. electron-builder's
+  default `depends` for pacman names `http-parser` and `libappindicator-gtk3`, which the Arch
+  repositories do not have, so pacman refuses to install the package. `build.pacman.depends`
+  replaces the list (guarded by `src/main/package-linux-targets.test.ts`). The files are
+  `node-terminal-<version>.pacman` (x64, the pattern has no arch) and
+  `node-terminal-<version>-aarch64.pacman`. It is a manual-update package, like deb and rpm.
+  Measured on Arch Linux ARM (aarch64): the package built in a Debian 12 container installs with
+  `pacman -U`, starts, and loads node-pty and smart-whisper. The x64 file is not yet measured.
 - **Auto-update is already correct for rpm and needs no work**: `isManualUpdatePlatform`
   (src/shared/update-platform.ts) keys off the absence of `APPIMAGE` in the environment, so a deb
   and an rpm install both land on the manual-download card rather than downloading an AppImage
@@ -11301,7 +11311,7 @@ under `…/nodeterm` and never found the desktop's data; `scripts/uninstall.test
   writes the update feed from the first target it can publish, so the entry at the head of that
   array is what `latest-linux.yml` points at — and the AppImage is the only Linux artifact
   electron-updater can actually install in place. `deb` has sat behind it for a long time without
-  disturbing the feed, and `rpm` is appended behind both for the same reason. package.json is JSON
+  disturbing the feed, and `rpm` and `pacman` are appended behind both for the same reason. package.json is JSON
   and cannot carry the comment, so it is written here: **do not alphabetize or otherwise re-sort
   that array.**
 

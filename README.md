@@ -211,7 +211,8 @@ detects your platform. Everything is also listed at
   `nodeterm` already resolves to the official cask.
 - **Linux (x64)** — self-updating **AppImage**, a `.deb` for Debian/Ubuntu
   (`sudo apt install ./node-terminal_*.deb`), or an `.rpm` for Fedora/RHEL
-  (`sudo dnf install ./node-terminal-*.rpm`). Updates are manual for both packages: the app
+  (`sudo dnf install ./node-terminal-*.rpm`), or a pacman package for Arch Linux
+  (`sudo pacman -U ./node-terminal-*.pacman`). Updates are manual for the packages: the app
   tells you when a new version is out and links the download. The AppImage needs FUSE 2,
   which Fedora does not install by default: `sudo dnf install fuse-libs` if it exits with
   a `libfuse.so.2` error.
@@ -295,7 +296,9 @@ install: smart-whisper's bundled whisper.cpp uses GNU-only CPU-affinity calls wi
 them, and GCC 14 turned that from a warning into an error, so a plain `npm install` fails while
 building it. Packaging additionally wants `rpm-build` (for the `.rpm` target) and
 `libxcrypt-compat` (electron-builder's bundled `fpm` runs a Ruby that still links
-`libcrypt.so.1`, without which both `.deb` and `.rpm` fail):
+`libcrypt.so.1`, without which both `.deb` and `.rpm` fail). The pacman target needs `bsdtar`
+(`libarchive-tools` on Debian and Ubuntu; Fedora and Arch have it), and on Arch the same
+`libcrypt.so.1` comes from `libxcrypt-compat`:
 
 ```bash
 sudo dnf install -y rpm-build libxcrypt-compat

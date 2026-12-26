@@ -69,24 +69,10 @@
     ],
     "linux": {
       "target": [
-        {
-          "target": "AppImage",
-          "arch": [
-            "x64"
-          ]
-        },
-        {
-          "target": "deb",
-          "arch": [
-            "x64"
-          ]
-        },
-        {
-          "target": "rpm",
-          "arch": [
-            "x64"
-          ]
-        }
+        "AppImage",
+        "deb",
+        "rpm",
+        "pacman"
       ],
       "category": "Development",
       "icon": "build/icons",
@@ -96,6 +82,20 @@
         }
       },
       "maintainer": "enes <eneskirca@gmail.com>"
+    },
+    "pacman": {
+      "depends": [
+        "alsa-lib",
+        "at-spi2-core",
+        "gtk3",
+        "libnotify",
+        "libsecret",
+        "libxss",
+        "libxtst",
+        "nss",
+        "util-linux-libs",
+        "xdg-utils"
+      ]
     },
     "mac": {
       "category": "public.app-category.developer-tools",
