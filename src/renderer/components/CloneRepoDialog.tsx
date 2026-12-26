@@ -52,7 +52,9 @@ export function CloneRepoDialog({ open, onClose, onCloned }: CloneRepoDialogProp
     urlRef.current?.focus()
     const remembered = localStorage.getItem(PARENT_KEY)
     if (remembered) setParent(remembered)
-    else void api.git.cloneDefaultParent().then((p) => setParent((cur) => cur || p))
+    // A core may refuse to suggest one (a relay host sharing a project with no folder of its own):
+    // the field then just starts empty.
+    else void api.git.cloneDefaultParent().then((p) => setParent((cur) => cur || p), () => {})
   }, [open])
 
   // Progress stream — subscribed only while the dialog is open.
