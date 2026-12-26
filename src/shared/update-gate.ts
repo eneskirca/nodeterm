@@ -76,6 +76,9 @@ export interface UpdateGate {
   /** A user-initiated check: the staged version to echo as `update-downloaded`, if any. Without
    *  the echo a user who dismissed the ready card and asks again would be left on "Checking…". */
   onManualCheck(): { echoDownloaded: string | null }
+  /** How the next update will be delivered changed (automatic install switched off or on): the
+   *  version already announced is news again, because the remedy it was announced with is not. */
+  reannounce(): void
   stagedVersion(): string | null
 }
 
@@ -105,6 +108,9 @@ export function createUpdateGate(): UpdateGate {
     },
     onManualCheck() {
       return { echoDownloaded: staged }
+    },
+    reannounce() {
+      lastAvailable = null
     },
     stagedVersion: () => staged
   }

@@ -160,6 +160,7 @@ import { normalizeSessionBackend } from '../shared/session-backend'
 import { releasePty, type ReleasablePty } from './pty-release'
 import { terminateWindowsProcessTree } from '../session-host/windows-process-tree'
 import { NESTED_AGENT_ENV_STRIP } from './nested-agent-env'
+import { PANE_AGENT_SCOPED_ENV, withClearedPaneAgentEnv } from './agents/pane-agent-env'
 import { effectiveSize, type PtySize } from './pty-size'
 import { DaReplyGate, DA_REPLY_TTL_OTHER_MS, DA_REPLY_TTL_TMUX_MS } from './da-reply-gate'
 import { PasteModeTracker } from './paste-mode-tracker'
@@ -4592,6 +4593,10 @@ export class PtyManager {
     // transcript saving OFF in every pane, which costs the ⌘M view, the context meter, the
     // find-bar index and `--resume`).
     for (const k of NESTED_AGENT_ENV_STRIP) delete env[k]
+    // And the pane-agent vars of the pane the APP was started from (this repo is developed inside
+    // nodeterm): a node's label, grant and wait come from its own hook env below, or not at all
+    // (agents/pane-agent-env.ts — a plain pane inheriting `claude` lost its hooks to #1525's gate).
+    for (const k of PANE_AGENT_SCOPED_ENV) delete env[k]
 
     // A GUI app launched from Finder/Dock inherits only a minimal PATH, so spawned terminals
     // couldn't find tools in /usr/local/bin, Homebrew, ~/.local/bin, nvm, bun, etc. (the classic
@@ -4903,8 +4908,10 @@ export class PtyManager {
       // NODETERM_NODE_ID = persistKey, and Canvas.tsx onAgentStatus keys agentStatus.byId /
       // selection off that raw id with no `nt-` stripping. Passing the session name here would
       // emit events under `nt-<id>` that match no node → no badge/notification/session/loop.
+      // Cleared like the local leg (agents/pane-agent-env.ts): the host's tmux socket is shared
+      // with a nodeterm running ON the host, whose clients seed its global env.
       const hookExtraEnv = options.sshRemote.hookEndpointPath
-        ? [
+        ? withClearedPaneAgentEnv([
             ...remoteHookEnvArgs(
               options.sshRemote.hookEndpointPath,
               options.persistKey,
@@ -4917,7 +4924,7 @@ export class PtyManager {
             // the request/answer files live on the REMOTE host; the desktop answers over the
             // ControlMaster. Only when the hook endpoint is set (else no POST → nothing learns the id).
             ...(permWaitSecs > 0 ? ['-e', `NODETERM_PERM_WAIT_SECS=${permWaitSecs}`] : [])
-          ]
+          ])
         : []
       // Managed REMOTE Claude account (Task 12): inject CLAUDE_CONFIG_DIR into the remote tmux
       // session via `-e`, pointing at the account's config dir on the remote host. The path must be
@@ -5068,7 +5075,12 @@ export class PtyManager {
       } else {
       // The hook-server env (port/token/node id/agent id) is passed explicitly via `-e`
       // (one `-e KEY=VALUE` per key) since the shared tmux server can't rely on inherited env.
-      const hookEnvArgs = Object.entries(hookEnv).flatMap(([k, v]) => ['-e', `${k}=${v}`])
+      // Plus an EMPTY `-e` for each pane-agent var this node has none of: the server's global env
+      // (seeded by whichever client started it) would otherwise fill them in, and a plain terminal
+      // on a server a Claude node started read as a Claude node (agents/pane-agent-env.ts).
+      const hookEnvArgs = withClearedPaneAgentEnv(
+        Object.entries(hookEnv).flatMap(([k, v]) => ['-e', `${k}=${v}`])
+      )
       // Set the session PATH explicitly too: the tmux server is shared and long-lived (it outlives
       // the app), so a session created after an app update must NOT inherit a stale minimal PATH
       // baked into the server env at first launch — `-e` overrides it per new session at creation.

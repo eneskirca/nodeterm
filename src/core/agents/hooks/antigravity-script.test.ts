@@ -191,6 +191,11 @@ describe('the managed script for antigravity', () => {
     // RECOMPUTED again for #1150/#1175 on top of that: the shared codex prelude changed, so every
     // IDENTITY-ROOT variant (the second hash of each pair) moved — codex's most, since it reads its
     // payload first. The no-root (remote) variants did not.
+    //
+    // RECOMPUTED for #1525: every NON-claude script now posts the pane's own agent
+    // (`nodeterm_agent_id`) and, when that is another built-in agent, the terminal the agent that
+    // ran the hook is in the foreground of (`agentOriginSh`, nested-agent-origin.ts). claude's pair
+    // did not move.
     const expected: Record<string, [string, string]> = {
       // claude changed DELIBERATELY (issues #1112/#1153): it now reports which process ran the
       // hook (`$CLAUDE_PID`, foreground, tty — claude-pane-origin.ts). Recomputed from this
@@ -200,24 +205,24 @@ describe('the managed script for antigravity', () => {
         '84a8fc82dede3cf252138376b209e6469a22bfdc9b72f953eb35cb94ccd4fbe3'
       ],
       codex: [
-        '592fe88ee069db002c9f5c385a2e0465f9659bade3f0bd18c86b5b51f7644e59',
-        '0399f289c489544c377f90b747437621e6f7b8fe813bb2c46a364975bc8c6bbe'
+        'e8f4fb69ccd496ae37423771462af69fd2cf82dd75dce53433b6a39a08fe091b',
+        'e41b8323301d99a6eef0ba87f0da959e3a46ad4c820ae07e748bf57147aabe0c'
       ],
       gemini: [
-        'c3fb01424ff2a78012ffd6e87200430badfe60b05f603731bf205ee3b791f988',
-        '9e984e142b62c2a5d158f3ecefbd77fc5e775f20522bfe2b3e52807df781dd7a'
+        '7ad97802cde41d0ac5da2f202ef7f19e859cee708feea7ba69f971dd146d3e80',
+        '81a0f9cbc12d44f35817bcaea6be79a6c0ba3115e625d64f079abf83a9752dd5'
       ],
       opencode: [
-        '910dc7bc71c9af9043f05509d72584c633a790c0dee66d621baeee1db671845f',
-        '19ba31a1dfaa981678e87bcc92417a473c3a98720fb86287e9ca285f01e96500'
+        'cdbd729a9d167b15f7daa412f564a06023f17a7553d5dc0a18e7df2690f4f552',
+        '203b599a07c8c874863147ceb045343c6ebadc142586ca67da4a21c0179ae98b'
       ],
       grok: [
-        'fe9636e0e6e961109a3d96079a5f10d0304d77e751a6d1de57aa2810b2075b6c',
-        'd2e66a9386d62eb56c5d520fd695545b447c0facc77bb0948bfb2a0e4240be56'
+        'ace1cb51240ec8d321052a906fa9a0ccfbde17ff5df0450c84352d81ba29c53e',
+        'c74db795fa2a1c22a2b2882807ce0f0ee306762ccca0c008614c7d9027368330'
       ],
       copilot: [
-        '8907ee6ac3274cc92f3aa44f55119cc3d42b5a2446fcbd4a847fe42064c1f015',
-        '101b2d44c3fb11126cb8d487a425951b63f8f0c1262ed1aa2d6241bce060ec55'
+        '70e9bb20f03ec2259b76d5423f88bdf2f4b7588b39f4018d360f07ffd8eff701',
+        '6d1c2671b3c607d4705bc363514fab7275f3d247935c75b352e0e6edcec55584'
       ]
     }
     const sha = (s: string): string => createHash('sha256').update(s).digest('hex')
