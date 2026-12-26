@@ -90,8 +90,8 @@ export interface AgentNodeStatus {
    *    with no hook event in this run, deliberately — see `hibernation-policy.ts` ("A restored clock
    *    is not an idle proof").
    * Its readers are the sessions sidebar's order and age label (`sessionList.ts`), which use it only
-   * while `lastEventAt` is unset, the sidebar's status SECTION for a row with no live state (last
-   * known `done` → Idle, labelled "Last known: Done"; display only, issue #1523 — it reads the
+   * while `lastEventAt` is unset, the sidebar's "Last known: Done" hint on a row with no live state
+   * (the row stays under Unknown; display only, issue #1523 — it reads the
    * separate `lastSeen.known`, see `LastSeen`), and the bulk-pause gate above, which reads
    * `lastSeen.state` only. `lastSeen.restored` (set on load, never written) is what says the
    * clock is from BEFORE the restart; any hook event in this run replaces the object without it.
@@ -442,8 +442,8 @@ export interface LastSeen {
   /** DISPLAY ONLY (issue #1523): the state the last event asserted, or a `done` remembered across
    *  the stateless events since. A stateless event moves `at` and clears `state` but keeps a `done`
    *  here (`nextLastSeen`), and only a `done`; an explicit SessionEnd clears it
-   *  (`setSessionEnded`), since a shell owns that pane now. Read by the sessions sidebar's section,
-   *  label and tooltip only, as `known ?? state` (a clock saved before this field has only
+   *  (`setSessionEnded`), since a shell owns that pane now. Read by the sessions sidebar's
+   *  label, hint and tooltip only, as `known ?? state` (a clock saved before this field has only
    *  `state`). Never read by a gate. Persisted only when it differs from `state`. */
   known?: AgentState
   /** TRANSIENT, set on load only: this clock came off disk, from before the app restarted. Never

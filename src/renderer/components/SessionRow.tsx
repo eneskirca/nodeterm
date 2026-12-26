@@ -4,7 +4,7 @@ import { IconBellFilled, IconCircleCheck, IconClose } from './icons'
 import { NodeIconView } from './NodeIcon'
 import { ProjectGlyph } from './ProjectGlyph'
 import type { SessionRowVM } from '../lib/sessionList'
-import { sessionStateAgeTitle } from '../lib/sessionList'
+import { LAST_KNOWN_DONE_LABEL, sessionStateAgeTitle, showsLastKnownDone } from '../lib/sessionList'
 import { useContextWindow } from '../state/contextWindow'
 import { useSessionNaming } from '../state/sessionNaming'
 import { useSettings } from '../state/settings'
@@ -50,6 +50,10 @@ export function SessionRow({
   // The sidebar is one more view of the same nodes, so it gets the canvas header's account chip
   // under the same visibility rule — two rows on two Claude logins are otherwise indistinguishable.
   const accountChip = useAccountChip(row.accountId, row.account, undefined, row.sshHostKey)
+
+  // No live state, last known done (issue #1523): said in words on the meta line, in both grouping
+  // modes, because the dot's tooltip alone cannot be scanned.
+  const lastKnownDone = showsLastKnownDone(row)
 
   const commit = (): void => {
     const t = draft.trim()
@@ -196,11 +200,12 @@ export function SessionRow({
             </button>
           </span>
         </div>
-        {(row.projectName || row.cwd || row.sshHost || stateAgeLabel) && (
-          <div className="ss-meta">
+        {(row.projectName || row.cwd || row.sshHost || stateAgeLabel || lastKnownDone) && (
+          <div className={`ss-meta${lastKnownDone ? ' ss-meta--last-known' : ''}`}>
             {row.projectName && <span className="ss-meta__project">{row.projectName}</span>}
             {row.sshHost && <span className="ss-meta__ssh">⇅ {row.sshHost}</span>}
             {row.cwd && <span className="ss-meta__cwd">{dirName(row.cwd)}</span>}
+            {lastKnownDone && <span className="ss-meta__last-known">{LAST_KNOWN_DONE_LABEL}</span>}
             {stateAgeLabel && (
               <span
                 className={`ss-meta__state-age${row.statusClock === 'restored' ? ' ss-meta__state-age--restored' : ''}`}

@@ -50,9 +50,20 @@ export const STATE_LABEL: Record<StatusKind, string> = {
   unknown: 'Unknown'
 }
 
-/** The label of a row with no live state whose last known state is `done` (issue #1523): it sits
- *  in Idle, and says the Done is remembered, not reported. */
+/** The label of a row with no live state whose last known state is `done` (issue #1523): it stays
+ *  in Unknown, and says the Done is remembered, not reported. */
 export const LAST_KNOWN_DONE_LABEL = `Last known: ${STATE_LABEL.done}`
+
+/**
+ * Whether the row SHOWS that label as text, not only on hover (`SessionRow`). An unread row does
+ * not: its check already says the turn finished. A row lifted to Running by its subagents carries
+ * no `lastSeenState`, so it does not either.
+ */
+export function showsLastKnownDone(
+  row: Pick<SessionRowVM, 'statusKind' | 'lastSeenState' | 'unread'>
+): boolean {
+  return row.statusKind === 'unknown' && row.lastSeenState === 'done' && !row.unread
+}
 
 /**
  * The status-MODE section a row falls in. Distinct from `StatusKind` (which drives the project-mode
@@ -83,22 +94,16 @@ const STATUS_GROUP_LABEL: Record<StatusGroup, string> = {
  * finished turn already seen) → `unknown` (no hook signal). So a finished-and-unread session lands
  * in Unread, a working one stays in Running even if flagged, and a read-done one is Idle.
  *
- * `lastKnown` (issue #1523): the last state a hook event asserted, for a row with NO live state
- * (`SessionRowVM.lastSeenState`). After a quit and reopen nothing has reported yet, so every row is
- * `unknown`; one whose last known state is `done` was idle at its prompt and goes in Idle. Any other
- * last-known state (working / waiting / blocked) may still be running or waiting, so it stays
- * Unknown. Display only: the row's `statusKind` stays `unknown`, and nothing else reads this.
+ * A remembered state never picks the section (issue #1523). After a quit and reopen nothing has
+ * reported yet, so every read row is Unknown, one last known `done` included: it may have started a
+ * turn or stopped at an approval while the app was closed, and Idle would hide that until someone
+ * answered it. The row says "Last known: Done" instead (`showsLastKnownDone`).
  */
-export function sessionStatusGroup(
-  kind: StatusKind,
-  unread: boolean,
-  lastKnown?: AgentState
-): StatusGroup {
+export function sessionStatusGroup(kind: StatusKind, unread: boolean): StatusGroup {
   if (kind === 'attention') return 'attention'
   if (kind === 'working') return 'working'
   if (unread) return 'unread'
   if (kind === 'done') return 'idle'
-  if (kind === 'unknown' && lastKnown === 'done') return 'idle'
   return 'unknown'
 }
 
@@ -332,8 +337,9 @@ export interface SessionRowVM {
   /** Which clock `statusUpdatedAt` is (see `StatusClockKind`); absent when there is none. */
   statusClock?: StatusClockKind
   /** For a row with NO live state: the last state a hook event asserted (`lastSeen.known ??
-   *  lastSeen.state`, restored or from this run). Display only — never the row's live state; it picks the status-mode section
-   *  (`sessionStatusGroup`) and the label/tooltip wording. Absent for a session whose CLI announced
+   *  lastSeen.state`, restored or from this run). Display only — never the row's live state nor its
+   *  status-mode section; it picks the label, the visible hint (`showsLastKnownDone`) and the
+   *  tooltip wording. Absent for a session whose CLI announced
    *  its exit (`sessionEnded`): a shell owns that pane now. */
   lastSeenState?: AgentState
   unread: boolean
@@ -709,7 +715,7 @@ export function buildStatusList(
   // tie-breaker.
   const byStatus = new Map<StatusGroup, { row: SessionRowVM; pidx: number }[]>()
   for (const { row, pidx } of tagged) {
-    const group = sessionStatusGroup(row.statusKind, row.unread, row.lastSeenState)
+    const group = sessionStatusGroup(row.statusKind, row.unread)
     const list = byStatus.get(group)
     if (list) list.push({ row, pidx })
     else byStatus.set(group, [{ row, pidx }])

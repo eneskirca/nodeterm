@@ -249,7 +249,7 @@ describe('the last KNOWN state is kept for the sidebar only (issue #1523)', () =
     expect(useAgentStatus.getState().byId.r.lastSeen).toMatchObject({ state: 'working', known: 'working' })
   })
 
-  it('a SessionStart survives a reload: the row is still Idle afterwards', async () => {
+  it('a SessionStart survives a reload: the row still says it was last known done, under Unknown', async () => {
     vi.useFakeTimers()
     const now = Date.now()
     const storage = seeded({ r: { agentId: 'claude' } }, { r: { at: now - 5 * HOUR, state: 'done' } })
@@ -268,10 +268,12 @@ describe('the last KNOWN state is kept for the sidebar only (issue #1523)', () =
       nodes: [{ id: 'r', kind: 'terminal' as const, title: 'r', color: '#fff', agentId: 'claude' as const }]
     }
     const sections = buildStatusList([project], null, 'p', lookupFromMap(run2.useAgentStatus.getState().byId), '')
-    expect(sections.find((g) => g.kind === 'idle')!.rows.map((r) => r.id)).toEqual(['r'])
+    const unknown = sections.find((g) => g.kind === 'unknown')!
+    expect(unknown.rows.map((r) => r.id)).toEqual(['r'])
+    expect(unknown.rows[0].stateLabel).toBe('Last known: Done')
   })
 
-  it('an explicit SessionEnd clears the hint persistently: after a reload the row is NOT Idle', async () => {
+  it('an explicit SessionEnd clears the hint persistently: after a reload the row says nothing', async () => {
     vi.useFakeTimers()
     const storage = memStorage()
     const run1 = await boot(storage)
@@ -291,7 +293,6 @@ describe('the last KNOWN state is kept for the sidebar only (issue #1523)', () =
       nodes: [{ id: 'e', kind: 'terminal' as const, title: 'e', color: '#fff', agentId: 'claude' as const }]
     }
     const rows = buildStatusList([project], null, 'p', lookupFromMap(run2.useAgentStatus.getState().byId), '')
-    expect(rows.find((g) => g.kind === 'idle')!.rows).toEqual([])
     const row = rows.find((g) => g.kind === 'unknown')!.rows[0]
     expect(row.id).toBe('e')
     expect(row.stateLabel).toBe('Unknown')
@@ -304,7 +305,7 @@ describe('the last KNOWN state is kept for the sidebar only (issue #1523)', () =
     const { applyAgentEvent } = await import('./applyAgentEvent')
     const send = (sessionPhase: 'start' | 'end'): void =>
       void applyAgentEvent(run.useAgentStatus, null, { nodeId: 'r', agentId: 'claude', kind: 'session', sessionPhase }, { observationRemote: false })
-    const kind = (): string | undefined =>
+    const label = (): string | undefined =>
       buildStatusList(
         [
           {
@@ -318,15 +319,15 @@ describe('the last KNOWN state is kept for the sidebar only (issue #1523)', () =
         'p',
         lookupFromMap(run.useAgentStatus.getState().byId),
         ''
-      ).find((g) => g.rows.length > 0)?.kind
-    expect(kind()).toBe('idle')
+      ).find((g) => g.kind === 'unknown')?.rows[0]?.stateLabel
+    expect(label()).toBe('Last known: Done')
     send('start')
-    expect(kind()).toBe('idle')
+    expect(label()).toBe('Last known: Done')
     send('end')
-    expect(kind()).toBe('unknown')
+    expect(label()).toBe('Unknown')
     // `/clear`: the next start has nothing left to remember.
     send('start')
-    expect(kind()).toBe('unknown')
+    expect(label()).toBe('Unknown')
   })
 
   it('the tooltip of a clock from this run names the last-known state too', async () => {
@@ -506,11 +507,11 @@ describe('sidebar ordering and age label', () => {
     }
     const groups = buildStatusList([project], null, 'p', lookupFromMap(useAgentStatus.getState().byId), '')
     const unknown = groups.find((g) => g.kind === 'unknown')!
-    expect(unknown.rows.map((r) => r.id)).toEqual(['recent', 'noClock'])
-    // Last known done → Idle, still with its restored clock and no live state (issue #1523).
-    const idleOld = groups.find((g) => g.kind === 'idle')!.rows.find((r) => r.id === 'old')!
-    expect(idleOld.statusKind).toBe('unknown')
-    expect(idleOld.statusClock).toBe('restored')
+    expect(unknown.rows.map((r) => r.id)).toEqual(['recent', 'old', 'noClock'])
+    // Last known done stays here too, in clock order, with no live state (issue #1523).
+    const old = unknown.rows[1]
+    expect(old.statusKind).toBe('unknown')
+    expect(old.statusClock).toBe('restored')
     expect(groups.flatMap((g) => g.rows).some((r) => r.id === 'ghost')).toBe(false)
     const recent = unknown.rows[0]
     expect(recent.statusClock).toBe('restored')

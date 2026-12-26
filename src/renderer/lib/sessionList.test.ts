@@ -8,6 +8,7 @@ import {
   pruneCollapsedItems,
   sessionStatusKind,
   sessionStatusGroup,
+  showsLastKnownDone,
   sessionStateAgeLabel,
   projectIdAtIndex,
   isGroupCollapsed,
@@ -98,18 +99,6 @@ describe('sessionStatusGroup — the status-mode section, unread-aware', () => {
     expect(sessionStatusGroup('done', false)).toBe('idle')
     expect(sessionStatusGroup('unknown', false)).toBe('unknown')
   })
-  it('a no-state session last known done is Idle (issue #1523); any other last-known state stays Unknown', () => {
-    expect(sessionStatusGroup('unknown', false, 'done')).toBe('idle')
-    expect(sessionStatusGroup('unknown', false, 'working')).toBe('unknown')
-    expect(sessionStatusGroup('unknown', false, 'waiting')).toBe('unknown')
-    expect(sessionStatusGroup('unknown', false, 'blocked')).toBe('unknown')
-    expect(sessionStatusGroup('unknown', false, undefined)).toBe('unknown')
-  })
-  it('the last-known state never outranks a live signal or the unread mark', () => {
-    expect(sessionStatusGroup('unknown', true, 'done')).toBe('unread')
-    expect(sessionStatusGroup('working', false, 'done')).toBe('working')
-    expect(sessionStatusGroup('attention', false, 'done')).toBe('attention')
-  })
 })
 
 describe('a session with no live state, last known done (issue #1523)', () => {
@@ -139,11 +128,18 @@ describe('a session with no live state, last known done (issue #1523)', () => {
   const ids = (sections: ReturnType<typeof buildStatusList>, kind: string): string[] =>
     (sections.find((s) => s.kind === kind)?.rows.map((r) => r.id) ?? []).sort()
 
-  it('goes in Idle; working / waiting / blocked / no last-known state stay in Unknown', () => {
+  it('stays in Unknown whatever the last known state is; only a live done is Idle', () => {
     const sections = buildStatusList(proj, null, 'p1', lookupFromMap(status), '')
-    expect(ids(sections, 'idle')).toEqual(['liveDone', 'lkDone', 'seenDone'])
-    expect(ids(sections, 'unknown')).toEqual(['endedDone', 'lkBlocked', 'lkNone', 'lkWaiting', 'lkWorking', 'noClock'])
+    expect(ids(sections, 'idle')).toEqual(['liveDone'])
+    expect(ids(sections, 'unknown')).toEqual([
+      'endedDone', 'lkBlocked', 'lkDone', 'lkNone', 'lkWaiting', 'lkWorking', 'noClock', 'seenDone'
+    ])
     expect(ids(sections, 'unread')).toEqual(['unreadDone'])
+  })
+
+  it('shows the hint on exactly the read rows last known done', () => {
+    const rows = buildStatusList(proj, null, 'p1', lookupFromMap(status), '').flatMap((s) => s.rows)
+    expect(rows.filter(showsLastKnownDone).map((r) => r.id).sort()).toEqual(['lkDone', 'seenDone'])
   })
 
   it('stays display-only: the row is still unknown, and says its Done is a last-known value', () => {

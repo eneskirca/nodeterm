@@ -83,6 +83,27 @@ describe('sessions-sidebar row: the name outranks the chips', () => {
 })
 
 /**
+ * "Last known: Done" (issue #1523) shares the 300px sidebar's second line with the project, host,
+ * folder and age. The hint and the age keep their width; what comes before them is cut.
+ */
+describe('sessions-sidebar row: the last-known hint fits on the meta line', () => {
+  it('never wraps or shrinks, and reads as remembered: italic, no colour of its own', () => {
+    const r = rule('.ss-meta__last-known')
+    expect(r).toContain('white-space: nowrap')
+    expect(r).toContain('flex: 0 0 auto')
+    expect(r).toContain('font-style: italic')
+    expect(r).not.toMatch(/color|background/)
+  })
+
+  it('lets the ssh host ellipsize on a hinted row, or a long one pushes the age out of the sidebar', () => {
+    const r = rule('.ss-meta--last-known .ss-meta__ssh')
+    expect(r).toContain('flex: 0 1 auto')
+    expect(r).toContain('min-width: 0')
+    expect(r).toContain('text-overflow: ellipsis')
+  })
+})
+
+/**
  * A project name is free text and can be anything a user pastes into a rename field — a 2,798-
  * character prompt copied out of a terminal, in the case that prompted this. MEASURED in Electron
  * against these rules with such a name: the sidebar's project header grew to 1,190px tall, and a
