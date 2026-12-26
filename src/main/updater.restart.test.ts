@@ -553,7 +553,11 @@ describe('automatic updates switched off / on at runtime', () => {
 describe('index.ts wiring', () => {
   it('hands the updater the saved setting at launch and every later change', () => {
     const src = realReadFileSync(path.join(__dirname, 'index.ts'), 'utf8')
-    expect(src).toMatch(/initUpdater\(\{\s*autoInstallUpdates: settingsStore\.get\(\)\.autoInstallUpdates,/)
+    // Inside the `initUpdater({ ... })` call, wherever it stands among the hooks: `onBeforeRestart`
+    // has to stay the first one (background-mode.test.ts pins that).
+    expect(src).toMatch(
+      /initUpdater\(\{\n(?: {4}.*\n)*? {4}autoInstallUpdates: settingsStore\.get\(\)\.autoInstallUpdates,?\n(?: {4}.*\n)*? {2}\}\)/
+    )
     expect(src).toMatch(
       /settingsStore\.onChange\(\(s\) => updater\?\.setAutoInstallUpdates\(s\.autoInstallUpdates\)\)/
     )

@@ -2503,7 +2503,6 @@ app.whenReady().then(async () => {
   // Both flags flip only when the install REALLY starts (on macOS: after Squirrel.Mac staged the
   // update — updater.ts `restartToUpdate`), and are put back if it then fails.
   updater = initUpdater({
-    autoInstallUpdates: settingsStore.get().autoInstallUpdates,
     onBeforeRestart: () => {
       quitting = true
       skipQuitConfirmation = true
@@ -2515,7 +2514,9 @@ app.whenReady().then(async () => {
     onUpdateReady: (version) => {
       trayState.updateReady = version
       backgroundTray?.update({ ...trayState })
-    }
+    },
+    // The switch as it stands at boot (issue #898); later changes arrive through `onChange` below.
+    autoInstallUpdates: settingsStore.get().autoInstallUpdates
   })
   // Settings → Updates takes effect without a restart (issue #898).
   settingsStore.onChange((s) => updater?.setAutoInstallUpdates(s.autoInstallUpdates))
