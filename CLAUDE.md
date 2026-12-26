@@ -1673,6 +1673,60 @@ Two additive changes, and the rules that keep them safe:
     attempt in flight. `closeProject` is non-destructive, so a closed tab is the user saying "not
     now".
 
+### A big SSH project at the host's session limit: four rules behind one late launch
+
+Measured 2026-12-26 on an SSH project with 86 terminals (host raised to `MaxSessions 64`): right-click
+→ New Claude Code opened the terminal at once and typed the launch line about **30 s** later (two
+runs: 30 s and 33 s; shell prompt at 4.8 s, Claude's UI 0.7 s after the line). Four things stacked.
+Each has its own rule now, and each rule is only safe for the reason written beside it.
+
+1. **The master was full** (63 pty channels on a 64-session connection). A terminal holds a session
+   channel for life, so from then on EVERY exec child is told `Session open refused by peer`, cannot
+   become the master either (`ControlSocket … already exists, disabling multiplexing`) and performs
+   a full login of its own: 5,289 `no more sessions` lines in 20 minutes, ~285 logins a minute.
+   **Rule (`core/remote-ssh/overflow-master.ts`, `SshOverflow`):** after a refusal, later exec
+   children name a second control path (`<id>.x.sock`); OpenSSH makes the first of them that
+   path's persistent master and the rest mux over it. Real sshd (`MaxSessions 10`, master holding
+   10 sessions), the real runner: 20 commands went from **20 logins / 4.1 s** to **2 logins / 0.6 s**,
+   and a burst of 12 cost no login at all. It only decides which path an argv names, and four
+   limits keep every failure at what a full master already did: it is entered only on PROOF that a
+   child can log in by itself (refused, yet came back with its own status — a password host never
+   proves that and never moves); never when the path would not fit `sun_path` (ssh treats a too-long
+   `ControlPath` as fatal, not as "connect directly"); a child that got no answer or ssh's own 255
+   on that path sends the rest back to the primary for `OVERFLOW_BACKOFF_MS`; and such a 255 is
+   reported `refused`, exactly what the same child reads as on the full primary (a refused kill
+   keeps its debt — moving a child must not change that answer). One child re-asks the primary
+   every `OVERFLOW_HOLD_MS`. Only plain exec children move — never the master, `-O …`, the
+   `ControlMaster=no` liveness round trip, a terminal, or scp. The runner turns an `-O exit` for a
+   master into one for its overflow too, so no exit site has to know it exists. OpenSSH only.
+2. **Idle transcript polls were most of the traffic**: 82 tracked sessions, one exec each, asked
+   for 8.2 execs/s and got ~4.1/s. **Rule (`main/remote-context-tail.ts`):** idle sessions on one
+   connection share ONE size probe (`transcriptSizesCommand` — generated shell, run under a real
+   `/bin/sh` in its test) and only a file that grew gets its own read. The probe never moves an
+   offset; a failed, short or malformed reply falls back to the per-session reads; `absent` and
+   `unknown` are different answers; a hot session, a failing one and a lone one keep their own read.
+3. **The exec gate was strict FIFO**, so one thing the user was waiting on queued behind ~9 s of
+   polls. **Rule (`ssh-child-gate.ts`):** a child is `interactive` (the default) or `background`.
+   Background work has its own line, at most `limit − SSH_CHILD_INTERACTIVE_RESERVE` slots, and is
+   overtaken for at most `SSH_CHILD_BACKGROUND_MAX_WAIT_MS` — after that it is served in arrival
+   order, so a busy user cannot starve the context meter. **A poll is tagged at its source**
+   (`RemoteFile.runPoll` → `remoteFileOver`), not at each call site; a new periodic remote read owes
+   the same tag, and anything a person is waiting for stays interactive.
+4. **The launch barrier's save needs no network but still waited for it**: it is `localOnly`, yet
+   it queues on the FIFO `saveChain` behind ordinary saves, each awaiting a mirror read + write.
+   (Read from the code and seen as project.json round trips ~10 s apart; not timed in isolation.)
+   **Rule (`WorkspaceStore.localSaveWaiting`):** while a local-only save is queued, a network leg
+   that has NOT started stands aside — the remaining projects of an ordinary save, the write after
+   a mirror's rescue read, a poll — and the mirror is owed (`unmirrored`), which is the state a
+   dropped write and every local-only save already leave; the next ordinary save or the 15 s poll
+   pays it. A leg already on the wire is never abandoned, the rescued nodes are still announced,
+   an unreconciled entry is still read before it is ever written, and the connect-time reconcile
+   never stands aside.
+
+Not measured: the end-to-end delay on a desktop build with all four in place.
+**Surfaces:** desktop only. The Server Edition has no SSH-project manager (the gate and the store
+rule are in core and inert there); the mobile companion does not go through any of it.
+
 ### When a freshness verdict was a GUESS: the late cold-start check
 
 The cold-restore section above states the rule that makes the remote freshness read safe: only

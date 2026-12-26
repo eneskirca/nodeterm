@@ -940,6 +940,20 @@ Any new one-shot ssh child that can go out once per node belongs in the shared `
 (`core/remote-ssh/ssh-child-gate.ts`), with its timeout inside the gated call: a stock host refuses
 the surplus of a burst.
 
+**A full ControlMaster turns every remote command into a login, so four things are now rules**
+(CLAUDE.md → *A big SSH project at the host's session limit*; measured on an 86-terminal project
+where a new agent's launch line was typed 30 s late). (1) A periodic remote read is **background**
+work: tag it where it is issued, the way `RemoteFile.runPoll` does, so the gate serves what a person
+is waiting for first. Do not tag a user action background, and do not add a second queue. (2) Poll
+many remote files with ONE command and read only the ones that changed (`transcriptSizesCommand`);
+one exec per file per tick is what saturated the gate. (3) A save's SSH leg that has not started
+stands aside for a waiting local-only save (`WorkspaceStore.localSaveWaiting`) and is owed instead.
+If you add a network leg to the save chain, ask the same question before starting it, and never
+abandon one that is already on the wire. (4) The runner may send an exec child over a second
+control path when the master is full (`core/remote-ssh/overflow-master.ts`). Build remote commands
+with `childArgs` so they stay eligible, and do not match on the control path in a command's argv to
+decide which connection it used.
+
 **Server Edition sign-in rules are load-bearing** (security audit 2026-10; see CLAUDE.md →
 Server Edition sign-in). A login attempt reserves its rate-limit slot before its body is read and
 verifies with the async scrypt behind a 2-slot gate — never `scryptSync`, which stalls every

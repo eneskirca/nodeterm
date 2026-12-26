@@ -74,8 +74,8 @@ export function isMuxControlCommand(args: readonly string[]): boolean {
  *
  * `background` is for work nobody is waiting on — the remote context tail's transcript polls. WHY
  * (measured 2026-12-26, an 86-terminal SSH project whose master sat at the host's `MaxSessions`, so
- * every exec was a full ~1 s login): the polls alone asked for more execs than six slots serve, the
- * queue stood ~40 deep, and with one strict FIFO the pane probe and the save in front of a new
+ * every exec was a full ~1 s login): the polls alone asked for twice the execs six slots served
+ * (8.2/s against ~4.1/s), and with one strict FIFO the pane probe and the save in front of a new
  * node's launch line each waited ~9 s behind polls of idle transcripts. A person saw a terminal
  * open and its agent start half a minute later.
  */
