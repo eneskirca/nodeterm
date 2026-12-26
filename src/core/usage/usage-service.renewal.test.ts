@@ -184,7 +184,10 @@ describe('refresh on an expired managed login', () => {
     login('a', T0 + 500)
     const read = vi.mocked(fs.readFile).getMockImplementation()!
     vi.mocked(fs.readFile).mockImplementation(async (...args) => {
-      vi.setSystemTime(T0 + 1000) // a slow Keychain/file read during which the token lapses
+      // A slow Keychain/file read during which the token lapses. Only the CREDENTIALS read: the
+      // identity file is read before `fetchUsage` begins, and moving the clock there would let a
+      // version that judges with its own start time pass.
+      if (String(args[0]).endsWith('.credentials.json')) vi.setSystemTime(T0 + 1000)
       return read(...args)
     })
     expect((await fetchCached('a')).loginExpired).toBe('renewable')
@@ -217,6 +220,29 @@ describe('refresh on an expired managed login', () => {
     renewsTo(VALID)
     const both = await Promise.all([refresh('a'), refresh('b')])
     expect(both.map((u) => u.status)).toEqual(['ok', 'ok'])
+    expect(renewLogin).toHaveBeenCalledTimes(1)
+  })
+
+  it('a row sharing a credentials file waits for the renewal in flight; no second CLI beside it', async () => {
+    login('a', EXPIRED)
+    vi.spyOn(fs, 'realpath').mockImplementation(async (p) => String(p).replace('meter-b', 'meter-a'))
+    const read = vi.mocked(fs.readFile).getMockImplementation()!
+    vi.mocked(fs.readFile).mockImplementation((file, ...rest) =>
+      read(String(file).replace('meter-b', 'meter-a'), ...rest))
+    // The CLI takes its time: two of them at once would race for one refresh token.
+    let finish: () => void = () => {}
+    renewLogin.mockImplementation(() => new Promise((resolve) => {
+      finish = () => {
+        login('a', VALID, 'new')
+        resolve('attempted')
+      }
+    }))
+    const both = Promise.all([refresh('a'), refresh('b')])
+    await vi.waitFor(() => expect(renewLogin).toHaveBeenCalledTimes(1))
+    await new Promise((r) => setTimeout(r, 50)) // every chance for the second row to start its own
+    expect(renewLogin).toHaveBeenCalledTimes(1)
+    finish()
+    expect((await both).map((u) => u.status)).toEqual(['ok', 'ok'])
     expect(renewLogin).toHaveBeenCalledTimes(1)
   })
 

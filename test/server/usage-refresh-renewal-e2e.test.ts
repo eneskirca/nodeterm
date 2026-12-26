@@ -148,9 +148,15 @@ describe('server e2e: usage:refresh renews an expired linked login through the C
       setTimeout(() => reject(new Error(`${method} timed out`)), 20_000)
     })
 
-  it('boot and the background poll did not start the CLI or send an expired token', async () => {
-    // The server polls every local account at boot, ungated. Give that sweep time to land.
+  it('boot, the background poll and a passive usage:fetch start no CLI and send no expired token', async () => {
     const ws = await owner()
+    // The server polls every local account at boot, ungated: this first answer comes from that
+    // sweep (or joins it).
+    expect((await request(ws, IPC.usageFetch, ['passive'])).result).toMatchObject({ loginExpired: 'renewable' })
+    // A login that changed on disk makes the next `usage:fetch` a real read instead of a cached
+    // answer — the path the popover takes when it opens. It must still not renew.
+    fs.writeFileSync(path.join(accountDir('passive'), '.claude.json'),
+      JSON.stringify({ oauthAccount: { emailAddress: 'passive@example.test' } }))
     const passive = await request(ws, IPC.usageFetch, ['passive'])
     expect(passive.result).toMatchObject({ status: 'error', loginExpired: 'renewable', limits: [] })
     expect(cliRuns()).toEqual([])
