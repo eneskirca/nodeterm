@@ -56,7 +56,8 @@ import {
   scpDownArgs,
   RMT_TMUX_SOCKET
 } from '../../core/remote-ssh/control-master'
-import { sshChildGate } from '../../core/remote-ssh/ssh-child-gate'
+import { sshChildGate, type SshChildPriority } from '../../core/remote-ssh/ssh-child-gate'
+import { overflowChildRefused, sshOverflow } from '../../core/remote-ssh/overflow-master'
 import { claudeVersionProbeCommand, parseClaudeVersionProbe } from '../../core/remote-ssh/claude-version-probe'
 import { codexNoDaemonProbeCommand, parseCodexNoDaemonProbe } from '../../core/remote-ssh/codex-no-daemon-probe'
 import {
@@ -119,11 +120,13 @@ interface Runners {
   /** Run a one-shot ssh, resolving its stdout + exit code; optional stdin written to the child.
    *  `timeoutMs` (default 15 s) bounds the child; only a caller whose remote command legitimately
    *  runs longer passes more (Share with team's verbs, up to 75 s for resume). `refused`: the host
-   *  turned the child away before it ran anything (`sshSessionRefused`). */
+   *  turned the child away before it ran anything (`sshSessionRefused`). `priority` is the line it
+   *  waits in when the master's budget is full (`SshChildPriority`); omitted = interactive. */
   run: (
     args: string[],
     stdin?: string,
-    timeoutMs?: number
+    timeoutMs?: number,
+    priority?: SshChildPriority
   ) => Promise<{ code: number; stdout: string; refused?: boolean }>
   /** Run a one-shot ssh with a hard timeout, OUTSIDE the per-master child gate, and say only
    *  whether it finished in time. Used by the wake-from-sleep liveness probe: after a sleep the
@@ -1690,9 +1693,21 @@ export class SshProjectManager {
    * The async ssh runner the manager uses, exposed so the Phase-2b remote transcript tails /
    * search read over the SAME ControlMaster. `args` are full ssh child args (e.g. from
    * `childArgs(conn, controlPath, cmd)`); returns `{ code, stdout }`.
+   *
+   * `background: true` is for work nobody is waiting on (the context tail's transcript polls): it
+   * stands behind interactive children of the same master instead of ahead of them — see
+   * `SshChildPriority`. Everything else leaves it off.
    */
-  sshRun(args: string[], stdin?: string, opts?: { timeoutMs?: number }): Promise<{ code: number; stdout: string }> {
-    return this.r.run(args, stdin, opts?.timeoutMs)
+  sshRun(
+    args: string[],
+    stdin?: string,
+    opts?: { timeoutMs?: number; background?: boolean }
+  ): Promise<{ code: number; stdout: string }> {
+    // Two call shapes rather than a trailing `undefined`: every runner double in the suite, and
+    // every reader of one, sees the three-argument call it always saw.
+    return opts?.background
+      ? this.r.run(args, stdin, opts.timeoutMs, 'background')
+      : this.r.run(args, stdin, opts?.timeoutMs)
   }
 
   /**
@@ -3094,10 +3109,14 @@ export function initSshProject(
     runSync: native ? (args) => void runSshArgv(nativeMux(), args) : (args) => {
       // Quit path only (disconnectAll). Bounded hard: `before-quit` is blocked while this runs, and
       // an unreachable host must not add seconds to every quit.
-      try {
-        execFileSync(ssh, args, { timeout: 400, stdio: 'ignore' })
-      } catch {
-        // The master may already be gone, the host unreachable, or the timeout hit. Best effort.
+      // The overflow connection this master's children used ends with it (see `run` below).
+      for (const argv of [sshOverflow.exitFor(args), args]) {
+        if (!argv) continue
+        try {
+          execFileSync(ssh, argv, { timeout: 400, stdio: 'ignore' })
+        } catch {
+          // The master may already be gone, the host unreachable, or the timeout hit. Best effort.
+        }
       }
     },
     // Bounded per ControlMaster: a connect's install fan-out, a Source Control refresh and a
@@ -3105,8 +3124,23 @@ export function initSshProject(
     // `MaxSessions` every excess child silently becomes a full login — enough of those at once
     // and sshd's `MaxStartups` resets some outright, which the app sees as a dropped terminal.
     // Mux control commands and the terminals themselves are never queued (see ssh-child-gate.ts).
-    run: (args, stdin, timeoutMs) =>
-      sshChildGate.run(args, () =>
+    //
+    // A master that is AT the host's limit is a separate problem the gate cannot solve: every exec
+    // child is then refused and logs in by itself, one full login per command. `sshOverflow`
+    // (core/remote-ssh/overflow-master.ts) notices the refusal and names a second control path for
+    // the children that follow, so they share ONE extra connection instead. The gate still keys on
+    // the caller's argv, so both connections draw on one budget. OpenSSH only: the in-process
+    // transport manages its own connections.
+    run: async (args, stdin, timeoutMs, priority) => {
+      // An `-O exit` for a master also ends the overflow connection its children used — here, so
+      // no exit site (disconnect, a replaced master, a dropped orphan) has to know one may exist.
+      const overflowExit = native ? null : sshOverflow.exitFor(args)
+      if (overflowExit) {
+        await new Promise<void>((done) => {
+          execFile(ssh, overflowExit, { timeout: 5000, env: { ...process.env, ...appSshAgent.env() } }, () => done())
+        })
+      }
+      return sshChildGate.run(args, () =>
         native
           ? // Still gated: sshd's MaxSessions bounds channels on ONE connection just as it bounds
             // mux clients on a ControlMaster.
@@ -3124,16 +3158,32 @@ export function initSshProject(
           // The agent env rides along here too: `childArgs` uses `ControlMaster=auto`, so with the
           // master down the first child ssh authenticates for real, and the only place the unlocked
           // key lives is the app-private agent.
+          // Asked when the child actually starts (it may have queued in the gate), not when it
+          // was requested.
+          const routed = sshOverflow.route(args)
           const child = execFile(
             ssh,
-            args,
+            routed.args,
             { timeout: timeoutMs ?? 15000, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, ...appSshAgent.env() } },
             (err, stdout, stderr) => {
               const code = sshRunExitCode(err)
+              const learned = sshOverflow.settle(args, routed.overflow, {
+                code,
+                stderr: String(stderr ?? ''),
+                timedOut: code === SSH_RUN_NO_EXIT_STATUS
+              })
+              if (learned.entered) {
+                console.warn(
+                  '[ssh-project] the host refused another session on a project connection (sshd MaxSessions); ' +
+                    'commands for that project now share a second connection'
+                )
+              }
               resolve({
                 code,
                 stdout: stdout ?? '',
-                ...(sshSessionRefused(code, stderr) ? { refused: true } : {})
+                ...(sshSessionRefused(code, stderr) || (routed.overflow && overflowChildRefused(code))
+                  ? { refused: true }
+                  : {})
               })
             }
           )
@@ -3147,8 +3197,10 @@ export function initSshProject(
             })
             child.stdin?.end(stdin)
           }
-        })
-      ),
+        }),
+        priority
+      )
+    },
     // Deliberately NOT through `sshChildGate`: after a sleep the gate is typically full of children
     // hung on the very master this probes, and queueing behind them would time the queue.
     probe: (args, timeoutMs) =>

@@ -10,6 +10,7 @@ import { IPC } from '../../shared/ipc'
 import { initPlatform, resetPlatformForTests } from '../../core/platform'
 import { fakePlatform } from '../../core/platform-fake'
 import { pendingRemoteKillsFor, readPendingRemoteKills } from '../../core/pending-remote-kills'
+import { childArgs, exitMasterArgs } from '../../core/remote-ssh/control-master'
 
 const h = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
@@ -72,6 +73,132 @@ describe('the ssh child runner', () => {
       expect((await initSshProject(saved).sshRun(['0'])).code).toBe(124)
     }
   )
+})
+
+describe('a background child', () => {
+  it.skipIf(process.platform === 'win32')(
+    'waits behind interactive work on the same master, through the real runner',
+    async () => {
+      const order = path.join(dir, 'order')
+      h.sshPath = path.join(dir, 'fake-ssh')
+      // $3 is the name; a `hold` keeps its slot long enough for the other two to queue behind it.
+      await fs.writeFile(
+        h.sshPath,
+        `#!/bin/sh\necho "$3" >> '${order}'\n[ "$3" = hold ] && sleep 0.4\nexit 0\n`,
+        { mode: 0o755 }
+      )
+      const mgr = initSshProject(saved)
+      const master = ['-o', `ControlPath=${path.join(dir, 'cm.sock')}`]
+      const holds = Array.from({ length: 6 }, () => mgr.sshRun([...master, 'hold']))
+      const poll = mgr.sshRun([...master, 'poll'], undefined, { background: true })
+      const user = mgr.sshRun([...master, 'user'])
+      await Promise.all([...holds, poll, user])
+      const ran = (await fs.readFile(order, 'utf8')).trim().split('\n')
+      // The poll asked first and still ran last.
+      expect(ran.slice(0, 6)).toEqual(Array(6).fill('hold'))
+      expect(ran.slice(6)).toEqual(['user', 'poll'])
+    }
+  )
+})
+
+// The router itself is unit-tested in core (overflow-master.test.ts). What only this file can show
+// is that the REAL runner asks it: which control path the ssh it spawns is given, what it reports
+// for a child the overflow path failed, and that ending a master ends its overflow connection.
+describe.skipIf(process.platform === 'win32')('a master at the host\'s session limit', () => {
+  const conn = { host: 'h.example.com', user: 'deploy' }
+  const REFUSAL = 'mux_client_request_session: session request failed: Session open refused by peer'
+  let P: string
+  let X: string
+  let log: string
+  /** A fake ssh that records `<control path> <first arg> <last arg>` per run. The primary refuses
+   *  every session while `full` exists; a refused child then "logs in by itself" and runs. */
+  const install = async (): Promise<void> => {
+    P = path.join(dir, 'cm.sock')
+    X = path.join(dir, 'cm.x.sock')
+    log = path.join(dir, 'log')
+    h.sshPath = path.join(dir, 'fake-ssh')
+    await fs.writeFile(path.join(dir, 'full'), '')
+    await fs.writeFile(
+      h.sshPath,
+      `#!/bin/sh
+cp=; last=
+for a in "$@"; do
+  case "$a" in ControlPath=*) cp="\${a#ControlPath=}";; esac
+  last="$a"
+done
+echo "$cp $1 $last" >> '${log}'
+if [ "$1" != -O ] && [ "$cp" = '${P}' ] && [ -e '${path.join(dir, 'full')}' ]; then echo '${REFUSAL}' >&2; fi
+case "$last" in exit*) exit "\${last#exit}";; esac
+echo ran
+`,
+      { mode: 0o755 }
+    )
+  }
+  const ran = async (): Promise<string[]> => (await fs.readFile(log, 'utf8')).trim().split('\n')
+  const child = (remote: string): string[] => childArgs(conn, P, remote)
+
+  it('sends later exec children over the overflow control path', async () => {
+    await install()
+    const mgr = initSshProject(saved)
+    // Refused by the master, ran by its own login: reported exactly as before.
+    expect(await mgr.sshRun(child('one'))).toEqual({ code: 0, stdout: 'ran\n' })
+    expect(await mgr.sshRun(child('two'))).toEqual({ code: 0, stdout: 'ran\n' })
+    expect(await mgr.sshRun(child('three'), 'stdin text')).toEqual({ code: 0, stdout: 'ran\n' })
+    expect(await ran()).toEqual([`${P} -o one`, `${X} -o two`, `${X} -o three`])
+  })
+
+  it('reports a child ssh failed on the overflow path as refused, and returns to the primary', async () => {
+    await install()
+    const mgr = initSshProject(saved)
+    await mgr.sshRun(child('one'))
+    expect(await mgr.sshRun(child('exit255'))).toEqual({ code: 255, stdout: '', refused: true })
+    // A status of the command's own is the command's, on either path.
+    expect(await mgr.sshRun(child('exit3'))).toEqual({ code: 3, stdout: '' })
+    expect(await ran()).toEqual([`${P} -o one`, `${X} -o exit255`, `${P} -o exit3`])
+  })
+
+  it('does not call an ssh failure on the primary a refusal: only the host\'s own sentence is one', async () => {
+    await install()
+    await fs.rm(path.join(dir, 'full')) // the master has room
+    const mgr = initSshProject(saved)
+    expect(await mgr.sshRun(child('exit255'))).toEqual({ code: 255, stdout: '' })
+  })
+
+  it('ends the overflow connection when the master is told to exit, and starts clean after', async () => {
+    await install()
+    const mgr = initSshProject(saved)
+    await mgr.sshRun(child('one'))
+    await mgr.sshRun(child('two'))
+    await mgr.sshRun(exitMasterArgs(conn, P))
+    await fs.rm(path.join(dir, 'full'))
+    await mgr.sshRun(child('three'))
+    expect(await ran()).toEqual([
+      `${P} -o one`,
+      `${X} -o two`,
+      `${X} -O deploy@h.example.com`,
+      `${P} -O deploy@h.example.com`,
+      `${P} -o three`
+    ])
+  })
+
+  it('ends it on the quit path too', async () => {
+    await install()
+    const mgr = initSshProject(saved)
+    await mgr.sshRun(child('one'))
+    await mgr.sshRun(child('two'))
+    const runSync = (mgr as unknown as { r: { runSync?: (args: string[]) => void } }).r.runSync
+    runSync?.(exitMasterArgs(conn, P))
+    expect((await ran()).slice(2)).toEqual([`${X} -O deploy@h.example.com`, `${P} -O deploy@h.example.com`])
+  })
+
+  it('leaves a host whose refused children cannot log in by themselves exactly as it was', async () => {
+    await install()
+    const mgr = initSshProject(saved)
+    for (let i = 0; i < 3; i++) {
+      expect(await mgr.sshRun(child('exit255'))).toEqual({ code: 255, stdout: '', refused: true })
+    }
+    expect(await ran()).toEqual(Array(3).fill(`${P} -o exit255`))
+  })
 })
 
 describe('a child the host turned away', () => {
