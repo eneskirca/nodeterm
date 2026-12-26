@@ -6944,7 +6944,13 @@ bridges enter live state only via `appendBridgeEdges`) and the server
     An access token lives ~8 h and only Claude Code renews it; the usage endpoint answers an expired
     one with a 429, so it is never sent (`ClaudeUsage.loginExpired`). The popover's ⟳
     (`usage:refresh`, never a poll) has the CLI renew an expired LOCAL managed/linked login
-    (`usage/claude-login-renewal.ts`); the system login is never touched.
+    (`usage/claude-login-renewal.ts`); the system login is never touched. So `usage:refresh` STARTS
+    A PROCESS on the machine that owns the account: it stays host-only for every relay peer
+    (`usage:` in `HOST_ONLY_CHANNEL_PREFIXES`, pinned by `test/server/usage-refresh-relay-peer.test.ts`)
+    and is sent by the refresh button alone, never by a poll, a mount or a project switch. Measured
+    on 2.1.358 (not logged in): that run fires the account's `SessionStart`/`SessionEnd` hooks (the
+    managed script exits at its `NODETERM_NODE_ID` gate, which is why the child's env drops
+    `NODETERM_*`) and leaves one small transcript under `projects/<slug of the account dir>/`.
   - **Pickers** — New Claude exposes an account **submenu** (pane menu; flat entries in
     the dock; palette commands; TabBar sets the **per-project default**). A **local** project
     lists local accounts, an **SSH** project lists only accounts whose `host` matches its

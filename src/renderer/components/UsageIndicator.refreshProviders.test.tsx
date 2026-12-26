@@ -2,8 +2,16 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { DEFAULT_SETTINGS, type ClaudeUsage, type ProviderUsage, type UsageLimit } from '@shared/types'
+import {
+  DEFAULT_SETTINGS,
+  type ClaudeUsage,
+  type ProviderUsage,
+  type RemoteAccountUsage,
+  type UsageLimit
+} from '@shared/types'
+import { useProjects } from '../state/projects'
 import { useSettings } from '../state/settings'
+import { useSshConn } from '../state/sshConn'
 import { UsageIndicator } from './UsageIndicator'
 
 const limit: UsageLimit = {
@@ -156,6 +164,46 @@ describe('with no system login and no other provider', () => {
   ])('renders nothing when %s', async (_n, extra) => {
     withAccounts(extra)
     await mountWith(bridge(async () => none))
+    expect(host.querySelector('.usage-indicator')).toBeNull()
+  })
+})
+
+// The indicator is scoped to the machine of the active project (lib/usageScope.ts). The refresh
+// button can now start the Claude CLI on THIS machine, so the rule has a second reason to hold: on
+// an SSH project a click is about the host's numbers and must not touch a local login.
+describe('on an SSH project', () => {
+  const none: ClaudeUsage = { ...claude, status: 'unavailable', limits: [] }
+  const hostRow: RemoteAccountUsage = { hostKey: 'me@box', accountId: null, label: 'me@box', usage: claude }
+  const sshProject = {
+    id: 'p', name: 'p', nodes: [], ssh: { server: { host: 'box', user: 'me', port: 22 }, remoteCwd: '/srv' }
+  }
+
+  beforeEach(() => {
+    useProjects.setState({ projects: [sshProject] as never, activeProjectId: 'p' })
+    useSshConn.setState({ byProject: { p: { controlPath: '/p' } } as never })
+  })
+  afterEach(() => {
+    useProjects.setState({ projects: [], activeProjectId: '' })
+    useSshConn.setState({ byProject: {} })
+  })
+
+  it('⟳ re-reads the host only: no local account is refreshed, so nothing is renewed on this machine', async () => {
+    withAccounts()
+    const refresh = vi.fn(async (_id?: string) => claude)
+    const remote = vi.fn(async (_q?: { hostKey?: string; force?: boolean }) => [hostRow])
+    await mountWith({ refresh, remote, providers: async () => [] })
+
+    await clickRefresh()
+
+    expect(refresh).not.toHaveBeenCalled()
+    expect(remote).toHaveBeenLastCalledWith({ hostKey: 'me@box', force: true })
+  })
+
+  it('local account rows do not keep the control mounted when the host has nothing to show', async () => {
+    withAccounts()
+    await mountWith({
+      fetch: async (id?: string) => (id ? expired : none), remote: async () => [], providers: async () => []
+    })
     expect(host.querySelector('.usage-indicator')).toBeNull()
   })
 })
