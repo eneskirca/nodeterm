@@ -121,6 +121,7 @@ export function hasAnyUsage(
 export const USAGE_PROVIDER_IDS = [
   'claude',
   'claude-remote',
+  'antigravity',
   'codex',
   'cursor',
   'gemini',

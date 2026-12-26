@@ -7,6 +7,10 @@ import { registerClaudeAccountsSource, resetClaudeAccountsSourceForTests } from 
 
 const { keychain } = vi.hoisted(() => ({ keychain: vi.fn() }))
 vi.mock('child_process', () => ({ execFile: keychain }))
+// The Antigravity reader starts `agy` through execFile; keep it off this Keychain mock.
+vi.mock('./antigravity-usage', () => ({
+  fetchAntigravityUsage: async () => ({ provider: 'antigravity', limits: [], account: null, updatedAt: 0, status: 'unavailable' })
+}))
 vi.mock('fs', async (original) => {
   const actual = await original<typeof import('fs')>()
   return { ...actual, promises: { ...actual.promises, readFile: vi.fn() } }
