@@ -10678,6 +10678,63 @@ button.group-node__setup:disabled {
   cursor: pointer;
 }
 .sessions-sidebar__history-item:hover { background: var(--panel-header); }
+/* Grouped "Recently closed": one header per project the closed items belonged to, newest first,
+   their sessions indented under it — so a session whose name you forgot is found by its project. */
+.sessions-sidebar__history-group { display: flex; flex-direction: column; margin-top: 2px; }
+.sessions-sidebar__history-ghead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px;
+  border-radius: 6px;
+  background: var(--panel-header);
+  cursor: pointer;
+}
+.sessions-sidebar__history-ghead:hover { background: color-mix(in srgb, var(--panel-header) 70%, var(--text) 8%); }
+.sessions-sidebar__history-ghead:hover .sessions-sidebar__history-del { opacity: 1; }
+.sessions-sidebar__history-gname { font-weight: 600; flex: 1 1 auto; }
+.sessions-sidebar__history-item--nested { padding-left: 30px; }
+.sessions-sidebar__history-reopen {
+  flex: none;
+  margin-left: auto;
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+}
+.sessions-sidebar__history-reopen:hover { border-color: var(--accent); color: var(--accent); }
+.sessions-sidebar__history-project {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 40%;
+  font-size: 10.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sessions-sidebar__history-modes {
+  margin-left: auto;
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  overflow: hidden;
+}
+.sessions-sidebar__history-mode {
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.sessions-sidebar__history-mode.is-on { background: var(--panel-header); color: var(--text); }
+.sessions-sidebar__history-mode:focus-visible,
+.sessions-sidebar__history-reopen:focus-visible { outline: 1px solid var(--accent); }
+.sessions-sidebar__history-empty { font-size: 11.5px; color: var(--muted); padding: 6px 8px; }
 .sessions-sidebar__history-name { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .sessions-sidebar__history-age { margin-left: auto; flex: none; font-size: 10.5px; color: var(--muted); }
 .sessions-sidebar__history-del {

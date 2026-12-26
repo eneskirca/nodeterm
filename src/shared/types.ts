@@ -2073,6 +2073,9 @@ export interface Settings {
    *  status so sessions needing attention float to the top. Remote/relay sessions have no live
    *  status in the sidebar and show as idle in either mode. */
   sidebarGrouping: 'project' | 'status'
+  /** Sidebar "Recently closed" list: 'time' (default) is the flat newest-first list; 'project'
+   *  groups closed items under the project they belonged to, newest project first. */
+  sidebarClosedGrouping: 'time' | 'project'
   /** Fallback view for projects the user hasn't explicitly toggled (canvas or the kanban board).
    *  Personal machine-local preference; per-project explicit choices override it. */
   defaultProjectView: 'canvas' | 'kanban'
@@ -2596,6 +2599,7 @@ export const DEFAULT_SETTINGS: Settings = {
   sidebarAutoCollapse: true,
   sidebarCollapsedItems: {},
   sidebarGrouping: 'project',
+  sidebarClosedGrouping: 'time',
   defaultProjectView: 'canvas',
   omniKanbanEnabled: false,
   omniKanbanAsDefault: false,

@@ -25,7 +25,11 @@ describe('SessionsSidebar renders and wires the Recently closed history section'
 
   it('keeps the history disclosure key alive across prunes even though it is not a project/frame key', () => {
     expect(SIDEBAR_SRC).toContain("const HISTORY_COLLAPSE_KEY = 'history'")
-    expect(SIDEBAR_SRC).toContain('new Set([...liveCollapseKeys(groups), HISTORY_COLLAPSE_KEY])')
+    expect(SIDEBAR_SRC).toMatch(/new Set\(\[\s*\.\.\.liveCollapseKeys\(groups\),\s*HISTORY_COLLAPSE_KEY,/)
+  })
+
+  it('keeps each closed-history group key alive across prunes', () => {
+    expect(SIDEBAR_SRC).toContain('...groupClosedHistory(allProjects).map((g) => closedGroupCollapseKey(g.projectId))')
   })
 })
 
