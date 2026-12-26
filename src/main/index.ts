@@ -327,7 +327,7 @@ import {
 import { createReadRemoteCodexPage } from './remote-codex-chat-page'
 import { createRemoteContextTail } from './remote-context-tail'
 import { createRemoteSubagentTail } from './remote-subagent-tail'
-import { RemoteFile, type RemoteFileRef } from './remote-ssh/remote-file'
+import { remoteFileOver, type RemoteFileRef } from './remote-ssh/remote-file'
 import { createRemoteTitleReader } from './remote-title-reader'
 import {
   checkMasterArgs,
@@ -3094,9 +3094,9 @@ app.whenReady().then(async () => {
   // (so reads reuse the live master); resolved lazily — sshProjectManager is created below but
   // these are only invoked once a remote hook POST arrives, long after init. Fail-open: a read
   // before the manager exists returns a non-zero code (RemoteFile maps that to empty).
-  const remoteFile = new RemoteFile((args) =>
-    sshProjectManager ? sshProjectManager.sshRun(args) : Promise.resolve({ code: 1, stdout: '' })
-  )
+  // `remoteFileOver` also decides the queue each read stands in: the context tails' polls are
+  // background, a read a person asked for (⌘M, search, a title) is not — see `SshChildPriority`.
+  const remoteFile = remoteFileOver(() => sshProjectManager)
   const remoteContextTail = createRemoteContextTail(win, remoteFile, { onTaskNotification, onToolResult, onTurnInterrupted, onRemoteControl })
   const remoteCodexContextTail = createRemoteContextTail((usage) => {
     const scoped = remoteCodexContext.publish(usage)

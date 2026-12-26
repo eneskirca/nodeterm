@@ -56,7 +56,7 @@ import {
   scpDownArgs,
   RMT_TMUX_SOCKET
 } from '../../core/remote-ssh/control-master'
-import { sshChildGate } from '../../core/remote-ssh/ssh-child-gate'
+import { sshChildGate, type SshChildPriority } from '../../core/remote-ssh/ssh-child-gate'
 import { claudeVersionProbeCommand, parseClaudeVersionProbe } from '../../core/remote-ssh/claude-version-probe'
 import { codexNoDaemonProbeCommand, parseCodexNoDaemonProbe } from '../../core/remote-ssh/codex-no-daemon-probe'
 import {
@@ -119,11 +119,13 @@ interface Runners {
   /** Run a one-shot ssh, resolving its stdout + exit code; optional stdin written to the child.
    *  `timeoutMs` (default 15 s) bounds the child; only a caller whose remote command legitimately
    *  runs longer passes more (Share with team's verbs, up to 75 s for resume). `refused`: the host
-   *  turned the child away before it ran anything (`sshSessionRefused`). */
+   *  turned the child away before it ran anything (`sshSessionRefused`). `priority` is the line it
+   *  waits in when the master's budget is full (`SshChildPriority`); omitted = interactive. */
   run: (
     args: string[],
     stdin?: string,
-    timeoutMs?: number
+    timeoutMs?: number,
+    priority?: SshChildPriority
   ) => Promise<{ code: number; stdout: string; refused?: boolean }>
   /** Run a one-shot ssh with a hard timeout, OUTSIDE the per-master child gate, and say only
    *  whether it finished in time. Used by the wake-from-sleep liveness probe: after a sleep the
@@ -1690,9 +1692,21 @@ export class SshProjectManager {
    * The async ssh runner the manager uses, exposed so the Phase-2b remote transcript tails /
    * search read over the SAME ControlMaster. `args` are full ssh child args (e.g. from
    * `childArgs(conn, controlPath, cmd)`); returns `{ code, stdout }`.
+   *
+   * `background: true` is for work nobody is waiting on (the context tail's transcript polls): it
+   * stands behind interactive children of the same master instead of ahead of them — see
+   * `SshChildPriority`. Everything else leaves it off.
    */
-  sshRun(args: string[], stdin?: string, opts?: { timeoutMs?: number }): Promise<{ code: number; stdout: string }> {
-    return this.r.run(args, stdin, opts?.timeoutMs)
+  sshRun(
+    args: string[],
+    stdin?: string,
+    opts?: { timeoutMs?: number; background?: boolean }
+  ): Promise<{ code: number; stdout: string }> {
+    // Two call shapes rather than a trailing `undefined`: every runner double in the suite, and
+    // every reader of one, sees the three-argument call it always saw.
+    return opts?.background
+      ? this.r.run(args, stdin, opts.timeoutMs, 'background')
+      : this.r.run(args, stdin, opts?.timeoutMs)
   }
 
   /**
@@ -3105,7 +3119,7 @@ export function initSshProject(
     // `MaxSessions` every excess child silently becomes a full login — enough of those at once
     // and sshd's `MaxStartups` resets some outright, which the app sees as a dropped terminal.
     // Mux control commands and the terminals themselves are never queued (see ssh-child-gate.ts).
-    run: (args, stdin, timeoutMs) =>
+    run: (args, stdin, timeoutMs, priority) =>
       sshChildGate.run(args, () =>
         native
           ? // Still gated: sshd's MaxSessions bounds channels on ONE connection just as it bounds
@@ -3147,7 +3161,8 @@ export function initSshProject(
             })
             child.stdin?.end(stdin)
           }
-        })
+        }),
+        priority
       ),
     // Deliberately NOT through `sshChildGate`: after a sleep the gate is typically full of children
     // hung on the very master this probes, and queueing behind them would time the queue.

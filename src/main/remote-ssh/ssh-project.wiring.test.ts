@@ -74,6 +74,32 @@ describe('the ssh child runner', () => {
   )
 })
 
+describe('a background child', () => {
+  it.skipIf(process.platform === 'win32')(
+    'waits behind interactive work on the same master, through the real runner',
+    async () => {
+      const order = path.join(dir, 'order')
+      h.sshPath = path.join(dir, 'fake-ssh')
+      // $3 is the name; a `hold` keeps its slot long enough for the other two to queue behind it.
+      await fs.writeFile(
+        h.sshPath,
+        `#!/bin/sh\necho "$3" >> '${order}'\n[ "$3" = hold ] && sleep 0.4\nexit 0\n`,
+        { mode: 0o755 }
+      )
+      const mgr = initSshProject(saved)
+      const master = ['-o', `ControlPath=${path.join(dir, 'cm.sock')}`]
+      const holds = Array.from({ length: 6 }, () => mgr.sshRun([...master, 'hold']))
+      const poll = mgr.sshRun([...master, 'poll'], undefined, { background: true })
+      const user = mgr.sshRun([...master, 'user'])
+      await Promise.all([...holds, poll, user])
+      const ran = (await fs.readFile(order, 'utf8')).trim().split('\n')
+      // The poll asked first and still ran last.
+      expect(ran.slice(0, 6)).toEqual(Array(6).fill('hold'))
+      expect(ran.slice(6)).toEqual(['user', 'poll'])
+    }
+  )
+})
+
 describe('a child the host turned away', () => {
   const line = 'mux_client_request_session: session request failed: Session open refused by peer'
   it.skipIf(process.platform === 'win32')('is reported as refused, unless its own login worked', async () => {
