@@ -73,6 +73,86 @@ function decodeFramedBlocks(payload: string, start: number, count: number, cap: 
   return bytes.subarray(leading, leading + count)
 }
 
+const SIZES_END = 'NODETERM_SIZES_END'
+/** Paths one size probe may carry. A bound on the reply the parser will accept, not a tuning knob. */
+export const TRANSCRIPT_SIZES_MAX_PATHS = 128
+/** Bytes one size-probe command may be. Linux caps a SINGLE argv string at 128 KiB
+ *  (`MAX_ARG_STRLEN`), and the whole remote command is one argv element of the local `ssh`. */
+export const TRANSCRIPT_SIZES_MAX_COMMAND_BYTES = 64 * 1024
+
+/** What one transcript answered to a size probe. `'unknown'` = it exists and could not be sized
+ *  (unreadable, a directory): the caller must fall through to the real read, which reports why. */
+export type TranscriptSize = number | 'absent' | 'unknown'
+
+/**
+ * The current byte size of MANY transcripts in ONE round trip: one line per path, in the order
+ * given — a decimal size, `-` (the path does not exist) or `?` (it exists and could not be sized) —
+ * then an end marker, so a stream cut short cannot pass for a shorter list.
+ *
+ * WHY (measured 2026-12-26, an 86-terminal SSH project): the context tail polled every tracked
+ * transcript with its own ssh exec. 82 idle sessions asked for ~8 execs a second, the per-master
+ * exec gate served ~4, and every OTHER remote command of that project (a save's mirror, a pane
+ * probe, a node token) then waited ~9 s in the queue behind them. An idle transcript has nothing
+ * to read; asking "did any of these grow?" once is the whole question.
+ *
+ * `size == offset` here is exactly the empty, non-initial read `transcriptWindowCommand` would have
+ * answered (pinned by a test that runs both under a real sh), so the poller may treat it as one.
+ * Only `posixQuote`d paths reach the line.
+ */
+export function transcriptSizesCommand(paths: readonly string[]): string {
+  if (paths.length < 1 || paths.length > TRANSCRIPT_SIZES_MAX_PATHS) throw new Error('Invalid transcript size probe')
+  // `2>/dev/null` BEFORE the input redirection: redirections apply left to right, and it is the
+  // shell — not wc — that reports a file it cannot open.
+  return `for f in ${paths.map(posixQuote).join(' ')}; do
+  if [ -e "$f" ]; then
+    if s=$(wc -c 2>/dev/null < "$f"); then echo "$((s + 0))"; else echo '?'; fi
+  else
+    echo -
+  fi
+done
+echo ${SIZES_END}`
+}
+
+/** Strict parser for `transcriptSizesCommand`'s reply: exactly `count` answers and the end marker,
+ *  or it throws. A reply that cannot be trusted line by line is a failed probe, never a guess. */
+export function parseTranscriptSizes(stdout: string, count: number): TranscriptSize[] {
+  const lines = stdout.split('\n')
+  // `count` answers, the marker, and the empty string after the final newline.
+  if (lines.length !== count + 2 || lines[count] !== SIZES_END || lines[count + 1] !== '') {
+    throw new Error('Invalid transcript sizes reply')
+  }
+  return lines.slice(0, count).map((line): TranscriptSize => {
+    if (line === '-') return 'absent'
+    if (line === '?') return 'unknown'
+    const size = /^\d+$/.test(line) ? Number(line) : NaN
+    if (!Number.isSafeInteger(size)) throw new Error('Invalid transcript size')
+    return size
+  })
+}
+
+/** Split `paths` into probes that each fit the count and command-size bounds, order kept. A single
+ *  path too long for the budget still gets a probe of its own: dropping it would leave a session
+ *  that is never read again. */
+export function chunkTranscriptPaths(paths: readonly string[]): string[][] {
+  const chunks: string[][] = []
+  let current: string[] = []
+  let bytes = 0
+  // The fixed part of the command (the loop body and the marker) plus a margin.
+  const budget = TRANSCRIPT_SIZES_MAX_COMMAND_BYTES - 512
+  for (const p of paths) {
+    const cost = Buffer.byteLength(posixQuote(p)) + 1
+    if (current.length && (current.length >= TRANSCRIPT_SIZES_MAX_PATHS || bytes + cost > budget)) {
+      chunks.push(current)
+      current = []
+      bytes = 0
+    }
+    current.push(p)
+    bytes += cost
+  }
+  if (current.length) chunks.push(current)
+  return chunks
+}
+
 /**
  * The ⌘M panel's PAGED read (`chat:read-transcript` with a page): at most `maxBytes` ending at
  * byte offset `before` (`null`, or past EOF = the file size), plus ONE byte of lookbehind when the
