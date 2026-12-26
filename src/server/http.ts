@@ -7,7 +7,7 @@ import http from 'http'
 import fs from 'fs'
 import path from 'path'
 import zlib from 'zlib'
-import { passwordTooShort, type Auth } from './auth'
+import { MIN_PASSWORD_LENGTH, passwordTooShort, type Auth } from './auth'
 import { noteProxyRefusal, proxyAuthDecision, type TrustProxyConfig } from './proxy-trust'
 import { loginClientKey } from './client-address'
 import { sameOriginRequest } from './origin'
@@ -214,6 +214,7 @@ const BUTTON_STYLE =
 const H1_STYLE = 'margin:0 0 4px;font-size:18px;font-weight:600'
 const SUB_STYLE = 'margin:0 0 16px;font-size:13px;color:#9aa0a6'
 const ERR_STYLE = 'margin:0 0 12px;font-size:13px;color:#f26d6d'
+const LINK_STYLE = 'font-size:14px;font-weight:600;color:#6ea8fe'
 
 function loginPage(error: 'wrong' | { retryAfterMs: number } | null): string {
   const errLine =
@@ -225,12 +226,42 @@ function loginPage(error: 'wrong' | { retryAfterMs: number } | null): string {
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in — nodeterm</title></head><body style="${PAGE_STYLE}"><form method="post" action="/auth/login" style="${CARD_STYLE}"><h1 style="${H1_STYLE}">nodeterm</h1><p style="${SUB_STYLE}">Sign in to continue</p>${errLine}<input style="${INPUT_STYLE}" type="password" name="password" placeholder="Password" autofocus autocomplete="current-password"><button style="${BUTTON_STYLE}" type="submit">Sign in</button></form></body></html>`
 }
 
-function setupNeedsTokenPage(): string {
-  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Set up — nodeterm</title></head><body style="${PAGE_STYLE}"><div style="${CARD_STYLE}"><h1 style="${H1_STYLE}">Set up nodeterm</h1><p style="${SUB_STYLE}">Open the setup link printed in the server console — it carries a one-time token. This page can't be used without it.</p></div></body></html>`
+/** A card with a heading and a sentence — every setup answer that is not the form itself. */
+function noticePage(title: string, heading: string, body: string): string {
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} — nodeterm</title></head><body style="${PAGE_STYLE}"><div style="${CARD_STYLE}"><h1 style="${H1_STYLE}">${heading}</h1>${body}</div></body></html>`
 }
 
-function setupPage(token: string): string {
-  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Set up — nodeterm</title></head><body style="${PAGE_STYLE}"><form method="post" action="/auth/setup" style="${CARD_STYLE}"><h1 style="${H1_STYLE}">Welcome to nodeterm</h1><p style="${SUB_STYLE}">Choose a password to secure this server.</p><input type="hidden" name="token" value="${esc(token)}"><input style="${INPUT_STYLE}" type="password" name="password" placeholder="New password (min 8 chars)" autofocus autocomplete="new-password" minlength="8"><button style="${BUTTON_STYLE}" type="submit">Create password</button></form></body></html>`
+function setupNeedsTokenPage(): string {
+  return noticePage(
+    'Set up',
+    'Set up nodeterm',
+    `<p style="${SUB_STYLE}">Open the setup link printed in the server console — it carries a one-time token. This page can't be used without it.</p>`
+  )
+}
+
+/** The posted token is not the live one: it was used already, or the server restarted since the
+ *  link was printed (the token lives in memory only). There is no form to offer — a form carrying
+ *  a dead token could only fail again — and the live token is never served to a caller without it. */
+function setupStaleTokenPage(): string {
+  return noticePage(
+    'Set up',
+    'This setup link no longer works',
+    `<p style="${SUB_STYLE}">A setup link works once, and the server prints a new one each time it starts. Open the newest setup link from the server console.</p>`
+  )
+}
+
+function alreadyConfiguredPage(): string {
+  return noticePage(
+    'Already set up',
+    'This server is already set up',
+    `<p style="${SUB_STYLE}">A password has been chosen, so the setup page is closed.</p><a style="${LINK_STYLE}" href="/login">Sign in</a>`
+  )
+}
+
+function setupPage(token: string, error: 'short' | null = null): string {
+  const errLine =
+    error === 'short' ? `<p style="${ERR_STYLE}">The password must be at least ${MIN_PASSWORD_LENGTH} characters.</p>` : ''
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Set up — nodeterm</title></head><body style="${PAGE_STYLE}"><form method="post" action="/auth/setup" style="${CARD_STYLE}"><h1 style="${H1_STYLE}">Welcome to nodeterm</h1><p style="${SUB_STYLE}">Choose a password to secure this server.</p>${errLine}<input type="hidden" name="token" value="${esc(token)}"><input style="${INPUT_STYLE}" type="password" name="password" placeholder="New password (min ${MIN_PASSWORD_LENGTH} chars)" autofocus autocomplete="new-password" minlength="${MIN_PASSWORD_LENGTH}" required><button style="${BUTTON_STYLE}" type="submit">Create password</button></form></body></html>`
 }
 
 /**
@@ -502,7 +533,7 @@ export function createHttpHandler(
 
     if (pathname === '/setup' && method === 'GET') {
       if (auth.isConfigured()) {
-        sendPage(res, 403, '<!doctype html><title>403</title><p style="color:#fff">Already configured.</p>')
+        sendPage(res, 403, alreadyConfiguredPage())
         return
       }
       // The setup token is printed to the SERVER CONSOLE and must be presented as `?token=`.
@@ -527,10 +558,13 @@ export function createHttpHandler(
     }
 
     if (pathname === '/auth/setup' && method === 'POST') {
+      // A browser's form post gets a page for every refusal below; any other caller keeps the JSON.
+      const page = isHtmlNavigation(req)
       // Gate on !isConfigured FIRST: setupToken() regenerates a fresh token once
       // consumed, so we must never touch consumeSetupToken when already configured.
       if (auth.isConfigured()) {
-        sendJson(res, 403, { error: 'already_configured' })
+        if (page) sendPage(res, 403, alreadyConfiguredPage())
+        else sendJson(res, 403, { error: 'already_configured' })
         return
       }
       let form: URLSearchParams
@@ -542,8 +576,17 @@ export function createHttpHandler(
       }
       const token = form.get('token') || ''
       const password = form.get('password') || ''
-      if (passwordTooShort(password) || !auth.consumeSetupToken(token)) {
-        sendJson(res, 403, { error: 'invalid_setup' })
+      // The token is checked WITHOUT consuming it first: a short password must leave it good for
+      // the retry, and the form is only ever handed back to a caller who already holds the token.
+      const tokenOk = auth.verifySetupToken(token)
+      if (tokenOk && passwordTooShort(password)) {
+        if (page) sendPage(res, 403, setupPage(token, 'short'))
+        else sendJson(res, 403, { error: 'invalid_setup' })
+        return
+      }
+      if (!tokenOk || !auth.consumeSetupToken(token)) {
+        if (page) sendPage(res, 403, setupStaleTokenPage())
+        else sendJson(res, 403, { error: 'invalid_setup' })
         return
       }
       auth.setPassword(password)
