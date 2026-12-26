@@ -260,6 +260,16 @@ describe('generated Codex launcher', () => {
     expect(codexArgv()).toEqual(['--remote unix:// resume thread-abc fix the bug'])
   })
 
+  // The per-project reviewer override rides the plain-codex exits but not the remote resume: it is
+  // an approval override, the class #811 measured refused there. Any other `-c` stays.
+  it('drops -c approvals_reviewer=… before the remote resume and keeps other -c overrides', async () => {
+    await callLauncher([
+      '--ask-for-approval', 'on-request', '-c', 'approvals_reviewer=auto_review',
+      '-c', 'model_reasoning_effort=high', 'fix the bug'
+    ])
+    expect(codexArgv()).toEqual(['--remote unix:// resume thread-abc -c model_reasoning_effort=high fix the bug'])
+  })
+
   it('binds a caller-supplied thread on resume instead of starting a new one', async () => {
     await callLauncher(['resume', 'thread-xyz'])
     expect(bound).toEqual([{ nodeId: 'node-1', threadId: 'thread-xyz' }])

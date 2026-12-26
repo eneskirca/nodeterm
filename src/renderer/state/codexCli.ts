@@ -19,6 +19,8 @@ import {
 import type { ApprovalCaps } from '@shared/agents/approval-mode'
 import { codexProbeHostKey } from '@shared/agents/codex-daemon'
 import { useSshConn } from './sshConn'
+import { useSettings } from './settings'
+import { resolveCodexReviewer } from '@shared/agents/codex-reviewer'
 
 const CAPS_WAIT_MS = 3000
 
@@ -74,7 +76,22 @@ export function codexApprovalCaps(remote?: unknown, projectId?: string): Approva
   const relay = !!projectId && !!relayProjectCheck?.(projectId)
   if (remote || relay)
     return { codexApprovalValues: null, codexNoDaemon: relay ? null : remoteCodexNoDaemon(remote) }
-  return { codexApprovalValues: caps.approvalValues, codexNoDaemon: caps.noDaemon ?? null }
+  return {
+    codexApprovalValues: caps.approvalValues,
+    codexNoDaemon: caps.noDaemon ?? null,
+    codexReviewer: localCodexReviewer(projectId)
+  }
+}
+
+/**
+ * The project's approval reviewer for a LOCAL codex launch (@shared/agents/codex-reviewer): the
+ * machine-local setting, and only when this machine's codex was SEEN to ship the reviewer. A remote
+ * session runs the host's codex, which nothing here probed for it, so it never gets the override;
+ * neither does a launch whose probe has not answered.
+ */
+function localCodexReviewer(projectId?: string): 'auto_review' | 'user' | null {
+  if (caps.autoReview !== true) return null
+  return resolveCodexReviewer(useSettings.getState().settings.codexApprovalReviewer, projectId)
 }
 
 /** How long a Codex launch waits for its probe before building the line without it. */
