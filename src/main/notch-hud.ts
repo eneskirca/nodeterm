@@ -21,6 +21,7 @@ import {
   type MirrorFile
 } from '../core/agent-status-mirror'
 import type { NormalizedAgentEvent } from '../shared/agents/normalize'
+import type { SystemPreference } from '../shared/system-preference'
 import { createHudModel, type HudModel, type HudContextUpdate } from './notch-hud-model'
 import { hudGeometry, hudPlacement, pickHudDisplay, type HudGeometry } from './notch-hud-geometry'
 import { ensureRegularDockPresence } from './dock-presence'
@@ -85,6 +86,7 @@ export interface NotchHudTunables {
   hoverExpand: boolean
   /** settings.usagePercentMode — how the rows' context percentages render ("42% used" / "58% left"). */
   percentMode: 'used' | 'remaining' | 'tokens'
+  reduceMotion: SystemPreference
 }
 
 /** Everything but `enabled` — the values a RUNNING controller can take live. */
@@ -230,7 +232,8 @@ class NotchHudController {
       align: t.align,
       offsetY: t.offsetY,
       hoverExpand: t.hoverExpand,
-      percentMode: t.percentMode
+      percentMode: t.percentMode,
+      reduceMotion: t.reduceMotion
     }
     this.reposition()
   }
@@ -376,6 +379,7 @@ class NotchHudController {
       notchWidth: g.notchWidth,
       hoverExpand: this.tunables.hoverExpand,
       percentMode: this.tunables.percentMode,
+      reduceMotion: this.tunables.reduceMotion,
       notchCenterX: g.notchCenterX,
       fused: p.fused,
       anchor: p.anchor,

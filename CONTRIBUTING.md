@@ -1688,8 +1688,10 @@ status indicator pulses a few times and settles (`ease-in-out 4`), and keeps loo
 keep pulling the eye (needs-you). A mark repeated per row of a list (the sidebar's subagent rows,
 the board's subagent chip) is static, never a spinner: a fan-out is dozens of rows
 (`SubagentRows.test.tsx` fails on an animation there). And every repeating animation must stop under
-`@media (prefers-reduced-motion: reduce)`: `src/renderer/styles.reduced-motion.test.ts` fails on
-one that is neither stopped there nor listed in its `EXEMPT` map with a reason.
+`@scope (:root[data-nt-reduce-motion='on'])`: `src/renderer/styles.reduced-motion.test.ts` fails on
+one that is neither stopped there nor listed in its `EXEMPT` map with a reason. Use that scope, never
+a raw `prefers-reduced-motion` query: Settings → Appearance → Reduce Motion can override the OS, and
+JS reads the resolved value through `useReducedMotion`.
 
 **The kanban board hides things it does not unmount.** The canvas and a pinned sessions sidebar
 stay mounted under the opaque board, and so do their terminals. An animation on something under

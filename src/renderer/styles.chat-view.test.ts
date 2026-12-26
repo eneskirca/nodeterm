@@ -45,8 +45,8 @@ describe('nt-spinner', () => {
     expect(CSS).toMatch(/@keyframes nt-spinner-rotate\s*{/)
   })
 
-  it('is a STATIC indicator under prefers-reduced-motion — still visible, no rotation', () => {
-    const blocks = [...CSS.matchAll(/@media \(prefers-reduced-motion: reduce\)\s*{([\s\S]*?)\n}/g)].map((m) => m[1])
+  it('is a STATIC indicator under Reduce Motion — still visible, no rotation', () => {
+    const blocks = [...CSS.matchAll(/@scope \(:root\[data-nt-reduce-motion='on'\]\)\s*{([\s\S]*?)\n}/g)].map((m) => m[1])
     const mine = blocks.find((b) => /\.nt-spinner\s*{/.test(b))
     expect(mine, 'no reduced-motion rule for .nt-spinner').toBeTruthy()
     expect(mine).toMatch(/\.nt-spinner\s*{[^}]*animation:\s*none;/)

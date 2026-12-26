@@ -38,6 +38,7 @@ import type { BoardDispatch } from './board-dispatch'
 import type { CodexAccount } from './codex-account'
 import type { ClaimResult, ProjectLimitState } from './project-limit'
 import type { NotchAlign } from './notch-hud'
+import type { SystemPreference } from './system-preference'
 import type { ProjectIcon, ProjectIconPickResult } from './project-icon'
 import type { AlertSoundKind, AlertSoundSaveResult, CustomAlertSounds } from './alert-sound'
 import type { CanvasLayout, LayoutViewports } from './canvas-layout'
@@ -1965,14 +1966,10 @@ export interface Settings {
   /** Characters that end a word during xterm double-click selection. */
   terminalWordSeparator: string
   cursorBlink: boolean
-  /** Appearance of the APP chrome (tab bar, panels, node headers, menus). `auto` (the default)
-   *  takes it from the terminal colour theme, so picking a light terminal theme doesn't leave a
-   *  black window framing it; `dark`/`light` pin it. `liquid-glass` follows the terminal theme like
-   *  `auto` AND turns the Liquid Glass appearance on: every canvas node and the app chrome go
-   *  translucent + blurred over the wallpaper, and terminal windows drop their per-node accent
-   *  colour; tint opacities keep the primary text at WCAG 4.5:1 over any backdrop
-   *  (renderer/lib/glassContrast.ts). See renderer/lib/appTheme.ts. */
+  /** Solid or Liquid Glass chrome. Legacy dark and light values seed appDarkMode on load. */
   appTheme: 'auto' | 'dark' | 'light' | 'liquid-glass'
+  /** Dark Mode for app chrome and editor surfaces, following the OS by default. */
+  appDarkMode: SystemPreference
   /** Scale factor for the whole application UI (1 = 100%; issue #299, 4K readability). Applied as
    *  PAGE ZOOM (`webFrame.setZoomFactor`) on desktop, so menus, node headers, dialogs — and
    *  terminal glyphs — all scale together: the terminal font-size setting stays in CSS px, so its
@@ -2360,6 +2357,8 @@ export interface Settings {
    *  The node header's mascot is not affected. Default ON; read through `pulseBoardRunning`, so only
    *  a literal false stops it. */
   boardRunningPulse: boolean
+  /** Reduce interface motion in nodeterm, following the OS by default. */
+  reduceMotion: SystemPreference
   /** The Liquid Glass slider (Settings → Appearance), 0 = Clear … 1 = Tinted. null = the Readable
    *  tick, where text keeps 4.5:1 (renderer/lib/glassContrast.ts `resolveGlassSlider`). */
   glassTint: number | null
@@ -2568,6 +2567,7 @@ export const DEFAULT_SETTINGS: Settings = {
   // Follows the terminal theme, whose own default is dark — so an install that never touches
   // either setting keeps the dark chrome it has always had.
   appTheme: 'auto',
+  appDarkMode: 'system',
   uiScale: 1,
   windowTitleActiveSession: false,
   terminalTheme: 'nodeterm-dark',
@@ -2665,6 +2665,7 @@ export const DEFAULT_SETTINGS: Settings = {
   showResumeCard: false,
   canvasDots: true,
   boardRunningPulse: true,
+  reduceMotion: 'system',
   glassTint: null,
   glassBlurWhileMoving: true,
   usagePercentMode: 'remaining',

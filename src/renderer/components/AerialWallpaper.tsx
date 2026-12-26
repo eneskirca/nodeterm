@@ -1,24 +1,10 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { isAerialWallpaper, nextShuffleClip, normalizeWallpaper, parseAerialId } from '@shared/wallpaper'
 import { CANVAS_COVERED_ATTR } from '../lib/canvasCovered'
 import { WINDOW_ACTIVITY_ATTR } from '../lib/windowActivity'
 import { useSettings } from '../state/settings'
+import { useReducedMotion } from '../lib/useReducedMotion'
 import { useWallpaperBackground, wallpaperLayers } from '../state/wallpaper'
-
-const REDUCED_MOTION = '(prefers-reduced-motion: reduce)'
-const motionQuery = (): MediaQueryList | null =>
-  typeof window !== 'undefined' && typeof window.matchMedia === 'function' ? window.matchMedia(REDUCED_MOTION) : null
-
-function useReducedMotion(): boolean {
-  return useSyncExternalStore(
-    (onChange) => {
-      const q = motionQuery()
-      q?.addEventListener('change', onChange)
-      return () => q?.removeEventListener('change', onChange)
-    },
-    () => motionQuery()?.matches ?? false
-  )
-}
 
 /**
  * An aerial wallpaper (`aerial:` / `aerial-shuffle:`): the aerial's thumbnail still with a muted
@@ -54,6 +40,7 @@ export function AerialWallpaper({ board = false }: { board?: boolean }): React.J
   const still = useWallpaperBackground()
   const [clip, setClip] = useState<{ id: string; src: string } | null>(null)
   const ref = useRef<HTMLVideoElement>(null)
+  const syncPlayback = useRef<(() => void) | null>(null)
   // The last clip list core answered, and the clips that failed to load this episode.
   const clipsRef = useRef<string[]>([])
   const failedRef = useRef<Set<string>>(new Set())
@@ -87,6 +74,7 @@ export function AerialWallpaper({ board = false }: { board?: boolean }): React.J
       if (reduced || away || (!board && root.hasAttribute(CANVAS_COVERED_ATTR))) el.pause()
       else void el.play().catch(() => {})
     }
+    syncPlayback.current = sync
     sync()
     document.addEventListener('visibilitychange', sync)
     const watch = new MutationObserver(sync)
@@ -95,6 +83,7 @@ export function AerialWallpaper({ board = false }: { board?: boolean }): React.J
       attributeFilter: board ? [WINDOW_ACTIVITY_ATTR] : [WINDOW_ACTIVITY_ATTR, CANVAS_COVERED_ATTR]
     })
     return () => {
+      syncPlayback.current = null
       document.removeEventListener('visibilitychange', sync)
       watch.disconnect()
     }
@@ -132,7 +121,7 @@ export function AerialWallpaper({ board = false }: { board?: boolean }): React.J
         const next = nextShuffleClip(usable, from)
         if (next === from && ref.current) {
           ref.current.currentTime = 0
-          void ref.current.play().catch(() => {})
+          syncPlayback.current?.()
         } else {
           setClip((c) => (c?.id === playing ? (next ? { id: playing, src: next } : null) : c))
         }

@@ -1,32 +1,24 @@
 import { describe, it, expect } from 'vitest'
-import { isLiquidGlass, resolveAppTheme, type AppThemePref } from './appTheme'
+import { isLiquidGlass, resolveAppTheme } from './appTheme'
 
 describe('resolveAppTheme', () => {
-  it('follows the terminal theme on auto', () => {
-    expect(resolveAppTheme('auto', true)).toBe('dark')
-    expect(resolveAppTheme('auto', false)).toBe('light')
+  it('follows the system color scheme', () => {
+    expect(resolveAppTheme('system', true)).toBe('dark')
+    expect(resolveAppTheme('system', false)).toBe('light')
   })
 
-  it('honours an explicit choice whatever the terminal theme is', () => {
-    expect(resolveAppTheme('dark', false)).toBe('dark')
-    expect(resolveAppTheme('light', true)).toBe('light')
+  it('honors an explicit override in either system appearance', () => {
+    expect(resolveAppTheme('on', false)).toBe('dark')
+    expect(resolveAppTheme('off', true)).toBe('light')
   })
 
-  // settings.json is hand-editable and travels between versions; dark is what every existing
-  // install renders, so an unreadable value must land there rather than flipping the app white.
-  it('falls back to dark for an unrecognised preference', () => {
-    expect(resolveAppTheme('sepia' as AppThemePref, true)).toBe('dark')
-    expect(resolveAppTheme(undefined as unknown as AppThemePref, false)).toBe('dark')
+  it('follows the system for missing or unrecognized preferences', () => {
+    expect(resolveAppTheme('sepia', true)).toBe('dark')
+    expect(resolveAppTheme(undefined, false)).toBe('light')
   })
 })
 
-describe('Liquid Glass appearance', () => {
-  it('follows the terminal theme for its light/dark base, like auto', () => {
-    expect(resolveAppTheme('liquid-glass', true)).toBe('dark')
-    expect(resolveAppTheme('liquid-glass', false)).toBe('light')
-  })
-  it('is on only for the liquid-glass value', () => {
-    expect(isLiquidGlass('liquid-glass')).toBe(true)
-    for (const v of ['auto', 'dark', 'light', undefined, true]) expect(isLiquidGlass(v)).toBe(false)
-  })
+it('enables Liquid Glass only for the liquid-glass value', () => {
+  expect(isLiquidGlass('liquid-glass')).toBe(true)
+  for (const v of ['auto', 'dark', 'light', undefined, true]) expect(isLiquidGlass(v)).toBe(false)
 })

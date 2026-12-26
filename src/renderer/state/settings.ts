@@ -1,5 +1,19 @@
 import { create } from 'zustand'
 import { DEFAULT_SETTINGS, type Settings } from '@shared/types'
+import type { SystemPreference } from '@shared/system-preference'
+import { APP_COLOR_SCHEME_CACHE, appColorScheme } from '../lib/appTheme'
+import { readLocal, removeLocal, writeLocal } from '../lib/localStore'
+
+function readCachedDarkMode(): SystemPreference {
+  const scheme = readLocal(APP_COLOR_SCHEME_CACHE)
+  return scheme === 'dark' ? 'on' : scheme === 'light' ? 'off' : 'system'
+}
+
+function cacheDarkMode(mode: SystemPreference): void {
+  const scheme = appColorScheme(mode)
+  if (scheme === 'light dark') removeLocal(APP_COLOR_SCHEME_CACHE)
+  else writeLocal(APP_COLOR_SCHEME_CACHE, scheme)
+}
 
 interface SettingsState {
   settings: Settings
@@ -46,7 +60,7 @@ if (typeof window !== 'undefined') {
 }
 
 export const useSettings = create<SettingsState>((set, get) => ({
-  settings: DEFAULT_SETTINGS,
+  settings: { ...DEFAULT_SETTINGS, appDarkMode: readCachedDarkMode() },
   hydrated: false,
 
   async flush() {
@@ -59,8 +73,12 @@ export const useSettings = create<SettingsState>((set, get) => ({
   },
 
   async hydrate() {
-    const s = await window.nodeTerminal.settings.load()
-    set({ settings: { ...DEFAULT_SETTINGS, ...s }, hydrated: true })
+    // Boot loads settings before mounting the canvas. Its own hydration path can reuse that read.
+    if (get().hydrated) return
+    const saved = await window.nodeTerminal.settings.load()
+    const settings = { ...DEFAULT_SETTINGS, ...saved }
+    cacheDarkMode(settings.appDarkMode)
+    set({ settings, hydrated: true })
   },
 
   update(patch) {
@@ -72,7 +90,19 @@ export const useSettings = create<SettingsState>((set, get) => ({
     if ('agentLaunchMode' in patch) {
       next.vanillaLaunchDefault = patch.agentLaunchMode === 'subscription'
     }
+    if (next.appDarkMode !== get().settings.appDarkMode) cacheDarkMode(next.appDarkMode)
     set({ settings: next })
     scheduleSave(next)
   }
 }))
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (event) => {
+    if (event.key !== APP_COLOR_SCHEME_CACHE && event.key !== null) return
+    const appDarkMode = readCachedDarkMode()
+    if (pendingSave) pendingSave = { ...pendingSave, appDarkMode }
+    useSettings.setState(({ settings }) =>
+      settings.appDarkMode === appDarkMode ? {} : { settings: { ...settings, appDarkMode } }
+    )
+  })
+}
