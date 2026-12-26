@@ -30,6 +30,10 @@ plain `npm install` under a stock Node 26 with node-gyp 12 otherwise fails with 
 
 `npm run server:dev` boots the Server Edition (browser UI) if you are working on that surface.
 
+Linux arm64 is a release target, like Linux x64. Setup is the same on an arm64 host: `npm install`
+compiles node-pty and smart-whisper on both architectures. `npm run dist:linux` packages for the
+architecture of the host. Gate x64-only code on `process.arch` and keep a fallback for arm64.
+
 **If `src/main/node-pty-patch.test.ts` is red, your `node_modules` is unpatched — not your code.**
 Run `npm run rebuild`. node-pty 1.1.0 leaks a pty device per spawn on macOS
 ([node-pty#950](https://github.com/microsoft/node-pty/issues/950)) and, on Windows, leaves a
