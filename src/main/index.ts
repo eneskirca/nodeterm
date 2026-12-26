@@ -2510,8 +2510,12 @@ app.whenReady().then(async () => {
     onUpdateReady: (version) => {
       trayState.updateReady = version
       backgroundTray?.update({ ...trayState })
-    }
+    },
+    // The switch as it stands at boot (issue #898); later changes arrive through `onChange` below.
+    autoInstallUpdates: settingsStore.get().autoInstallUpdates
   })
+  // Settings → Updates takes effect without a restart (issue #898).
+  settingsStore.onChange((s) => updater?.setAutoInstallUpdates(s.autoInstallUpdates))
   // Prepare-for-update (Windows session host, issue #829). The user confirmed the whole flow in
   // its own dialog, so the quit at its end skips the ordinary quit confirmation, like the
   // restart-to-update above.

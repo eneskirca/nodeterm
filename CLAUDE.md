@@ -11630,7 +11630,20 @@ Rules a refactor must not undo (pure + tested: `shared/update-gate.ts`, `rendere
 - The mandatory policy is re-read every 6 h (one 60 s retry after an empty/failed first read); release
   highlights come from the feed's `releaseNotes` or `/v1/check` `update.notes` + `latestVersion`.
 Server Edition: no updater (stubs; `onInstalling`/`onFlushRequest` are documented no-ops). Mobile: N/A.
-The "auto-download off" setting is NOT here — that is PR #956's.
+**`settings.autoInstallUpdates`** (Settings → Updates, default ON, issue #898; desktop only, the row
+is hidden in the Server Edition) switches self-install off: the feed is still checked and the card
+shows the Download link (`manual: true`). Only a literal `false` counts (`installsItself`);
+`UpdaterHandle.setAutoInstallUpdates` applies a change live. Rules that must hold:
+- Off means NO download on any path: `autoDownload` and the gate's explicit `downloadUpdate()` for a
+  release newer than the staged one. A download already running finishes and is offered as usual.
+- **On macOS `autoInstallOnAppQuit` stays ON even while the setting is off.** There it is the
+  hand-off of a finished download to Squirrel.Mac, which `restartToUpdate` waits for; clearing it
+  under a running download leaves "Restart to update" on Preparing… until it times out. So on macOS
+  such a download still installs on quit (the Settings text says so); NSIS/AppImage re-read the flag.
+- A flip re-announces the version (`gate.reannounce()`), and `updates.getStaged()` also answers a
+  manual announcement (`manual: true`), because the gate says each version once.
+- A MANDATORY update that must be downloaded by hand (setting off, .deb/.rpm, Windows beta) keeps the
+  non-dismissible `required` card with a Download link, whichever of policy / update arrives first.
 
 **Backend check feed** (`src/core/check.ts`, successor to the static `announcements.json`): the
 **main process** calls `GET https://api.nodeterm.dev/v1/check?deviceId=&version=&os=&arch=&channel=stable&plan=`

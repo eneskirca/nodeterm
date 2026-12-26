@@ -2485,6 +2485,10 @@ export interface Settings {
    *  The auto-update "Restart to update" flow never asks — that decision was already made.
    *  Settings → Behavior. */
   confirmBeforeQuit: boolean
+  /** Download updates by themselves and install them on quit (issue #898). Off: the app still
+   *  checks, and shows the update card with a Download link instead. Only a literal `false`
+   *  switches it off (`installsItself`). Settings → Updates; desktop only. */
+  autoInstallUpdates: boolean
   /** Windows/Linux "background mode": closing the window hides it to the notification-area tray
    *  instead of quitting, so the phone relay host, hook server, notifications and updater keep
    *  running — the analogue of macOS keeping the app in the Dock. `'auto'` (default) = on for
@@ -2716,6 +2720,8 @@ export const DEFAULT_SETTINGS: Settings = {
   // Confirm-before-quit default ON: sessions survive a quit anyway, but an accidental ⌘Q
   // tears down every window at once; the toggle is one switch away for who finds it noisy.
   confirmBeforeQuit: true,
+  // Auto-install default ON: what every build did before the option existed.
+  autoInstallUpdates: true,
   // Background mode 'auto' = on for Windows (the tray is always there), off for Linux.
   runInBackgroundOnClose: 'auto',
   // macOS Notch HUD default ON (guarded to darwin at runtime; a no-op elsewhere).
@@ -3070,8 +3076,9 @@ export interface UpdateInfo {
   version: string
   notes?: string
   /**
-   * The update cannot self-install and must be downloaded manually (Linux .deb/.rpm: no
-   * APPIMAGE env, so electron-updater's quitAndInstall would throw). The card shows a
+   * The update will not self-install and must be downloaded manually (Linux .deb/.rpm: no
+   * APPIMAGE env, so electron-updater's quitAndInstall would throw; or the user switched
+   * `Settings.autoInstallUpdates` off). The card shows a
    * download link instead of the download-progress/restart flow. Absent/false = self-installs.
    */
   manual?: boolean
@@ -3124,9 +3131,10 @@ export interface UpdateApi {
   onInstalling(listener: (s: UpdateInstalling) => void): () => void
   /**
    * The update main already staged this run (announced once), or null. A renderer that loads after
-   * that one-time `onDownloaded` — ⌘R, a window recreated after a crash — asks on mount.
+   * that one-time `onDownloaded` — ⌘R, a window recreated after a crash — asks on mount. With
+   * nothing staged it is the update announced as a manual download (`manual: true`), if any.
    */
-  getStaged(): Promise<{ version: string; notes: string } | null>
+  getStaged(): Promise<UpdateInfo | null>
   /** Trigger a manual update check. */
   check(): void
   /** The running app version. */
