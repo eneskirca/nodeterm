@@ -50,6 +50,21 @@ export const STATE_LABEL: Record<StatusKind, string> = {
   unknown: 'Unknown'
 }
 
+/** The label of a row with no live state whose last known state is `done` (issue #1523): it stays
+ *  in Unknown, and says the Done is remembered, not reported. */
+export const LAST_KNOWN_DONE_LABEL = `Last known: ${STATE_LABEL.done}`
+
+/**
+ * Whether the row SHOWS that label as text, not only on hover (`SessionRow`). An unread row does
+ * not: its check already says the turn finished. A row lifted to Running by its subagents carries
+ * no `lastSeenState`, so it does not either.
+ */
+export function showsLastKnownDone(
+  row: Pick<SessionRowVM, 'statusKind' | 'lastSeenState' | 'unread'>
+): boolean {
+  return row.statusKind === 'unknown' && row.lastSeenState === 'done' && !row.unread
+}
+
 /**
  * The status-MODE section a row falls in. Distinct from `StatusKind` (which drives the project-mode
  * dot/glyph) because a section also reflects the `unread` mark: a finished turn you have not looked
@@ -78,6 +93,11 @@ const STATUS_GROUP_LABEL: Record<StatusGroup, string> = {
  * matching the project-mode glyph) → `unread` (finished/settled but unlooked-at) → `idle` (a
  * finished turn already seen) → `unknown` (no hook signal). So a finished-and-unread session lands
  * in Unread, a working one stays in Running even if flagged, and a read-done one is Idle.
+ *
+ * A remembered state never picks the section (issue #1523). After a quit and reopen nothing has
+ * reported yet, so every read row is Unknown, one last known `done` included: it may have started a
+ * turn or stopped at an approval while the app was closed, and Idle would hide that until someone
+ * answered it. The row says "Last known: Done" instead (`showsLastKnownDone`).
  */
 export function sessionStatusGroup(kind: StatusKind, unread: boolean): StatusGroup {
   if (kind === 'attention') return 'attention'
@@ -268,6 +288,10 @@ export function sessionStateAgeLabel(
   return clock === 'transition' ? relativeTime(updatedAt, nowMs) : `seen ${relativeTime(updatedAt, nowMs)}`
 }
 
+function lastKnownSentence(state: AgentState | undefined): string {
+  return state ? ` Last known state: ${STATE_LABEL[sessionStatusKind(state)]}.` : ''
+}
+
 /** The age label's tooltip. Pure, so the wording is pinned beside the label. */
 export function sessionStateAgeTitle(
   label: string,
@@ -276,9 +300,12 @@ export function sessionStateAgeTitle(
 ): string {
   if (clock === 'transition') return `Entered this state ${label}`
   const when = label.replace(/^seen /, '')
-  if (clock === 'seen') return `Last hook event ${when}. The current state is unknown until the agent reports one.`
-  const what = lastSeenState ? ` (${STATE_LABEL[sessionStatusKind(lastSeenState)]})` : ''
-  return `Last hook event ${when}${what}, before nodeterm restarted. The current state is unknown until the agent reports again.`
+  if (clock === 'seen') {
+    return `Last hook event ${when}.${lastKnownSentence(lastSeenState)} The current state is unknown until the agent reports one.`
+  }
+  // The last-known state gets its own sentence: the last hook event may have been a stateless one
+  // (a SessionStart), so gluing the state to its time would name the wrong event.
+  return `Last hook event ${when}, before nodeterm restarted.${lastKnownSentence(lastSeenState)} The current state is unknown until the agent reports again.`
 }
 
 /**
@@ -309,7 +336,11 @@ export interface SessionRowVM {
   statusUpdatedAt?: number
   /** Which clock `statusUpdatedAt` is (see `StatusClockKind`); absent when there is none. */
   statusClock?: StatusClockKind
-  /** The state a RESTORED clock was for (display only — never the row's live state). */
+  /** For a row with NO live state: the last state a hook event asserted (`lastSeen.known ??
+   *  lastSeen.state`, restored or from this run). Display only — never the row's live state nor its
+   *  status-mode section; it picks the label, the visible hint (`showsLastKnownDone`) and the
+   *  tooltip wording. Absent for a session whose CLI announced
+   *  its exit (`sessionEnded`): a shell owns that pane now. */
   lastSeenState?: AgentState
   unread: boolean
   session?: string
@@ -368,14 +399,19 @@ export interface SessionGroup {
   ungrouped: SessionRowVM[]
 }
 
-function statusClockOf(
-  status: AgentNodeStatus | undefined
-): Pick<SessionRowVM, 'statusClock' | 'lastSeenState'> {
+function statusClockOf(status: AgentNodeStatus | undefined): Pick<SessionRowVM, 'statusClock'> {
   if (status?.lastEventAt !== undefined) return { statusClock: 'transition' }
   const seen = status?.lastSeen
   if (!seen) return {}
   // `restored` is set only on load and dropped by the first hook event of this run.
-  return seen.restored ? { statusClock: 'restored', lastSeenState: seen.state } : { statusClock: 'seen' }
+  return { statusClock: seen.restored ? 'restored' : 'seen' }
+}
+
+/** See `SessionRowVM.lastSeenState`. */
+function lastKnownStateOf(status: AgentNodeStatus | undefined): AgentState | undefined {
+  if (!status || status.state !== undefined || status.sessionEnded) return undefined
+  // `known` is the display-only hint; a clock saved before it existed carries only `state`.
+  return status.lastSeen?.known ?? status.lastSeen?.state
 }
 
 function toRow(
@@ -404,6 +440,7 @@ function toRow(
   // The status clocks belong to the session's own state. A row lifted to Running by its subagents
   // has no clock for THAT state, so it shows no age rather than the age of its finished turn.
   const ownClock = statusKind === sessionStatusKind(status?.state)
+  const lastSeenState = ownClock ? lastKnownStateOf(status) : undefined
   return {
     id: n.id,
     title: n.title,
@@ -412,10 +449,12 @@ function toRow(
     icon: n.icon,
     isAgent: !!n.agentId,
     statusKind,
-    stateLabel: STATE_LABEL[statusKind],
+    stateLabel:
+      statusKind === 'unknown' && lastSeenState === 'done' ? LAST_KNOWN_DONE_LABEL : STATE_LABEL[statusKind],
     // Transition clock first; the "last seen" one only while this run has seen no transition.
     statusUpdatedAt: ownClock ? (status?.lastEventAt ?? status?.lastSeen?.at) : undefined,
     ...(ownClock ? statusClockOf(status) : {}),
+    ...(lastSeenState ? { lastSeenState } : {}),
     unread: !!status?.unread,
     session: status?.session,
     // A dismissed cron/schedule entry is retained as a fact (the hibernation guard reads it) but
