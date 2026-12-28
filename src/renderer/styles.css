@@ -10493,6 +10493,12 @@ button.group-node__setup:disabled {
 .ss-meta__state-age { margin-left: auto; flex: 0 0 auto; font-variant-numeric: tabular-nums; }
 /* A clock restored from before the restart: a record of the past, drawn quieter than a live age. */
 .ss-meta__state-age--restored { font-style: italic; }
+/* "Last known: Done" (issue #1523): remembered, not reported, so the same muted italic and no
+   colour. It keeps its width; the project, host and folder before it ellipsize to make room (the
+   host does not shrink on any other row). */
+.ss-meta__last-known { margin-left: auto; flex: 0 0 auto; white-space: nowrap; font-style: italic; }
+.ss-meta__last-known + .ss-meta__state-age { margin-left: 0; }
+.ss-meta--last-known .ss-meta__ssh { display: block; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ss-ctx { font-size: 9.5px; padding: 0 5px; border-radius: 4px; color: #000; font-weight: 600; flex: 0 0 auto; }
 /* Out of FLOW, not merely invisible. Both buttons already appeared only on hover, yet they held
    46px of a 253px line — measured — away from the name at every other moment. Floated over the

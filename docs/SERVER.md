@@ -12,14 +12,39 @@ unchanged. It boots the same Electron-free core services (`src/core/`) through a
 
 ## Quickstart
 
-Host requirements: Linux, or macOS 12 Monterey or newer. Building the server runs the same
-`esbuild` binary Vite uses, and that binary needs macOS 12+ (see **Build from source** in the
-README) — a Big Sur Mac cannot build or run the Server Edition, but any browser on it can open
-one hosted elsewhere.
+Host requirements:
+
+- **Linux, or macOS 12 Monterey or newer.** Building the server runs the same `esbuild` binary
+  Vite uses, and that binary needs macOS 12+ (see **Build from source** in the README) — a Big
+  Sur Mac cannot build or run the Server Edition, but any browser on it can open one hosted
+  elsewhere.
+- **Node.js 22** with npm (what CI and the Docker image run), plus the C toolchain node-pty's
+  native build needs (`make`, `gcc`/`g++`, `python3`). On Debian/Ubuntu:
+  `sudo apt install -y build-essential python3`. On Fedora/RHEL:
+  `sudo dnf install -y make gcc gcc-c++ python3`.
+- **tmux.** It is what keeps a terminal's session alive across a server restart. The server
+  starts without it, but every terminal then falls back to a plain shell that ends with the
+  server process — no continuity. `sudo apt install -y tmux` (or your distro's package).
+
+On a Linux host, from a checkout of the repo:
 
 ```bash
-npm run server:dev
+npm ci --ignore-scripts   # dependencies only — skips the desktop app's Electron postinstall
+npm rebuild node-pty      # compile the terminal's native module for this Node
+npm run server:dev        # build the renderer + server bundle, then start the server
 ```
+
+`--ignore-scripts` is deliberate. The repo's `postinstall` belongs to the desktop app: it runs
+`electron-rebuild`, which downloads Electron's headers from `electronjs.org` and compiles the
+native modules for Electron. A headless server needs none of that, and on a network that blocks
+that host a plain `npm install` fails there. These are the same two commands the
+[installer](#one-line-install) and the [Dockerfile](#docker--dokploy) run. One thing they leave
+unbuilt is `smart-whisper`, the native module behind on-device [dictation](#dictation): dictating
+then answers "Local whisper is unavailable" instead of transcribing.
+
+On **macOS**, install with a plain `npm install` instead, as **Build from source** in the README
+describes. The two commands above would skip `scripts/patch-node-pty.mjs`, which that
+`postinstall` applies to fix a descriptor leak in node-pty's macOS spawn path.
 
 `server:dev` runs `npm run build` (renderer + core) then `npm run server:build`
 (bundles `src/server/main.ts` → `out/server/main.cjs` via esbuild) and finally
@@ -37,7 +62,10 @@ nodeterm-server listening on http 127.0.0.1:8443
 
 Open that URL, choose a password (min 8 chars), and you're signed in. The setup
 token is single-use and lives only in memory (never written to disk), so it's
-regenerated if the process restarts before setup completes.
+regenerated if the process restarts before setup completes. A link printed before a
+restart opens a page that sends you back to the console for the newest one. A password
+that is too short brings the form back with the reason, and the same link still works.
+Once a password exists the setup page is closed: it says so and links to the sign-in page.
 
 ### Headless setup (no interactive setup URL)
 

@@ -3824,8 +3824,9 @@ export function TerminalNode({
           // this remote node's id held by a session that is not on its host and did not join it —
           // nothing is offline, and "Try again" would refuse again while that session runs.
           // `new-only` too: a relay guest's create for a node it added found a session already
-          // running under that name and was refused (core/relay/scoped-guest-policy.ts).
-          if (unavailable === 'join-only' || unavailable === 'held-elsewhere' || unavailable === 'new-only') {
+          // running under that name and was refused (core/relay/scoped-guest-policy.ts). `ended`: this
+          // client ended the node while its create waited, so there is nothing to retry.
+          if (unavailable === 'join-only' || unavailable === 'held-elsewhere' || unavailable === 'new-only' || unavailable === 'ended') {
             setCo(termKey, {
               offline: false,
               spawnError: null,

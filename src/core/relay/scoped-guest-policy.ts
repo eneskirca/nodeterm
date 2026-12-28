@@ -242,6 +242,9 @@ const sessionArg0: Check = (a, s) => {
 }
 const readArg0: Check = (a, s) => decide(jail(a[0], s, true))
 const writeArg0: Check = (a, s) => decide(jail(a[0], s, false))
+/** A verb with no path argument that only serves a clone: reachable where this guest could clone at
+ *  all, i.e. where the shared project has a folder on this machine. */
+const needsRoot: Check = (_a, s) => (rootOf(s) ? OK : no(NO_ROOT))
 
 /** A git call whose FIRST argument is the working directory (every git verb but the ones below). */
 const gitCwd =
@@ -421,8 +424,12 @@ export const SCOPED: Readonly<Record<string, Check>> = Object.freeze({
   [IPC.gitStatus]: gitCwd(),
   [IPC.gitInit]: gitCwd(),
   [IPC.gitClone]: gitCwd(),
-  [IPC.gitCloneAbort]: pass,
-  [IPC.gitCloneDefaultParent]: pass,
+  // Cancels this guest's OWN clone and nothing else: the core ties a clone to the client that
+  // started it (git-service.ts `cloneAbort`), so no argument check is owed here. A guest of a
+  // project with no local folder can never clone, so it gets neither clone side channel (the
+  // second one answers with the host user's home directory).
+  [IPC.gitCloneAbort]: needsRoot,
+  [IPC.gitCloneDefaultParent]: needsRoot,
   [IPC.gitCommit]: gitCwd(),
   [IPC.gitPush]: gitCwd(),
   [IPC.gitPull]: gitCwd(),
@@ -681,6 +688,7 @@ function scopedExtraEvent(json: string, s: Scope): boolean | null {
   }
   const channel = m !== null && typeof m === 'object' ? (m as { channel?: unknown }).channel : undefined
   if (typeof channel !== 'string') return null
+  // This guest's own clone only: the core addresses progress to the client that started the clone.
   if (channel === IPC.gitCloneProgress) return true
   // A hosted team's shared-project list. Its VIEW_EVENTS entry admits it for a hosted team's viewers;
   // a Team Access guest is scoped to ONE project and must never learn another project's id.

@@ -1092,8 +1092,8 @@ Lifecycle, by intent:
   ignore", which are not the same fact: tmux's own exit 1 ("can't find session", `probeSaysAbsent`)
   is an ANSWER, while ssh's 255 / a 127 / a spawn error is a NON-answer with the session still
   running. A non-answer — and a node whose project has no master at all — is **recorded**
-  (`core/pending-remote-kills.ts`, atomic JSON under userData, keyed by `user@host` because several
-  projects share one host's tmux server) and settled the next time that host connects
+  (`core/pending-remote-kills.ts`, atomic JSON under userData, keyed by `user@host` plus the port
+  because several projects share one host's tmux server) and settled the next time that host connects
   (`SshProjectManager.settleOwedKills`, hung on the shared connect attempt so the REUSE branch pays
   too; an entry is dropped only on tmux exit 0 or 1). The delete itself is **never refused** over an
   unreachable host: the node is going, and a refusal strands it on the canvas with the same session
@@ -1104,6 +1104,61 @@ Lifecycle, by intent:
   node has since RESPAWNED under the same name — ending live work hours after the action that
   queued it, with nothing on screen connecting the two. A recycle still ATTEMPTS the remote kill;
   it just records nothing when it cannot land, exactly as before.
+  **A debt never outlives a respawn of its own name** (issue #1420). A debt can belong to a node
+  that still exists ("close project and end its sessions" keeps the nodes and its destroy is a
+  `delete`; an undo brings a deleted node back), so a remote spawn settles its own name FIRST
+  (`settleOwedKillBeforeSpawn` → `claimPendingRemoteKill`): old session ended, then the freshness
+  read (cache invalidated, so the node cold-starts), then the new one; no answer from the host
+  VOIDS the entry. Drain and spawn share one in-flight payment per `(host, name)`, and an owed
+  name is refused both EARLY joins (`remoteSessionConfirmed`, the relay's `still-connecting`). The
+  phone's attach never passes through `spawnNew`: `prepareRelayAttach` settles on its own.
+  That kill goes through the one `sshChildGate` (core, shared with main's runner), and its 6 s start
+  when it leaves the queue: sent all at once by a reopened project (measured, stock sshd, 40 nodes),
+  6 were refused and 6 nodes came back on their OLD sessions. **A REFUSED kill is not silence**
+  (`sshSessionRefused` → `KillAnswer` `'refused'`): it never ran and never will, so the entry is
+  KEPT and the node does NOT start (`unavailable: 'end-refused'`, Try again); only silence voids.
+  **A debt is written BEFORE its kill is sent, never after** (`requestRemoteKill`): a late write
+  lands after a respawn already settled the name, and ends that new session at a later connect.
+  (The node delete still writes late; every spawn waits on `ending` first.) A caller whose nodes
+  stay and may be live here passes `recordUndelivered: false`; a JOIN settles nothing.
+  **`SshProjectManager.killSessions` owes too** — it used to `return` with no master and discard
+  every exit status, so close-and-end, a project delete and the panel's kill read as done. The
+  host is the one the scope was last dialed at (`dialedHosts`) or the persisted endpoint
+  (`initSshProject`'s `savedProjects`); an unknown host records nothing rather than guess. It dials nothing itself.
+  **The manager's runner never invents an exit status** (`sshRunExitCode`): a child killed on
+  timeout has `code: null`, the old `?? 1` made that tmux's "can't find session", and
+  `settleOwedKills` then deleted every debt it drained over a hung link.
+  **A debt is PAID WITH ITS AGE** (`remoteTmuxKillOwedArgs`, issue #1420). An SSH project's file
+  lives on the host, so every computer names the same `nt-<id>`: a request made here while the host
+  was unreachable used to end, at this machine's next connect, the session another computer had
+  since started. The drain and the claim send how long ago the request was recorded (`at`, taken
+  when the kill leaves the queue) and the HOST compares it with `#{session_created}` by its own
+  clock, so clock skew cancels. Only a session older than the request by `REMOTE_KILL_AGE_MARGIN_S`
+  is ended. Newer = `'spared'` (exit 96): the entry is dropped, the session stays, a claim's node
+  attaches to it. Gone or absent = settled. A start time the host cannot read (exit 97) = no answer:
+  kept by the drain, voided by a claim like any silence. Absence is asked FIRST (`has-session`),
+  because `display-message -t '=name:'` answers a missing session with an empty line and exit 0. A
+  kill sent the moment it is asked for carries no age: it IS the request. An entry dated in the
+  future is dropped unsent, so `at` must stay a real `Date.now()`.
+  **Entered counts like started, and the last step is ONE tmux command.** The same line compares
+  `#{session_last_attached}` (empty = never), because the other computer usually ATTACHES to the
+  session that was still there, and because a kill that timed out on a frozen link still lands at
+  the thaw, together with the terminal that started again. Measured over a real sshd, 40 runs a
+  line, terminals closed: undated kill 0 to 12 (by load), start-only test 37 to 40 (it runs longer,
+  so the terminal always attached first), attach test in shell alone 3, this line 0. So the kill is
+  `if-shell -F` on the session's id ("nobody attached since my read"), with the plain kill as the
+  fallback for a tmux without it. The undated kill keeps the race (a refresh repairs it) and must
+  not get this test: a node deleted seconds after it was opened would be left running.
+  **The debt's key carries the PORT** (`RemoteKillHost`, built only by `remoteKillHost(conn)`, 22
+  when the connection names none). `user@host` alone is several machines when each container or VM
+  sits behind its own forwarded port, and a request for one was paid to whichever connected next.
+  Every writer and asker passes the port: the drain, `killSessions` (live conn, else the persisted
+  endpoint, else the one last dialed), the node delete (`RemoteNodeOwner.port`), the claim and the
+  relay's owed check. An entry WITHOUT a port predates this and stays owed on every port of its
+  host; the in-flight and "paid a moment ago" marks match by the same rule (`owedAt`), never by an
+  exact key. `sshHostKey` stays portless on purpose (it scopes accounts to a remote `$HOME`). Not
+  in the key, by decision: a jump host (free-form extra options) and what an ssh config alias
+  resolves to (the alias is compared as typed).
 - **A remote node is NEVER spawned locally** (`PtyCreateOptions.requireRemote`). `sshRemote` says
   "here is the master to run over"; `requireRemote` says "and if there isn't one, spawn NOTHING".
   Without it, a create with no `sshRemote` falls through to core's local tmux/plain-shell branches
@@ -1657,6 +1712,60 @@ Two additive changes, and the rules that keep them safe:
   - **CLOSED projects are never dialed**, and neither is a project that already has a master or an
     attempt in flight. `closeProject` is non-destructive, so a closed tab is the user saying "not
     now".
+
+### A big SSH project at the host's session limit: four rules behind one late launch
+
+Measured 2026-12-26 on an SSH project with 86 terminals (host raised to `MaxSessions 64`): right-click
+→ New Claude Code opened the terminal at once and typed the launch line about **30 s** later (two
+runs: 30 s and 33 s; shell prompt at 4.8 s, Claude's UI 0.7 s after the line). Four things stacked.
+Each has its own rule now, and each rule is only safe for the reason written beside it.
+
+1. **The master was full** (63 pty channels on a 64-session connection). A terminal holds a session
+   channel for life, so from then on EVERY exec child is told `Session open refused by peer`, cannot
+   become the master either (`ControlSocket … already exists, disabling multiplexing`) and performs
+   a full login of its own: 5,289 `no more sessions` lines in 20 minutes, ~285 logins a minute.
+   **Rule (`core/remote-ssh/overflow-master.ts`, `SshOverflow`):** after a refusal, later exec
+   children name a second control path (`<id>.x.sock`); OpenSSH makes the first of them that
+   path's persistent master and the rest mux over it. Real sshd (`MaxSessions 10`, master holding
+   10 sessions), the real runner: 20 commands went from **20 logins / 4.1 s** to **2 logins / 0.6 s**,
+   and a burst of 12 cost no login at all. It only decides which path an argv names, and four
+   limits keep every failure at what a full master already did: it is entered only on PROOF that a
+   child can log in by itself (refused, yet came back with its own status — a password host never
+   proves that and never moves); never when the path would not fit `sun_path` (ssh treats a too-long
+   `ControlPath` as fatal, not as "connect directly"); a child that got no answer or ssh's own 255
+   on that path sends the rest back to the primary for `OVERFLOW_BACKOFF_MS`; and such a 255 is
+   reported `refused`, exactly what the same child reads as on the full primary (a refused kill
+   keeps its debt — moving a child must not change that answer). One child re-asks the primary
+   every `OVERFLOW_HOLD_MS`. Only plain exec children move — never the master, `-O …`, the
+   `ControlMaster=no` liveness round trip, a terminal, or scp. The runner turns an `-O exit` for a
+   master into one for its overflow too, so no exit site has to know it exists. OpenSSH only.
+2. **Idle transcript polls were most of the traffic**: 82 tracked sessions, one exec each, asked
+   for 8.2 execs/s and got ~4.1/s. **Rule (`main/remote-context-tail.ts`):** idle sessions on one
+   connection share ONE size probe (`transcriptSizesCommand` — generated shell, run under a real
+   `/bin/sh` in its test) and only a file that grew gets its own read. The probe never moves an
+   offset; a failed, short or malformed reply falls back to the per-session reads; `absent` and
+   `unknown` are different answers; a hot session, a failing one and a lone one keep their own read.
+3. **The exec gate was strict FIFO**, so one thing the user was waiting on queued behind ~9 s of
+   polls. **Rule (`ssh-child-gate.ts`):** a child is `interactive` (the default) or `background`.
+   Background work has its own line, at most `limit − SSH_CHILD_INTERACTIVE_RESERVE` slots, and is
+   overtaken for at most `SSH_CHILD_BACKGROUND_MAX_WAIT_MS` — after that it is served in arrival
+   order, so a busy user cannot starve the context meter. **A poll is tagged at its source**
+   (`RemoteFile.runPoll` → `remoteFileOver`), not at each call site; a new periodic remote read owes
+   the same tag, and anything a person is waiting for stays interactive.
+4. **The launch barrier's save needs no network but still waited for it**: it is `localOnly`, yet
+   it queues on the FIFO `saveChain` behind ordinary saves, each awaiting a mirror read + write.
+   (Read from the code and seen as project.json round trips ~10 s apart; not timed in isolation.)
+   **Rule (`WorkspaceStore.localSaveWaiting`):** while a local-only save is queued, a network leg
+   that has NOT started stands aside — the remaining projects of an ordinary save, the write after
+   a mirror's rescue read, a poll — and the mirror is owed (`unmirrored`), which is the state a
+   dropped write and every local-only save already leave; the next ordinary save or the 15 s poll
+   pays it. A leg already on the wire is never abandoned, the rescued nodes are still announced,
+   an unreconciled entry is still read before it is ever written, and the connect-time reconcile
+   never stands aside.
+
+Not measured: the end-to-end delay on a desktop build with all four in place.
+**Surfaces:** desktop only. The Server Edition has no SSH-project manager (the gate and the store
+rule are in core and inert there); the mobile companion does not go through any of it.
 
 ### When a freshness verdict was a GUESS: the late cold-start check
 
@@ -4013,6 +4122,42 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   foreground on that pty and reads as foreign; a node whose TUI attaches to a daemon-hosted session
   gets no hook events at all (they were never posted under its id). Mobile: N/A (the mirror simply
   stops receiving foreign events).
+- **An agent CLI started inside ANOTHER built-in agent's node does not speak for it** (issue
+  #1525; `core/agents/nested-agent-origin.ts`). The route decides the agent, so `/hook/codex` never
+  reached the claude gate above: a Claude node's claude ran `codex exec` (a Codex review), codex
+  inherited the pane's env, and its `codex.sh` posts turned the working Claude node into `done` with
+  codex's thread id until claude's next event (reproduced on v0.5.3; one field session stayed that
+  way for hours, cause unknown). The child also inherits the pane's
+  `NODETERM_AGENT_ID` — the one durable statement of the node's agent (`buildPtyEnv`,
+  `remoteHookEnvArgs`; tmux keeps it across app restarts, unlike any in-memory map) — and every
+  NON-claude managed script now posts it as `nodeterm_agent_id`. The hook server drops the event
+  before either listener when the route agent and that label are both BUILT-IN agents and differ.
+  Never judged: claude events (the pane-origin gate owns them, and Cursor legitimately runs
+  `claude.sh` in its own node), a `custom:<uuid>` label (a custom agent on the codex harness posts to
+  `/hook/codex`), and an absent or malformed label (older script, plain terminal, older pane) — fail
+  open. Under the shared app-server the thread-identity prelude re-exports the RECORD's agent, so a
+  rebound hook reports its real node's agent even when the daemon inherited a Claude pane's env.
+  claude's script is byte-identical. **Typed by hand is not nested**: when
+  the label names another built-in agent, the script also posts the tty and foreground flag of the
+  agent that ran the hook (first non-shell ancestor; codex starts hooks in a new session, so the
+  hook's own tty is empty), and one in the foreground of the node's pane is delivered through the
+  same pane-origin gate. MEASURED on codex-cli 0.163.0, Linux: typed in the pane = `+` on the pane
+  tty, under claude's Bash tool = tty `?`. Known residuals: where `ps` cannot answer (Git Bash,
+  BusyBox) or the hook is a shared daemon's child, a hand-typed agent still reads as nested; a
+  nested agent with the SAME label (`codex exec` in a Codex node that runs codex with its own env)
+  or inside a custom-agent or plain-terminal node is not caught; opencode's plugin posts
+  on its own and does not send the label. Desktop local + SSH and Server Edition share the script
+  and the hook server (no shell wiring); Mobile: N/A.
+  **The label must never be INHERITED** (`core/agents/pane-agent-env.ts`): the shared tmux server's
+  global env is the env of the client that started it, and the local client carries the hook env,
+  so a server a Claude node started handed `NODETERM_AGENT_ID=claude` — and the canvas-control grant
+  and the permission wait — to every later plain terminal (measured on tmux 3.7c,
+  `pane-agent-env.realtmux.test.ts`). A codex typed into that terminal was then dropped by the rule
+  above. Every session PtyManager creates, local tmux and SSH alike, now names all three on `-e`,
+  EMPTY when the node has none (`withClearedPaneAgentEnv`), the way `NODETERM_NODE_ID` has always
+  been named; `buildPtyEnv` also deletes the three from the app's own inherited env. `-e`, not
+  update-environment: it holds on a server an older build started, on the remote conf, and on the
+  host socket an SSH project shares with a nodeterm running on that host.
 - **Per-node hook identity** (`src/core/agents/node-auth-*.ts`, `node-token-*.ts`,
   `node-identity-policy.ts` — full write-up in **`docs/node-identity.md`**) — the shared bearer proves
   "a session on this machine", never *which* session, so every node also gets a capability derived
@@ -4327,6 +4472,15 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
     on an entry whose state is already unknown), so the store's in-place fast path must not take it:
     it replaces the entry (the row loses `restored` and re-sorts at once) without stamping
     `lastEventAt` (an unknown state is not an idle clock).
+  - **A remembered `done` is said on the row, never acted on (#1523).** `lastSeen.known` is the last
+    event's state, or a `done` kept across stateless events (`nextLastSeen`; only `done` is carried, because
+    `waitingBeforeRestart` reads the same row field). A row with no live state and `known ?? state`
+    of `done` stays under **Unknown** and shows "Last known: Done" as text on its meta line, in both
+    grouping modes (`showsLastKnownDone`; not on an unread row, whose check already says finished).
+    `SessionEnd` clears it. **Do not move the row to Idle:** the value is a guess that nothing
+    expires. A session that woke while the app was closed and stopped at an approval sends no hook
+    until someone answers, so Idle would hide it for as long as nobody looks. For the same reason
+    `sessionStatusGroup` takes no remembered state and no gate may read `known`.
   - **Eco never reads it** (so `idleKnown` and `planHibernation` are unchanged). Even a proven-idle
     prompt after boot would not be enough: the background-task stamp and the subagent cards Eco
     also needs are transient and cannot be rebuilt after a restart, and `/exit` kills both
@@ -4359,6 +4513,20 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   - Surfaces: Desktop full; Server Edition per browser profile (localStorage, like `unread`); relay
     tabs keep a keyless store and persist nothing; kanban has no clock-ordered view, so nothing to
     wire there; Mobile N/A (its own state).
+  - **A session whose background subagents still work reads Running (#1502): sidebar only.**
+    Claude's `Stop` ends the parent's turn while its async subagents run, so its own state says
+    `done` (or nothing, after a reload replays the cards). `toRow` lifts such a row to `working`
+    when the sidebar's lookup (`fanoutWorksFor` over `useAgentNodes`) holds a `working` card of
+    this node AND this session, and only a READ row: `waiting`/`blocked` stay attention, an unread
+    result stays under Unread, an unknown row last seen waiting/blocked is left alone, and so is
+    one whose CLI is known gone (`dropped`/`hibernated`/`paused`/`sessionEnded`). A lifted
+    row has NO clock (its clocks describe the finished turn): no age, last in Running. It is
+    released by whatever ends or drops the card: the subagent's end, `SessionEnd` or node removal
+    (`clearForParent`), and for an end that never arrives `sweepStaleWorking`, 20 min after the
+    card's last streamed chunk. Relay tabs are excluded (no cards in this store). The canvas badge,
+    the kanban badge and its Running chip (`cardBadge`), the notch and the status mirror the phone
+    reads still show the session's OWN state; lifting one of them needs the same decay first.
+    Tests: `sessionList.test.ts`, `SessionsSidebar.fanout.test.tsx`.
 - **Session name ⇄ node title** — **two lists, because the two directions are separate facts**:
   `TITLE_READ_CAPABLE` (`canReadTitle` — claude, **codex**, grok, **gemini**) is the READ leg,
   `RENAME_CAPABLE` (`canRename` — claude, grok) the WRITE leg, and **read ⊇ write** is an invariant
@@ -6950,6 +7118,16 @@ bridges enter live state only via `appendBridgeEdges`) and the server
     transcript view, `chat.readTranscript`). The **usage indicator** is per account (`claude-usage.ts`: scoped Keychain
     service only for managed accounts, then their credentials file; popover lists a row per account with **System**
     first). **Remote (SSH host) accounts are included** — see **Remote usage** below.
+    An access token lives ~8 h and only Claude Code renews it; the usage endpoint answers an expired
+    one with a 429, so it is never sent (`ClaudeUsage.loginExpired`). The popover's ⟳
+    (`usage:refresh`, never a poll) has the CLI renew an expired LOCAL managed/linked login
+    (`usage/claude-login-renewal.ts`); the system login is never touched. So `usage:refresh` STARTS
+    A PROCESS on the machine that owns the account: it stays host-only for every relay peer
+    (`usage:` in `HOST_ONLY_CHANNEL_PREFIXES`, pinned by `test/server/usage-refresh-relay-peer.test.ts`)
+    and is sent by the refresh button alone, never by a poll, a mount or a project switch. Measured
+    on 2.1.358 (not logged in): that run fires the account's `SessionStart`/`SessionEnd` hooks (the
+    managed script exits at its `NODETERM_NODE_ID` gate, which is why the child's env drops
+    `NODETERM_*`) and leaves one small transcript under `projects/<slug of the account dir>/`.
   - **Pickers** — New Claude exposes an account **submenu** (pane menu; flat entries in
     the dock; palette commands; TabBar sets the **per-project default**). A **local** project
     lists local accounts, an **SSH** project lists only accounts whose `host` matches its
@@ -11511,7 +11689,20 @@ Rules a refactor must not undo (pure + tested: `shared/update-gate.ts`, `rendere
 - The mandatory policy is re-read every 6 h (one 60 s retry after an empty/failed first read); release
   highlights come from the feed's `releaseNotes` or `/v1/check` `update.notes` + `latestVersion`.
 Server Edition: no updater (stubs; `onInstalling`/`onFlushRequest` are documented no-ops). Mobile: N/A.
-The "auto-download off" setting is NOT here — that is PR #956's.
+**`settings.autoInstallUpdates`** (Settings → Updates, default ON, issue #898; desktop only, the row
+is hidden in the Server Edition) switches self-install off: the feed is still checked and the card
+shows the Download link (`manual: true`). Only a literal `false` counts (`installsItself`);
+`UpdaterHandle.setAutoInstallUpdates` applies a change live. Rules that must hold:
+- Off means NO download on any path: `autoDownload` and the gate's explicit `downloadUpdate()` for a
+  release newer than the staged one. A download already running finishes and is offered as usual.
+- **On macOS `autoInstallOnAppQuit` stays ON even while the setting is off.** There it is the
+  hand-off of a finished download to Squirrel.Mac, which `restartToUpdate` waits for; clearing it
+  under a running download leaves "Restart to update" on Preparing… until it times out. So on macOS
+  such a download still installs on quit (the Settings text says so); NSIS/AppImage re-read the flag.
+- A flip re-announces the version (`gate.reannounce()`), and `updates.getStaged()` also answers a
+  manual announcement (`manual: true`), because the gate says each version once.
+- A MANDATORY update that must be downloaded by hand (setting off, .deb/.rpm, Windows beta) keeps the
+  non-dismissible `required` card with a Download link, whichever of policy / update arrives first.
 
 **Backend check feed** (`src/core/check.ts`, successor to the static `announcements.json`): the
 **main process** calls `GET https://api.nodeterm.dev/v1/check?deviceId=&version=&os=&arch=&channel=stable&plan=`

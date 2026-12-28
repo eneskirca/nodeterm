@@ -1,9 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { parseTranscriptPage, parseTranscriptWindow, transcriptPageCommand, transcriptWindowCommand } from './transcript-window'
+import {
+  chunkTranscriptPaths,
+  parseTranscriptPage,
+  parseTranscriptSizes,
+  parseTranscriptWindow,
+  TRANSCRIPT_SIZES_MAX_COMMAND_BYTES,
+  TRANSCRIPT_SIZES_MAX_PATHS,
+  transcriptPageCommand,
+  transcriptSizesCommand,
+  transcriptWindowCommand
+} from './transcript-window'
 
 const frame = (payload: string, status = 0): string => Buffer.from(payload + `\nNODETERM_READ_STATUS:${status}\n`).toString('base64')
 describe('strict transcript window framing', () => {
@@ -106,5 +116,104 @@ describe('paged transcript read (⌘M panel) framing', () => {
   })
   it.each([0, -1, 1.5, Infinity, 5 * 1024 * 1024 + 1])('rejects an invalid maxBytes %s', maxBytes => {
     expect(() => transcriptPageCommand('/fixture', null, maxBytes)).toThrow()
+  })
+})
+
+// The idle poll of MANY transcripts in one round trip (remote-context-tail.ts). One exec per
+// transcript is what saturated the ssh exec gate on an 86-terminal project: 82 idle sessions asked
+// for 8 execs a second and each waited ~9 s behind the others (measured 2026-12-26).
+describe('transcript sizes: strict reply parsing', () => {
+  it('reads one answer per path, in order: a size, absent, or unknown', () => {
+    expect(parseTranscriptSizes('0\n12\n-\n?\nNODETERM_SIZES_END\n', 4)).toEqual([0, 12, 'absent', 'unknown'])
+  })
+  it.each([
+    ['a cut-off stream (no end marker)', '12\n', 1],
+    ['fewer answers than paths', '12\nNODETERM_SIZES_END\n', 2],
+    ['more answers than paths', '12\n13\nNODETERM_SIZES_END\n', 1],
+    ['a line that is not an answer', '12 \nNODETERM_SIZES_END\n', 1],
+    ['a negative size', '-5\nNODETERM_SIZES_END\n', 1],
+    ['an unsafe integer', '99999999999999999999\nNODETERM_SIZES_END\n', 1],
+    ['output after the end marker', '12\nNODETERM_SIZES_END\nextra\n', 1],
+    ['a missing final newline', '12\nNODETERM_SIZES_END', 1],
+    ['an empty reply', '', 1]
+  ])('rejects %s', (_name, reply, count) => {
+    expect(() => parseTranscriptSizes(reply, count)).toThrow()
+  })
+  it('refuses to build a command for no path, or for more than one chunk holds', () => {
+    expect(() => transcriptSizesCommand([])).toThrow()
+    expect(() => transcriptSizesCommand(Array.from({ length: TRANSCRIPT_SIZES_MAX_PATHS + 1 }, (_, i) => `/p/${i}`))).toThrow()
+  })
+})
+
+describe('transcript sizes: chunking', () => {
+  it('keeps every path, in order, and bounds each chunk by count and by command bytes', () => {
+    const paths = Array.from({ length: 300 }, (_, i) => `/root/.claude/projects/-root-nodeterm/${String(i).padStart(4, '0')}.jsonl`)
+    const chunks = chunkTranscriptPaths(paths)
+    expect(chunks.flat()).toEqual(paths)
+    expect(chunks.every(c => c.length >= 1 && c.length <= TRANSCRIPT_SIZES_MAX_PATHS)).toBe(true)
+    // Long paths: the byte budget cuts before the count does. Linux caps ONE argv string at 128 KiB
+    // (MAX_ARG_STRLEN) and the whole remote command is one argv element of the local ssh.
+    const long = Array.from({ length: 64 }, (_, i) => `/${'d'.repeat(4000)}/${i}.jsonl`)
+    const longChunks = chunkTranscriptPaths(long)
+    expect(longChunks.flat()).toEqual(long)
+    expect(longChunks.length).toBeGreaterThan(1)
+    for (const c of longChunks) {
+      expect(Buffer.byteLength(transcriptSizesCommand(c))).toBeLessThanOrEqual(TRANSCRIPT_SIZES_MAX_COMMAND_BYTES)
+    }
+  })
+  it('gives a single over-long path a chunk of its own rather than dropping it', () => {
+    const huge = `/${'x'.repeat(TRANSCRIPT_SIZES_MAX_COMMAND_BYTES)}.jsonl`
+    expect(chunkTranscriptPaths(['/a.jsonl', huge, '/b.jsonl'])).toEqual([['/a.jsonl'], [huge], ['/b.jsonl']])
+  })
+  it('returns no chunk for no path', () => {
+    expect(chunkTranscriptPaths([])).toEqual([])
+  })
+})
+
+describe.skipIf(process.platform === 'win32')('transcript sizes command under a real /bin/sh', () => {
+  let dir: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'nt-sizes-')) })
+  afterEach(() => {
+    try { chmodSync(join(dir, 'locked.jsonl'), 0o600) } catch { /* not created by this test */ }
+    rmSync(dir, { recursive: true, force: true })
+  })
+  // cwd = the fixture dir, so a command substitution that escaped its quotes would leave its file
+  // where the assertion below looks.
+  const sh = (cmd: string): string =>
+    execFileSync('/bin/sh', ['-c', cmd], { encoding: 'utf8', cwd: dir, stdio: ['ignore', 'pipe', 'ignore'] })
+
+  it('answers size, absent and unknown per path, with hostile names kept as names', () => {
+    const plain = join(dir, 'plain.jsonl')
+    const empty = join(dir, 'empty.jsonl')
+    const hostile = join(dir, "it's $(touch pwned) `id` ;echo 99 #.jsonl")
+    const folder = join(dir, 'folder.jsonl')
+    const missing = join(dir, 'missing.jsonl')
+    writeFileSync(plain, 'x'.repeat(70_000))
+    writeFileSync(empty, '')
+    writeFileSync(hostile, 'é✓\n')
+    mkdirSync(folder)
+    const paths = [plain, missing, empty, hostile, folder]
+    const reply = sh(transcriptSizesCommand(paths))
+    expect(parseTranscriptSizes(reply, paths.length)).toEqual([70_000, 'absent', 0, Buffer.byteLength('é✓\n'), 'unknown'])
+    // Nothing in a path was executed.
+    expect(existsSync(join(dir, 'pwned'))).toBe(false)
+  })
+
+  // root reads through a 0000 mode, so the unreadable case is only observable as a normal user.
+  it.skipIf(process.getuid?.() === 0)('answers unknown for a file it may not read', () => {
+    const locked = join(dir, 'locked.jsonl')
+    writeFileSync(locked, 'secret')
+    chmodSync(locked, 0o000)
+    expect(parseTranscriptSizes(sh(transcriptSizesCommand([locked])), 1)).toEqual(['unknown'])
+  })
+
+  it('agrees with the windowed read about what "nothing new" means', () => {
+    const p = join(dir, 'grow.jsonl')
+    writeFileSync(p, 'abc\n')
+    const [size] = parseTranscriptSizes(sh(transcriptSizesCommand([p])), 1)
+    // A windowed read from that offset is the empty, non-initial read the poller treats as idle.
+    const window = parseTranscriptWindow(sh(transcriptWindowCommand(p, size as number, 1024)), 1024)
+    expect(window).toMatchObject({ initial: false, newOffset: size })
+    expect(window.data.length).toBe(0)
   })
 })

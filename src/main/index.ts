@@ -327,7 +327,7 @@ import {
 import { createReadRemoteCodexPage } from './remote-codex-chat-page'
 import { createRemoteContextTail } from './remote-context-tail'
 import { createRemoteSubagentTail } from './remote-subagent-tail'
-import { RemoteFile, type RemoteFileRef } from './remote-ssh/remote-file'
+import { remoteFileOver, type RemoteFileRef } from './remote-ssh/remote-file'
 import { createRemoteTitleReader } from './remote-title-reader'
 import {
   checkMasterArgs,
@@ -341,6 +341,7 @@ import { planRemoteWorkspacePoll } from './remote-workspace-poll'
 import { planSshPrewarm, runSshPrewarm } from '../core/remote-ssh/ssh-prewarm'
 import { sessionName } from '../core/tmux-naming'
 import { posixQuote, sshHostKey, type SshConnection } from '../shared/ssh'
+import { remoteKillHost } from '../core/pending-remote-kills'
 import { buildHandoff, type HandoffRemote } from './handoff'
 import { contextLinkShimPath, initContextLink, setNodeTranscript } from '../core/context-link'
 import { wireClaudePaneOrigin } from '../core/agents/claude-pane-origin'
@@ -668,7 +669,9 @@ ptyManager.setRemoteNodeOwner((nodeId) => {
   const ref = sshProjectManager?.refForProject(projectId)
   return {
     projectId,
-    hostKey: sshHostKey(ref?.conn ?? server),
+    // Host AND port: a debt for this node must be paid to this endpoint, not to another machine
+    // that shares its `user@host` behind a different port.
+    ...remoteKillHost(ref?.conn ?? server),
     remote: ref ? { conn: ref.conn, controlPath: ref.controlPath } : undefined
   }
 })
@@ -2510,8 +2513,12 @@ app.whenReady().then(async () => {
     onUpdateReady: (version) => {
       trayState.updateReady = version
       backgroundTray?.update({ ...trayState })
-    }
+    },
+    // The switch as it stands at boot (issue #898); later changes arrive through `onChange` below.
+    autoInstallUpdates: settingsStore.get().autoInstallUpdates
   })
+  // Settings → Updates takes effect without a restart (issue #898).
+  settingsStore.onChange((s) => updater?.setAutoInstallUpdates(s.autoInstallUpdates))
   // Prepare-for-update (Windows session host, issue #829). The user confirmed the whole flow in
   // its own dialog, so the quit at its end skips the ordinary quit confirmation, like the
   // restart-to-update above.
@@ -3094,9 +3101,9 @@ app.whenReady().then(async () => {
   // (so reads reuse the live master); resolved lazily — sshProjectManager is created below but
   // these are only invoked once a remote hook POST arrives, long after init. Fail-open: a read
   // before the manager exists returns a non-zero code (RemoteFile maps that to empty).
-  const remoteFile = new RemoteFile((args) =>
-    sshProjectManager ? sshProjectManager.sshRun(args) : Promise.resolve({ code: 1, stdout: '' })
-  )
+  // `remoteFileOver` also decides the queue each read stands in: the context tails' polls are
+  // background, a read a person asked for (⌘M, search, a title) is not — see `SshChildPriority`.
+  const remoteFile = remoteFileOver(() => sshProjectManager)
   const remoteContextTail = createRemoteContextTail(win, remoteFile, { onTaskNotification, onToolResult, onTurnInterrupted, onRemoteControl })
   const remoteCodexContextTail = createRemoteContextTail((usage) => {
     const scoped = remoteCodexContext.publish(usage)
@@ -5263,6 +5270,7 @@ app.whenReady().then(async () => {
   // (core/remote-ssh/native/agent-add.ts). Read at each unlock, so a toggle applies to the next one.
   setNativeWindowsAgentOptIn(() => settingsStore.get().windowsSshAgentAddKeys === true)
   sshProjectManager = initSshProject(
+    workspaceStore,
     (projectId) => {
       // On (re)connect, reconcile the server's .nodeterm/project.json with our offline cache by rev.
       // A non-null result means the remote won → adopt it in the renderer (Task 7's listener does the

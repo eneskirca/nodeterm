@@ -381,6 +381,12 @@ anything else. Board-level fields survive every transform — `pullLinks` is one
   flag and tty, and only the pane's foreground claude speaks for the node. Do not add a listener
   that runs before that gate, and do not "fix" a stuck node by loosening it: missing facts already
   fail open. Both shells call `wireClaudePaneOrigin` (pinned by `hook-verified-parity.test.ts`).
+  The same holds across agents (#1525): a `codex exec` started by a Claude node's claude posts to
+  `/hook/codex` under the Claude node. Non-claude scripts send the pane's `NODETERM_AGENT_ID` as
+  `nodeterm_agent_id`, and `core/agents/nested-agent-origin.ts` drops an event whose route agent and
+  node agent are both built-in and differ, unless that agent is in the foreground of the node's own
+  pane (typed by hand). Custom-agent labels, claude events and a missing label
+  are never judged by it.
 
 - **Never call the user's machine a Mac in user-visible copy.** Use `thisMachine()` /
   `thisMachineCap()` / `machineNoun()` from `src/renderer/lib/machineName.ts` — "this Mac" on
@@ -931,7 +937,31 @@ not only for reads. `catch {}` around a remote kill folded "tmux says there is n
 ANSWER) into "the ControlMaster is down" (a NON-answer, session still running). Classify the failure
 — and when the work genuinely cannot be done now, either refuse the action with a reason or write
 the debt down and settle it later (`core/pending-remote-kills.ts`). Silently dropping it is the one
-option that is never available.
+option that is never available. A debt names a tmux session, not a node, so it must not outlive a respawn of
+that name: a remote spawn pays or voids its own entry first (`claimPendingRemoteKill`), and a new
+payer goes through the same in-flight guard. Write the debt before the kill is sent, not after it
+failed (`requestRemoteKill`): a late write lands after a respawn already settled the name. Pay a debt with its age, never with a bare
+kill (`remoteTmuxKillOwedArgs`): the host ends only a session older than the request and not entered
+since, because another computer may have started or opened the same name. Name the machine a debt is owed to with
+`remoteKillHost(conn)`, never with `sshHostKey` alone: the port is part of it. And an exit code is an answer only when the process
+produced one: a child killed by a timeout has none (`sshRunExitCode`), so never default it to `1`.
+Any new one-shot ssh child that can go out once per node belongs in the shared `sshChildGate`
+(`core/remote-ssh/ssh-child-gate.ts`), with its timeout inside the gated call: a stock host refuses
+the surplus of a burst.
+
+**A full ControlMaster turns every remote command into a login, so four things are now rules**
+(CLAUDE.md → *A big SSH project at the host's session limit*; measured on an 86-terminal project
+where a new agent's launch line was typed 30 s late). (1) A periodic remote read is **background**
+work: tag it where it is issued, the way `RemoteFile.runPoll` does, so the gate serves what a person
+is waiting for first. Do not tag a user action background, and do not add a second queue. (2) Poll
+many remote files with ONE command and read only the ones that changed (`transcriptSizesCommand`);
+one exec per file per tick is what saturated the gate. (3) A save's SSH leg that has not started
+stands aside for a waiting local-only save (`WorkspaceStore.localSaveWaiting`) and is owed instead.
+If you add a network leg to the save chain, ask the same question before starting it, and never
+abandon one that is already on the wire. (4) The runner may send an exec child over a second
+control path when the master is full (`core/remote-ssh/overflow-master.ts`). Build remote commands
+with `childArgs` so they stay eligible, and do not match on the control path in a command's argv to
+decide which connection it used.
 
 **Server Edition sign-in rules are load-bearing** (security audit 2026-10; see CLAUDE.md →
 Server Edition sign-in). A login attempt reserves its rate-limit slot before its body is read and

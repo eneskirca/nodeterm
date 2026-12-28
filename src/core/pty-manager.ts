@@ -46,10 +46,13 @@ import { findAgy, pathWithAgyDir } from './agents/hooks/antigravity'
 import { currentIntegrationLifecycle } from './agent-integrations'
 import {
   probeSaysAbsent,
+  sshSessionRefused,
   remoteHookEnvArgs,
   remoteListSessionsArgs,
   parseRemoteSessionNames,
   remoteTmuxKillArgs,
+  remoteTmuxKillOwedArgs,
+  remoteKillAnswer,
   localKillSockets,
   localTmuxKillArgs,
   remoteTmuxPtyArgs,
@@ -86,8 +89,17 @@ import { isSshProgram, nativeExecFileAsync, nativeMux, resolveSshProgram, useNat
 import { NativeSshPty } from './remote-ssh/native/native-pty'
 import { windowsConptySpawnOptions } from './windows-conpty-dll'
 import { remotePtySpawnGate, type SpawnSlot } from './remote-ssh/pty-spawn-gate'
-import type { SshConnection } from '../shared/ssh'
-import { recordPendingRemoteKill, type PendingRemoteKill } from './pending-remote-kills'
+import { sshChildGate } from './remote-ssh/ssh-child-gate'
+import { sshHostKey, type SshConnection } from '../shared/ssh'
+import { END_REFUSED_MESSAGE } from '../shared/pty-refusal'
+import {
+  claimPendingRemoteKill,
+  recordPendingRemoteKill,
+  remoteKillHost,
+  remoteKillOwed,
+  requestAgeSeconds,
+  type PendingRemoteKill
+} from './pending-remote-kills'
 import { probeAgentSockToPin } from './remote-ssh/agent-probe'
 import { parsePaneCursor } from './pane-cursor'
 import { classifyPaneCwd } from './pane-cwd'
@@ -152,6 +164,7 @@ import { normalizeSessionBackend } from '../shared/session-backend'
 import { releasePty, type ReleasablePty } from './pty-release'
 import { terminateWindowsProcessTree } from '../session-host/windows-process-tree'
 import { NESTED_AGENT_ENV_STRIP } from './nested-agent-env'
+import { PANE_AGENT_SCOPED_ENV, withClearedPaneAgentEnv } from './agents/pane-agent-env'
 import { effectiveSize, type PtySize } from './pty-size'
 import { DaReplyGate, DA_REPLY_TTL_OTHER_MS, DA_REPLY_TTL_TMUX_MS } from './da-reply-gate'
 import { PasteModeTracker } from './paste-mode-tracker'
@@ -987,7 +1000,7 @@ export interface RelayNodeResolver {
 export type RelayAttachPrep =
   | {
       kind: 'refused'
-      reason: RelayAttachRefusal | 'codex-account'
+      reason: RelayAttachRefusal | 'codex-account' | 'end-refused'
       /** One sentence the phone can show as-is. */
       message: string
     }
@@ -3000,6 +3013,9 @@ export class PtyManager {
   ): Promise<PtyCreateResult> {
     const refused = this.spawnRefusal(options)
     if (refused) return { sessionId: '', fresh: false, unavailable: refused }
+    // The delete this create already knew about (an undo restores a deleted node). Any OTHER one
+    // found below arrived while this create was waiting. Compared by identity: see `tombstone`.
+    const deletedBefore = options.persistKey ? this.tombstones.get(options.persistKey) : undefined
     // A tmux-backed session is "fresh" (cold start) when no live session exists to reattach to
     // — i.e. first open, or after a machine reboot killed the tmux server. Plain (non-tmux)
     // sessions are always fresh: they have no cross-restart continuity. The renderer uses this
@@ -3025,6 +3041,13 @@ export class PtyManager {
     // a live agent pane) — but that fold is a GUESS, and under a mount burst that saturates the
     // host's `MaxSessions` it is the WRONG guess often enough to strand a conversation. See
     // `freshUnverified`; the renderer re-asks once, after the attach, when this is set.
+    // BEFORE the freshness read, so a session ended here is seen as gone and the node cold-starts.
+    if (
+      options.sshRemote &&
+      options.persistKey &&
+      !(await this.settleOwedKillBeforeSpawn(options.sshRemote, options.persistKey))
+    )
+      return { sessionId: '', fresh: false, unavailable: 'end-refused' }
     const remoteVerdict = options.sshRemote
       ? await this.remoteSessionVerdict(options.sshRemote, sessionName(options.persistKey as string))
       : undefined
@@ -3173,6 +3196,18 @@ export class PtyManager {
             background: options.onScreen === false
           })
         : null
+    // The user ended this node while the create was waiting on the host (above all for an owed kill,
+    // which can take many seconds on a hanging link). That end has already gone out, so a session
+    // started now would be one nothing is left to close. Last look, after every remote wait.
+    if (options.sshRemote && options.persistKey) {
+      const ended = this.tombstones.get(options.persistKey)
+      if (ended && ended !== deletedBefore) {
+        spawnSlot?.()
+        return ended.by === clientId
+          ? { sessionId: '', fresh: false, unavailable: 'ended' }
+          : { sessionId: '', fresh: false, closed: { by: ended.by } }
+      }
+    }
     // Cold start of a LOCAL tmux session whose caller wants its scrollback back: stage the
     // snapshot so `spawnSession` can chain it into the new pane. It has to go into the PANE — the
     // emulator is put on the alternate screen by the attach and would hide it (scrollback-store.ts).
@@ -3353,6 +3388,98 @@ export class PtyManager {
     }
   }
 
+  /**
+   * A remote node is about to START `nt-<id>` again: settle any kill this machine still owes that
+   * name on that host FIRST, so no debt can outlive the respawn (issue #1420).
+   *
+   * A debt is "kill this name whenever you next can", and it can belong to a node that still
+   * exists — "close project and end its sessions" keeps the nodes, an undo brings a deleted one
+   * back. The connect-time drain is fire-and-forget and races this very spawn; whichever of the two
+   * lost, a kill landed on a session a node had just attached to, or — for a debt whose payment
+   * failed that time — on live work at some later reconnect. Here the order is fixed instead: the
+   * old session is ended (the request the user actually made), THEN the new one is created, and
+   * the entry is gone either way (`claimPendingRemoteKill`: paid, or voided when the host gives no
+   * answer). The drain and this path share one in-flight payment per name, so a name is never
+   * killed twice.
+   *
+   * **The kill carries the request's age** (`remoteTmuxKillOwedArgs`), like the drain's: the name
+   * may have been started again from another computer since the request, or that computer may be
+   * in the old one, and neither is what the user asked to end. The host leaves it running
+   * (`spared`), the entry is dropped and this node attaches to it like any session that is
+   * already there.
+   *
+   * **A kill that got no answer may still LAND, and that is why the host looks at who entered.**
+   * On a frozen link this kill times out, the entry is voided and the node starts; when the link
+   * thaws, the kill and the node's terminal reach the host together. The line ends the session
+   * only if nobody attached to it since the request, checked and done in one tmux command, so it
+   * either lands before the terminal (a fresh session) or finds the terminal there and stops. An
+   * undated kill has no such test, and one that was already on the wire can still close the
+   * terminal that started behind it (measured on a frozen link: 12, 7 and 0 of 40 in three passes,
+   * by machine load); a refresh starts it again.
+   *
+   * **Paced by `sshChildGate`, like main's own ssh children.** A reopened project settles every
+   * node in the same tick; sent all at once, a stock sshd (`MaxSessions 10`) turned some away
+   * ("Session open refused by peer") and those nodes came back on their OLD sessions. The timeout
+   * is the child's own, so waiting for a slot does not count against it.
+   *
+   * **A refusal is not silence.** `false` = the node must not start: the host turned the kill away,
+   * so the old session is certainly still there and the request stays on file (`KillAnswer`). The
+   * terminal needs a session on that same connection anyway, so holding it back costs little, and
+   * the caller tells the user, who can try again.
+   *
+   * The ordinary spawn owes nothing and pays one small local file read for asking.
+   */
+  private async settleOwedKillBeforeSpawn(
+    sshRemote: NonNullable<PtyCreateOptions['sshRemote']>,
+    persistKey: string
+  ): Promise<boolean> {
+    const outcome = await claimPendingRemoteKill(
+      remoteKillHost(sshRemote.conn),
+      sessionName(persistKey),
+      async (session, owed) => {
+        const ssh = findSsh()
+        // A claim always pays a dated request. Without the date there is nothing safe to send.
+        if (!ssh || !owed) return false
+        try {
+          // Same agent as the terminal's own ssh (`spawnSession`): when the shared connection is
+          // full both fall back to a login, and this one must not fail where that one succeeds.
+          const agent = process.env.NODETERM_APP_AGENT_SOCK
+          // The gate reads only the control path off its argv; the line itself is built once the
+          // slot is free, because it carries the request's age and a wait in the queue ages it.
+          await sshChildGate.run(['-o', `ControlPath=${sshRemote.controlPath}`], () => {
+            const age = requestAgeSeconds(owed.since)
+            if (age === null) throw new Error('the request cannot be dated')
+            // The probe ceiling, not the 15 s default: a spawn is WAITING on this, and its timeout
+            // already lands on the safe side (no answer ⇒ voided, the node attaches to what is there).
+            return this.confirmedProcessRun(
+              ssh,
+              remoteTmuxKillOwedArgs(sshRemote.conn, sshRemote.controlPath, session, age),
+              {
+                timeout: PROBE_TIMEOUT_MS,
+                ...(agent ? { env: { ...process.env, SSH_AUTH_SOCK: agent } } : {})
+              }
+            )
+          })
+          return true
+        } catch (error) {
+          // tmux's own "can't find session" is the answer "already gone", and the owed line's own
+          // status says "started or entered after the request, left running"; anything else is not
+          // an answer.
+          const { code, stderr } = error as { code?: unknown; stderr?: unknown }
+          return remoteKillAnswer(code, sshSessionRefused(code, stderr))
+        }
+      }
+    )
+    // The host's session set changed (or may have) under the cached list: the freshness read that
+    // follows must ask again, or a session just ended reads as warm and nothing resumes the agent.
+    if (outcome !== 'none') this.remoteSessions.invalidate(sshRemote.controlPath)
+    if (outcome !== 'refused') return true
+    console.warn(
+      `[pty] ${sessionName(persistKey)} was not started: ${sshHostKey(sshRemote.conn)} refused the end request owed for its old session (too many sessions on one connection); the request is kept`
+    )
+    return false
+  }
+
   /** Does the node's remote tmux session exist (over the project's ControlMaster)? A tri-state, so
    *  a caller can act on the difference between "the host says it is not there" and "we could not
    *  read the host": only tmux's own exit 1 is evidence of absence (probeSaysAbsent) — a
@@ -3391,6 +3518,10 @@ export class PtyManager {
     persistKey: string,
     sshRemote: { controlPath: string; conn: SshConnection }
   ): Promise<boolean> {
+    // A name this machine still owes a kill is not one to attach to early: its spawn ends that
+    // session first (`settleOwedKillBeforeSpawn`), and the one created in its place needs the full
+    // connect's setup facts, exactly like any other cold start.
+    if (await remoteKillOwed(remoteKillHost(sshRemote.conn), sessionName(persistKey))) return false
     return (
       (await this.remoteSessions.verdict(
         sshRemote.controlPath,
@@ -3923,6 +4054,9 @@ export class PtyManager {
     size: { cols: number; rows: number },
     hint: { projectId?: string; launch?: RelayLaunchRequest } = {}
   ): Promise<RelayAttachPrep> {
+    // An end of this node still on the wire: the same wait `create` does. A delete writes its debt
+    // only when its kill goes unanswered, so entering before that would dodge the settle below.
+    await this.ending.get(nodeId)?.promise.catch(() => undefined)
     const resolver = this.relayNodes
     const placements = resolver?.placements(nodeId) ?? []
     const live = this.liveSessionForPersistKey(nodeId)
@@ -3991,13 +4125,22 @@ export class PtyManager {
       // `waitForSshRemote` rule, applied here.
       if (!plan.setupDone) {
         const verdict = await this.remoteSessionVerdict(sshRemote, name).catch(() => 'unknown' as const)
-        if (verdict !== 'present') {
+        // An owed kill ends this session at its spawn, which would then CREATE one mid-setup.
+        if (verdict !== 'present' || (await remoteKillOwed(remoteKillHost(sshRemote.conn), name))) {
           return {
             kind: 'refused',
             reason: 'still-connecting',
             message: `This computer is still connecting to ${plan.hostKey}. Try again in a moment. Nothing was started here.`
           }
         }
+      } else if (
+        !live &&
+        // The phone's spawn never passes through `spawnNew`, so it settles its own name here, and
+        // before `sessionExists` answers: an ended session must read as fresh. A session this
+        // process already holds is only joined, never ended under whoever is in it.
+        !(await this.settleOwedKillBeforeSpawn(sshRemote, nodeId))
+      ) {
+        return { kind: 'refused', reason: 'end-refused', message: `${END_REFUSED_MESSAGE}.` }
       }
       return {
         kind: 'ready',
@@ -4478,6 +4621,10 @@ export class PtyManager {
     // transcript saving OFF in every pane, which costs the ⌘M view, the context meter, the
     // find-bar index and `--resume`).
     for (const k of NESTED_AGENT_ENV_STRIP) delete env[k]
+    // And the pane-agent vars of the pane the APP was started from (this repo is developed inside
+    // nodeterm): a node's label, grant and wait come from its own hook env below, or not at all
+    // (agents/pane-agent-env.ts — a plain pane inheriting `claude` lost its hooks to #1525's gate).
+    for (const k of PANE_AGENT_SCOPED_ENV) delete env[k]
 
     // A GUI app launched from Finder/Dock inherits only a minimal PATH, so spawned terminals
     // couldn't find tools in /usr/local/bin, Homebrew, ~/.local/bin, nvm, bun, etc. (the classic
@@ -4789,8 +4936,10 @@ export class PtyManager {
       // NODETERM_NODE_ID = persistKey, and Canvas.tsx onAgentStatus keys agentStatus.byId /
       // selection off that raw id with no `nt-` stripping. Passing the session name here would
       // emit events under `nt-<id>` that match no node → no badge/notification/session/loop.
+      // Cleared like the local leg (agents/pane-agent-env.ts): the host's tmux socket is shared
+      // with a nodeterm running ON the host, whose clients seed its global env.
       const hookExtraEnv = options.sshRemote.hookEndpointPath
-        ? [
+        ? withClearedPaneAgentEnv([
             ...remoteHookEnvArgs(
               options.sshRemote.hookEndpointPath,
               options.persistKey,
@@ -4803,7 +4952,7 @@ export class PtyManager {
             // the request/answer files live on the REMOTE host; the desktop answers over the
             // ControlMaster. Only when the hook endpoint is set (else no POST → nothing learns the id).
             ...(permWaitSecs > 0 ? ['-e', `NODETERM_PERM_WAIT_SECS=${permWaitSecs}`] : [])
-          ]
+          ])
         : []
       // Managed REMOTE Claude account (Task 12): inject CLAUDE_CONFIG_DIR into the remote tmux
       // session via `-e`, pointing at the account's config dir on the remote host. The path must be
@@ -4954,7 +5103,12 @@ export class PtyManager {
       } else {
       // The hook-server env (port/token/node id/agent id) is passed explicitly via `-e`
       // (one `-e KEY=VALUE` per key) since the shared tmux server can't rely on inherited env.
-      const hookEnvArgs = Object.entries(hookEnv).flatMap(([k, v]) => ['-e', `${k}=${v}`])
+      // Plus an EMPTY `-e` for each pane-agent var this node has none of: the server's global env
+      // (seeded by whichever client started it) would otherwise fill them in, and a plain terminal
+      // on a server a Claude node started read as a Claude node (agents/pane-agent-env.ts).
+      const hookEnvArgs = withClearedPaneAgentEnv(
+        Object.entries(hookEnv).flatMap(([k, v]) => ['-e', `${k}=${v}`])
+      )
       // Set the session PATH explicitly too: the tmux server is shared and long-lived (it outlives
       // the app), so a session created after an app update must NOT inherit a stale minimal PATH
       // baked into the server env at first launch — `-e` overrides it per new session at creation.
@@ -7584,6 +7738,7 @@ export class PtyManager {
       intent === 'delete'
         ? recordPendingRemoteKill({
             hostKey: plan.hostKey,
+            port: plan.port,
             session,
             reason,
             projectId: plan.projectId

@@ -559,7 +559,10 @@ own `×` use.
   `workspaceStore.sshProjectIdForNode` plus that project's ControlMaster, see `core/remote-end.ts`)
   now answers without a live client, and an undelivered kill is recorded
   (`core/pending-remote-kills.ts`) and settled on that host's next connect instead of being
-  swallowed. `planSessionKill` stays for the panel's ORPHAN rows, which no project claims.
+  swallowed. `planSessionKill` stays for the panel's ORPHAN rows, which no project claims. Their
+  kill (`sshProject.killSessions`) is owed the same way since issue #1420: a row ended while the
+  master is down, or over a link that did not answer, is recorded and paid on that host's next
+  connect instead of coming back on the next refresh unexplained.
 
 ## 10. Device checklist
 

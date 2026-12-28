@@ -1288,13 +1288,19 @@ export class WorkspaceStore {
    * save made every new agent node on an SSH project sit on QUEUED for seconds. It still runs on
    * the FIFO chain, so ordering against every other save is unchanged.
    *
+   * The chain is where it could still wait on the network: behind an ordinary save's mirror round
+   * trips, or a poll's read. So while one is queued, a network leg that has NOT started yet stands
+   * aside and is owed instead (`localSaveWaiting`).
+   *
    * A plain save writes exactly the projects it is given: an indexed project it omits is deleted.
    * A caller whose copy of the workspace may predate a project asks for `keepOmitted`
    * (`StoreSaveOptions`).
    */
   save(workspace: Workspace, opts: StoreSaveOptions = {}): Promise<void> {
     const localOnly = opts.localOnly === true
+    if (localOnly) this.localSavesWaiting++
     const run = this.saveChain.then(async () => {
+      if (localOnly) this.localSavesWaiting--
       if (!opts.keepOmitted) return this.saveNow(workspace, localOnly)
       // The merge runs inside the chain step, like a renderer's: see `saveFromRenderer`.
       const { workspace: merged, kept } = await this.withUnspokenProjects(workspace, new Set())
@@ -1302,6 +1308,28 @@ export class WorkspaceStore {
     })
     this.saveChain = run.catch(() => {})
     return run
+  }
+
+  /**
+   * Local-only saves queued on `saveChain` whose step has not started. Counted at enqueue, given
+   * back the moment the step runs (before anything in it can throw).
+   */
+  private localSavesWaiting = 0
+
+  /**
+   * Is a local-only save (the launch write-ahead barrier) waiting behind the step that is running?
+   *
+   * Measured 2026-12-26 on an SSH project: the barrier's save needs no network, but it queued
+   * behind two ordinary saves that each awaited a mirror read and write, and the launch line of a
+   * new node was typed ~25 s after its terminal opened. A step that is about to START a network
+   * leg asks this first and, when the answer is yes, does what a local-only save does instead:
+   * no round trip, and the mirror is owed. Nothing new can come of that — an owed mirror is the
+   * state a dropped write and every local-only save already leave, and the next ordinary save or
+   * the 15 s poll pays it. A leg already on the wire is never abandoned: its result is applied to
+   * state the chain is still holding still for it.
+   */
+  private localSaveWaiting(): boolean {
+    return this.localSavesWaiting > 0
   }
 
   /**
@@ -1317,7 +1345,9 @@ export class WorkspaceStore {
     const known = new Set(senderId === undefined ? [] : this.knownBySender.get(senderId) ?? [])
     for (const p of workspace.projects) known.add(p.id)
     if (senderId !== undefined) this.rememberKnown(senderId, known)
+    if (localOnly) this.localSavesWaiting++
     const run = this.saveChain.then(async () => {
+      if (localOnly) this.localSavesWaiting--
       const { workspace: merged, kept } = await this.withUnspokenProjects(workspace, known, senderId)
       await this.saveNow(merged, localOnly, kept)
       // Only once the save has landed: a seat answers the nudge by loading the workspace, and must
@@ -1806,7 +1836,9 @@ export class WorkspaceStore {
       // Without that record the re-read would hand every just-deleted node straight back on the very
       // write that was supposed to remove it, and no node on an ssh project could ever be closed.
       this.recordLocalDeletions(e.id, previousCache?.nodes, e.cache.nodes)
-      if (localOnly) {
+      // Asked per entry, not once per save: the barrier's save can be queued while this one is
+      // in the middle of an earlier project's round trip (see `localSaveWaiting`).
+      if (localOnly || this.localSaveWaiting()) {
         // No network. An unreconciled entry is left for the next ordinary save to LOOK first (the
         // never-blind-write rule is untouched); a reconciled one that changed now owes its mirror.
         if (changedSinceLoad && this.reconciled.has(e.id)) this.unmirrored.add(e.id)
@@ -1830,7 +1862,7 @@ export class WorkspaceStore {
       // cache that had never seen the append, deleting it from both sides for good. The ~15s poll
       // only rescued the appends that happened to land outside its own window. The re-read costs one
       // extra round-trip per CHANGED save (an unchanged, already-mirrored save still reads nothing).
-      if (changedSinceLoad || this.unmirrored.has(e.id)) await this.mirrorSshCache(e)
+      if (changedSinceLoad || this.unmirrored.has(e.id)) await this.mirrorSshCache(e, { yieldToLocalSave: true })
     }
     // Tombstones are retired by a server read (`confirmClearedDeletions`), so a project that left
     // the index would keep its set for the rest of the run with nothing left to read it. Bound it.
@@ -2336,6 +2368,10 @@ export class WorkspaceStore {
   private async refreshSshProjectNow(projectId: string, opts?: { pushIfStanding?: boolean }): Promise<Project | null> {
     const e = this.index?.entries.find((x) => x.id === projectId && x.ssh)
     if (!e?.ssh || !this.remoteIO) return null
+    // A POLL (`pushIfStanding: false`) that has not started stands aside for a waiting local-only
+    // save: it is a read nobody asked for, it runs again within seconds, and skipping it is the
+    // same as the tick that never fired. The connect-time reconcile is not a poll and always runs.
+    if (opts?.pushIfStanding === false && this.localSaveWaiting()) return null
     const revBefore = e.cache?.rev
     const adopted = await this.reconcileSsh(e, opts?.pushIfStanding ?? true)
     // Persist the index only when the reconcile moved something — a quiet poll must not churn
@@ -3313,7 +3349,7 @@ export class WorkspaceStore {
    * that exists nowhere else. Serializing our cache over it is a silent, permanent delete of a live
    * session — the canvas node is gone on both machines while the tmux session keeps running.
    */
-  private async mirrorSshCache(e: IndexEntryV3): Promise<void> {
+  private async mirrorSshCache(e: IndexEntryV3, opts: { yieldToLocalSave?: boolean } = {}): Promise<void> {
     // Handed to a hosted team: the server core is the only writer now. Together with
     // `reconcileSsh`'s guard this covers every `remoteIO.write`, whatever the caller checked.
     if (e.handedOffTo) return
@@ -3321,7 +3357,12 @@ export class WorkspaceStore {
     const rescued = await this.rescueRemoteNodes(e)
     // AFTER the rescue: it replaces e.cache with the merged copy, which is what must land.
     const content = serializeProjectFile(e.cache)
-    const ok = await this.remoteIO.write(e.id, e.ssh, content)
+    // Only a whole-workspace save asks (`yieldToLocalSave`): its write is the second round trip
+    // of this leg, and a local-only save that queued during the first is waiting on it. Not
+    // sending it is exactly a write that failed — owed, and the rescue is still announced below.
+    const ok = opts.yieldToLocalSave && this.localSaveWaiting()
+      ? false
+      : await this.remoteIO.write(e.id, e.ssh, content)
     if (ok) {
       this.recordMirrored(e.id, content)
       this.unmirrored.delete(e.id)

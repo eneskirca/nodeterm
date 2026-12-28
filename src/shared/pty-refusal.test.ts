@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ptyRefusal } from './pty-refusal'
+import { END_REFUSED_MESSAGE, ptyRefusal } from './pty-refusal'
 
 describe('PTY refusal presentation', () => {
   it('does not disconnect a healthy SSH project for an account refusal', () => {
@@ -40,5 +40,15 @@ describe('PTY refusal presentation', () => {
       connectionLost: false,
       message: "a session with this terminal's id already exists on the host, so it was not joined — nothing was started"
     })
+  })
+  // The host answers, so neither is a lost connection: read as one, the node would kick the
+  // reconnector for a healthy project.
+  it('a refused end request says what is still running, that nothing was started, and what to do', () => {
+    expect(ptyRefusal('end-refused')).toEqual({ connectionLost: false, message: END_REFUSED_MESSAGE })
+    expect(END_REFUSED_MESSAGE).toMatch(/old session you asked to end is still running/)
+    expect(END_REFUSED_MESSAGE).toMatch(/Nothing was started and the end request is kept\. Try again/)
+  })
+  it('a terminal ended while it was starting is not a lost connection', () => {
+    expect(ptyRefusal('ended')).toMatchObject({ connectionLost: false })
   })
 })

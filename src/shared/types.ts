@@ -478,8 +478,15 @@ export interface PtyCreateResult {
    * `'new-only'`: `PtyCreateOptions.newOnly` was set (a relay guest's create for a node it
    * introduced) and a session already exists under this node's name, or its existence could not be
    * checked. Nothing was joined or started, and the existing session was left untouched.
+   *
+   * `'end-refused'`: a kill was still owed for this node's old remote session and the host refused
+   * to carry it (its `MaxSessions` is used up). Nothing was started, so the node does not come back
+   * on the session the user ended; the request is kept and the next create tries again.
+   *
+   * `'ended'`: this same client ended the node while the create was waiting on the host. (Another
+   * client's delete answers `closed`.)
    */
-  unavailable?: 'ssh' | 'codex-account' | 'join-only' | 'held-elsewhere' | 'new-only'
+  unavailable?: 'ssh' | 'codex-account' | 'join-only' | 'held-elsewhere' | 'new-only' | 'end-refused' | 'ended'
   /**
    * Core already put the persisted scrollback (and the "session restored" separator) into the new
    * tmux pane — see `PtyCreateOptions.restoreScrollback`. The caller must NOT replay the snapshot
@@ -2478,6 +2485,10 @@ export interface Settings {
    *  The auto-update "Restart to update" flow never asks — that decision was already made.
    *  Settings → Behavior. */
   confirmBeforeQuit: boolean
+  /** Download updates by themselves and install them on quit (issue #898). Off: the app still
+   *  checks, and shows the update card with a Download link instead. Only a literal `false`
+   *  switches it off (`installsItself`). Settings → Updates; desktop only. */
+  autoInstallUpdates: boolean
   /** Windows/Linux "background mode": closing the window hides it to the notification-area tray
    *  instead of quitting, so the phone relay host, hook server, notifications and updater keep
    *  running — the analogue of macOS keeping the app in the Dock. `'auto'` (default) = on for
@@ -2709,6 +2720,8 @@ export const DEFAULT_SETTINGS: Settings = {
   // Confirm-before-quit default ON: sessions survive a quit anyway, but an accidental ⌘Q
   // tears down every window at once; the toggle is one switch away for who finds it noisy.
   confirmBeforeQuit: true,
+  // Auto-install default ON: what every build did before the option existed.
+  autoInstallUpdates: true,
   // Background mode 'auto' = on for Windows (the tray is always there), off for Linux.
   runInBackgroundOnClose: 'auto',
   // macOS Notch HUD default ON (guarded to darwin at runtime; a no-op elsewhere).
@@ -2867,11 +2880,16 @@ export interface SshProjectApi {
    * one an SSH project spawns on (shared with a nodeterm running ON the host). Opt-in for ONE
    * caller — the session-memory panel, whose rows are swept off both sockets. Project deletion
    * stays narrow: the legacy `nodeterm-rmt` holds only what an older build left behind.
+   *
+   * Never silent (issue #1420): with no live master, or when the host gives no answer, the kill is
+   * recorded and paid on that host's next connect. It resolves either way and opens no connection.
+   * `recordUndelivered: false` opts out, for a caller whose nodes stay and may be live here (an
+   * account removal): nothing settles a debt when such a node joins its running session.
    */
   killSessions(
     projectId: string,
     nodeIds: string[],
-    opts?: { everySocket?: boolean }
+    opts?: { everySocket?: boolean; recordUndelivered?: boolean }
   ): Promise<void>
   /** List remote sub-directories of `path` (default ~). */
   listDir(projectId: string, path: string): Promise<{ path: string; dirs: string[] }>
@@ -3058,8 +3076,9 @@ export interface UpdateInfo {
   version: string
   notes?: string
   /**
-   * The update cannot self-install and must be downloaded manually (Linux .deb/.rpm: no
-   * APPIMAGE env, so electron-updater's quitAndInstall would throw). The card shows a
+   * The update will not self-install and must be downloaded manually (Linux .deb/.rpm: no
+   * APPIMAGE env, so electron-updater's quitAndInstall would throw; or the user switched
+   * `Settings.autoInstallUpdates` off). The card shows a
    * download link instead of the download-progress/restart flow. Absent/false = self-installs.
    */
   manual?: boolean
@@ -3112,9 +3131,10 @@ export interface UpdateApi {
   onInstalling(listener: (s: UpdateInstalling) => void): () => void
   /**
    * The update main already staged this run (announced once), or null. A renderer that loads after
-   * that one-time `onDownloaded` — ⌘R, a window recreated after a crash — asks on mount.
+   * that one-time `onDownloaded` — ⌘R, a window recreated after a crash — asks on mount. With
+   * nothing staged it is the update announced as a manual download (`manual: true`), if any.
    */
-  getStaged(): Promise<{ version: string; notes: string } | null>
+  getStaged(): Promise<UpdateInfo | null>
   /** Trigger a manual update check. */
   check(): void
   /** The running app version. */
@@ -3523,6 +3543,13 @@ export interface ClaudeUsage {
    * not known to be).
    */
   rateLimited?: boolean
+  /**
+   * The stored access token is past its expiry, so the endpoint was not asked (it answers an
+   * expired token with a 429). 'renewable' = an explicit refresh renews it; 'sign-in' = that was
+   * tried and failed; 'outdated-cli' = this Mac's Claude Code is too old (or unreadable) to renew one
+   * account without touching another; 'no-cli' = Claude Code was not found or did not start; 'system' = not ours to renew, Claude Code does when it next runs.
+   */
+  loginExpired?: 'renewable' | 'sign-in' | 'outdated-cli' | 'no-cli' | 'system'
 }
 
 /**
