@@ -36,7 +36,7 @@ export const PROJECT_LIMIT_DEFAULT_FREE = 5
  * Keep the literal form `Date.parse('<ISO instant>')` on one line: the release deadline guard
  * (docs/project-limit.md) reads it from this source text.
  */
-export const PROJECT_LIMIT_DEADLINE_MS = Date.parse('2027-04-30T00:00:00Z')
+export const PROJECT_LIMIT_DEADLINE_MS = Date.parse('2027-02-01T00:00:00Z')
 
 /**
  * `true` once the flip has happened and the deadline above is the flip date for good: the release
