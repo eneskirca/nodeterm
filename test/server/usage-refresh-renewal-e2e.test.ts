@@ -42,6 +42,16 @@ describe('server e2e: usage:refresh renews an expired linked login through the C
     fs.existsSync(cliLog)
       ? fs.readFileSync(cliLog, 'utf-8').split('\n').filter((l) => l.startsWith('run argv=[-p '))
       : []
+  // Bytes and mtime through ONE descriptor, so both describe the same file: a stat by path
+  // followed by a read by path is two looks at a name that could be re-pointed in between.
+  const snapshot = (file: string): { bytes: string; mtimeMs: number } => {
+    const fd = fs.openSync(file, 'r')
+    try {
+      return { bytes: fs.readFileSync(fd, 'utf-8'), mtimeMs: fs.fstatSync(fd).mtimeMs }
+    } finally {
+      fs.closeSync(fd)
+    }
+  }
 
   beforeAll(async () => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nt-usage-renew-e2e-'))
@@ -193,14 +203,12 @@ describe('server e2e: usage:refresh renews an expired linked login through the C
 
   it('a renewal that does not work leaves the credentials file exactly as the CLI left it', async () => {
     const file = credsFile('dead')
-    const bytes = fs.readFileSync(file, 'utf-8')
-    const mtime = fs.statSync(file).mtimeMs
+    const before = snapshot(file)
     const ws = await owner()
     const { raw, result } = await request(ws, IPC.usageRefresh, ['dead'])
     expect(result).toMatchObject({ status: 'error', loginExpired: 'sign-in', limits: [] })
     expect(cliRuns().filter((l) => l.includes('dead'))).toHaveLength(1)
-    expect(fs.readFileSync(file, 'utf-8')).toBe(bytes)
-    expect(fs.statSync(file).mtimeMs).toBe(mtime)
+    expect(snapshot(file)).toEqual(before)
     expect(usageTokens).not.toContain('Bearer fixture-expired-dead')
     expect(raw).not.toMatch(/fixture-/)
     // Pressing again starts the CLI again: there is no backoff, each click is one attempt.
