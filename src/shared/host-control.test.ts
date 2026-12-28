@@ -69,6 +69,17 @@ describe('isHostOnlyChannel', () => {
     expect(isHostOnlyChannel('projectLimit:something-new')).toBe(true)
   })
 
+  it('covers usage:refresh — it starts the Claude CLI on the host to renew an expired login', () => {
+    // Before the renewal, `usage:` was host-only because the numbers are read with the host's
+    // stored tokens. `usage:refresh` now also STARTS A PROCESS (core/usage/claude-login-renewal.ts),
+    // under an account's config dir, on the machine that owns it — a peer reaching it could start
+    // the host's CLI at will. The whole namespace stays refused, so a verb added later is too.
+    expect(isHostOnlyChannel(IPC.usageRefresh)).toBe(true)
+    expect(isHostOnlyChannel('usage:refresh')).toBe(true)
+    expect(isHostOnlyChannel(IPC.usageFetch)).toBe(true)
+    expect(isHostOnlyChannel('usage:something-new')).toBe(true)
+  })
+
   it('leaves the read-only/lifecycle channels alone — the gate is on ACTION, not on the namespace', () => {
     // Subscribing and receiving events costs a guest nothing the canvas does not already show;
     // running host code, and answering the host's own trust prompt, are the two acts being gated.
