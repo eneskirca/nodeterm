@@ -138,6 +138,29 @@ describe('relay attach routes by this machine’s records, never to a local shel
     }
   )
 
+  it.skipIf(!HAS_SSH)(
+    'a kill owed for the same name on ANOTHER PORT of that user@host does not keep the phone waiting',
+    async () => {
+      // Issue #1420: another port is another machine. Its debt is neither this node's to wait
+      // for nor to pay.
+      const { recordPendingRemoteKill, readPendingRemoteKills } = await import('./pending-remote-kills')
+      const m = await manager(resolver({ master: true, setupDone: false }))
+      vi.spyOn(
+        m as unknown as { remoteSessionVerdict: () => Promise<string> },
+        'remoteSessionVerdict'
+      ).mockResolvedValue('present')
+      await recordPendingRemoteKill({
+        hostKey: 'deploy@box.test',
+        port: 2222,
+        session: sessionName(SSH_NODE),
+        reason: 'not-connected'
+      })
+
+      expect((await m.prepareRelayAttach(SSH_NODE, { cols: 80, rows: 24 })).kind).toBe('ready')
+      expect(await readPendingRemoteKills()).toHaveLength(1)
+    }
+  )
+
   // Issue #1420. The phone starts a remote node through here, never through `spawnNew`, so the rule
   // "a spawn settles its own name first" has to hold on this path too: otherwise a phone user enters
   // a session whose pending kill then lands under them.
@@ -173,6 +196,18 @@ describe('relay attach routes by this machine’s records, never to a local shel
         recordPendingRemoteKill({ hostKey: HOST, session: SESSION, reason: 'not-connected' })
       return { m, events, owe, owed }
     }
+
+    it('a kill owed on another port of that user@host is neither sent nor dropped', async () => {
+      const { recordPendingRemoteKill, readPendingRemoteKills } = await import('./pending-remote-kills')
+      const { m, events } = await setup(() => undefined)
+      await recordPendingRemoteKill({ hostKey: HOST, port: 2222, session: SESSION, reason: 'not-connected' })
+
+      const prep = await m.prepareRelayAttach(SSH_NODE, { cols: 80, rows: 24 })
+
+      expect(prep.kind).toBe('ready')
+      expect(events).not.toContain('kill')
+      expect(await readPendingRemoteKills()).toMatchObject([{ port: 2222, session: SESSION }])
+    })
 
     it('the old session is ended first, so the phone is told this one is fresh', async () => {
       const { m, events, owe, owed } = await setup(() => undefined)

@@ -23,6 +23,11 @@ import { IPC } from '../shared/ipc'
 import type { PtyCreateOptions, PtyCreateResult } from '../shared/types'
 import { pendingRemoteKillsFor, recordPendingRemoteKill } from './pending-remote-kills'
 import { sshChildGate, SSH_CHILD_CONCURRENCY } from './remote-ssh/ssh-child-gate'
+import {
+  REMOTE_KILL_SPARED_EXIT,
+  REMOTE_KILL_UNREAD_EXIT,
+  remoteTmuxKillOwedArgs
+} from './remote-ssh/control-master'
 
 const events: string[] = []
 
@@ -80,6 +85,8 @@ describe('a remote spawn settles the kill owed for its own name first', () => {
   let killEnvs: Array<NodeJS.ProcessEnv | undefined>
   let invalidated: string[]
   let killTimeouts: Array<number | undefined>
+  /** The remote command line of every kill, as it was sent. */
+  let killLines: string[]
   /** One ControlPath per test: the remote spawn gate is a module singleton keyed by it, and the
    *  mocked pty never prints, so a slot taken by one test would be waited on by a later one. */
   let controlPath: string
@@ -94,6 +101,7 @@ describe('a remote spawn settles the kill owed for its own name first', () => {
     killEnvs = []
     invalidated = []
     killTimeouts = []
+    killLines = []
     dir = await fs.mkdtemp(path.join(os.tmpdir(), 'nt-respawn-debt-'))
     fake = fakePlatform({ userDataDir: dir })
     initPlatform(fake)
@@ -103,6 +111,7 @@ describe('a remote spawn settles the kill owed for its own name first', () => {
         const command = args.at(-1) ?? ''
         if (command.includes('kill-session')) {
           killTimeouts.push((opts as { timeout?: number } | undefined)?.timeout)
+          killLines.push(command)
           events.push(`kill ${command.includes(`=${SESSION}`) ? SESSION : command}`)
           killEnvs.push((opts as { env?: NodeJS.ProcessEnv } | undefined)?.env)
           killsRunning++
@@ -196,6 +205,136 @@ describe('a remote spawn settles the kill owed for its own name first', () => {
     expect(await pendingRemoteKillsFor(HOST)).toEqual([])
   })
 
+  // The request is paid long after it was made, and an SSH project's file lives on the host: the
+  // same `nt-<id>` may have been started again from another computer in between. So the kill is
+  // sent with the request's AGE and the host ends only a session that is older than it.
+  describe('the kill is dated: it ends only the session the request was about', () => {
+    const file = (): string => path.join(dir, 'pending-remote-kills.json')
+    /** A request recorded `seconds` ago, written the way the store writes it. */
+    const owedSince = (seconds: number): Promise<void> =>
+      fs.writeFile(
+        file(),
+        JSON.stringify([
+          { hostKey: HOST, session: SESSION, reason: 'not-connected', projectId: 'p1', at: Date.now() - seconds * 1000 - 500 }
+        ])
+      )
+    const exits = (code: number) => (): unknown => Object.assign(new Error('Command failed'), { code })
+
+    it('sends the line that carries how long ago the request was made', async () => {
+      await owedSince(100)
+
+      await create()
+
+      expect(killLines).toEqual([remoteTmuxKillOwedArgs(CONN, controlPath, SESSION, 100).at(-1)])
+    })
+
+    it('a session started after the request is left running: the node starts on it and owes nothing', async () => {
+      await owedSince(100)
+      killFails = exits(REMOTE_KILL_SPARED_EXIT)
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      const res = await create()
+
+      expect(res.unavailable).toBeUndefined()
+      expect(events).toEqual([`kill ${SESSION}`, 'freshness read', 'spawn /usr/bin/ssh'])
+      expect(await pendingRemoteKillsFor(HOST)).toEqual([])
+      // A session the user asked to end is still there, and only the log says why.
+      const said = warn.mock.calls.filter(([line]) => String(line).includes('after the request, so it was left running'))
+      expect(said).toHaveLength(1)
+      expect(said[0][0]).toContain(SESSION)
+    })
+
+    it('a host that cannot say when the session started is no answer: nothing was ended', async () => {
+      await owedSince(100)
+      killFails = exits(REMOTE_KILL_UNREAD_EXIT)
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      const res = await create()
+
+      // Same as silence: the node starts, the request is dropped, and the log says it may be on
+      // the old session.
+      expect(res.unavailable).toBeUndefined()
+      expect(warn.mock.calls.filter(([line]) => String(line).includes('the host did not answer'))).toHaveLength(1)
+      expect(await pendingRemoteKillsFor(HOST)).toEqual([])
+    })
+
+    it('takes the age when the kill leaves the queue, not when it joined it', async () => {
+      // Too small an age is the unsafe side: it makes a session started after the request look
+      // older than it. A kill that waited 50 s for a slot must say 150, not 100.
+      await owedSince(100)
+      let free!: () => void
+      const held = new Promise<void>((r) => (free = r))
+      const args = ['-o', `ControlPath=${controlPath}`]
+      const others = Array.from({ length: SSH_CHILD_CONCURRENCY }, () => sshChildGate.run(args, () => held))
+      const created = create()
+      await vi.waitFor(() => expect(sshChildGate.queued(controlPath)).toBe(1))
+      const later = Date.now() + 50_000
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => later)
+      free()
+      await Promise.all(others)
+      await created
+      clock.mockRestore()
+
+      expect(killLines).toEqual([remoteTmuxKillOwedArgs(CONN, controlPath, SESSION, 150).at(-1)])
+    })
+
+    it('a request dated in the future is never sent: it is dropped, and the node starts', async () => {
+      await owedSince(-3600)
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      const res = await create()
+
+      expect(res.unavailable).toBeUndefined()
+      expect(killLines).toEqual([])
+      expect(await pendingRemoteKillsFor(HOST)).toEqual([])
+      expect(warn.mock.calls.filter(([line]) => String(line).includes('dated in the future'))).toHaveLength(1)
+    })
+  })
+
+  // Issue #1420: `user@host` is not a machine. The same account and address behind another port
+  // is another one, and its debts are not this node's to pay or to wait for.
+  describe('a debt recorded for another port of the same user@host', () => {
+    const oweOn = (port: number): Promise<void> =>
+      recordPendingRemoteKill({ hostKey: HOST, port, session: SESSION, reason: 'not-connected', projectId: 'p9' })
+    const owedOn = async (port: number): Promise<string[]> =>
+      (await pendingRemoteKillsFor({ hostKey: HOST, port })).map((e) => e.session)
+
+    it('is not paid by this spawn, does not hold it back, and is still owed afterwards', async () => {
+      await oweOn(2222)
+
+      const res = await create()
+
+      expect(res.unavailable).toBeUndefined()
+      // No kill at all, and the ordinary order of a spawn that owes nothing.
+      expect(events.filter((e) => e.startsWith('kill'))).toEqual([])
+      expect(killLines).toEqual([])
+      expect(await owedOn(2222)).toEqual([SESSION])
+    })
+
+    it('is paid by a spawn on that port, over that connection', async () => {
+      await oweOn(2222)
+      const there = { ...CONN, port: 2222 }
+
+      const res = await create({ sshRemote: { controlPath, conn: there, remoteCwd: '/srv/app' } })
+
+      expect(res.unavailable).toBeUndefined()
+      expect(events.slice(0, 2)).toEqual([`kill ${SESSION}`, 'freshness read'])
+      expect(killLines).toHaveLength(1)
+      expect(await owedOn(2222)).toEqual([])
+    })
+
+    it('a spawn on the default port pays what is owed on port 22, and leaves the other alone', async () => {
+      await oweOn(22)
+      await oweOn(2222)
+
+      await create()
+
+      expect(killLines).toHaveLength(1)
+      expect(await owedOn(22)).toEqual([])
+      expect(await owedOn(2222)).toEqual([SESSION])
+    })
+  })
+
   it('an ordinary spawn owes nothing and sends no kill', async () => {
     await create()
     expect(events).toEqual(['freshness read', 'spawn /usr/bin/ssh'])
@@ -222,6 +361,10 @@ describe('a remote spawn settles the kill owed for its own name first', () => {
     const remote = { controlPath, conn: CONN }
 
     expect(await manager.remoteSessionConfirmed(NODE, remote)).toBe(true)
+    // A request recorded for another port of the same user@host is another machine's: no wait.
+    await recordPendingRemoteKill({ hostKey: HOST, port: 2222, session: SESSION, reason: 'not-connected' })
+    expect(await manager.remoteSessionConfirmed(NODE, remote)).toBe(true)
+    expect(await manager.remoteSessionConfirmed(NODE, { controlPath, conn: { ...CONN, port: 2222 } })).toBe(false)
     await owe()
     expect(await manager.remoteSessionConfirmed(NODE, remote)).toBe(false)
   })

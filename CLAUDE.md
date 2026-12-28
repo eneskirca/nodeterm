@@ -1083,8 +1083,8 @@ Lifecycle, by intent:
   ignore", which are not the same fact: tmux's own exit 1 ("can't find session", `probeSaysAbsent`)
   is an ANSWER, while ssh's 255 / a 127 / a spawn error is a NON-answer with the session still
   running. A non-answer — and a node whose project has no master at all — is **recorded**
-  (`core/pending-remote-kills.ts`, atomic JSON under userData, keyed by `user@host` because several
-  projects share one host's tmux server) and settled the next time that host connects
+  (`core/pending-remote-kills.ts`, atomic JSON under userData, keyed by `user@host` plus the port
+  because several projects share one host's tmux server) and settled the next time that host connects
   (`SshProjectManager.settleOwedKills`, hung on the shared connect attempt so the REUSE branch pays
   too; an entry is dropped only on tmux exit 0 or 1). The delete itself is **never refused** over an
   unreachable host: the node is going, and a refusal strands it on the canvas with the same session
@@ -1119,6 +1119,37 @@ Lifecycle, by intent:
   **The manager's runner never invents an exit status** (`sshRunExitCode`): a child killed on
   timeout has `code: null`, the old `?? 1` made that tmux's "can't find session", and
   `settleOwedKills` then deleted every debt it drained over a hung link.
+  **A debt is PAID WITH ITS AGE** (`remoteTmuxKillOwedArgs`, issue #1420). An SSH project's file
+  lives on the host, so every computer names the same `nt-<id>`: a request made here while the host
+  was unreachable used to end, at this machine's next connect, the session another computer had
+  since started. The drain and the claim send how long ago the request was recorded (`at`, taken
+  when the kill leaves the queue) and the HOST compares it with `#{session_created}` by its own
+  clock, so clock skew cancels. Only a session older than the request by `REMOTE_KILL_AGE_MARGIN_S`
+  is ended. Newer = `'spared'` (exit 96): the entry is dropped, the session stays, a claim's node
+  attaches to it. Gone or absent = settled. A start time the host cannot read (exit 97) = no answer:
+  kept by the drain, voided by a claim like any silence. Absence is asked FIRST (`has-session`),
+  because `display-message -t '=name:'` answers a missing session with an empty line and exit 0. A
+  kill sent the moment it is asked for carries no age: it IS the request. An entry dated in the
+  future is dropped unsent, so `at` must stay a real `Date.now()`.
+  **Entered counts like started, and the last step is ONE tmux command.** The same line compares
+  `#{session_last_attached}` (empty = never), because the other computer usually ATTACHES to the
+  session that was still there, and because a kill that timed out on a frozen link still lands at
+  the thaw, together with the terminal that started again. Measured over a real sshd, 40 runs a
+  line, terminals closed: undated kill 0 to 12 (by load), start-only test 37 to 40 (it runs longer,
+  so the terminal always attached first), attach test in shell alone 3, this line 0. So the kill is
+  `if-shell -F` on the session's id ("nobody attached since my read"), with the plain kill as the
+  fallback for a tmux without it. The undated kill keeps the race (a refresh repairs it) and must
+  not get this test: a node deleted seconds after it was opened would be left running.
+  **The debt's key carries the PORT** (`RemoteKillHost`, built only by `remoteKillHost(conn)`, 22
+  when the connection names none). `user@host` alone is several machines when each container or VM
+  sits behind its own forwarded port, and a request for one was paid to whichever connected next.
+  Every writer and asker passes the port: the drain, `killSessions` (live conn, else the persisted
+  endpoint, else the one last dialed), the node delete (`RemoteNodeOwner.port`), the claim and the
+  relay's owed check. An entry WITHOUT a port predates this and stays owed on every port of its
+  host; the in-flight and "paid a moment ago" marks match by the same rule (`owedAt`), never by an
+  exact key. `sshHostKey` stays portless on purpose (it scopes accounts to a remote `$HOME`). Not
+  in the key, by decision: a jump host (free-form extra options) and what an ssh config alias
+  resolves to (the alias is compared as typed).
 - **A remote node is NEVER spawned locally** (`PtyCreateOptions.requireRemote`). `sshRemote` says
   "here is the master to run over"; `requireRemote` says "and if there isn't one, spawn NOTHING".
   Without it, a create with no `sshRemote` falls through to core's local tmux/plain-shell branches

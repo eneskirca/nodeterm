@@ -161,6 +161,67 @@ describe('SshProjectManager.killSessions: a kill that could not be delivered is 
     ])
   })
 
+  // The port is part of where a kill is owed: `user@host` alone can be several machines, one
+  // behind each forwarded port, and the debt must wait for the one it was about.
+  describe('the debt names the port', () => {
+    const OTHER_PORT = { ...conn, port: 2222 }
+    const onFile = async (): Promise<Array<{ session: string; port?: number }>> =>
+      (await readPendingRemoteKills()).map(({ session, port }) => ({ session, port }))
+
+    it('of the persisted endpoint, when there is no master', async () => {
+      const { mgr } = manager(() => 0, false)
+      mgr.setScopeHostKey((scopeId) => (scopeId === 'p1' ? { hostKey: HOST, port: 2222 } : undefined))
+
+      await mgr.killSessions('p1', ['abc'])
+
+      expect(await onFile()).toEqual([{ session: 'nt-abc', port: 2222 }])
+      // Invisible to a connect on the default port, and to a node starting there.
+      expect(await pendingRemoteKillsFor({ hostKey: HOST, port: 22 })).toEqual([])
+    })
+
+    it('of the endpoint it dialed, for a scope with no project row', async () => {
+      const { mgr } = manager(() => 0, false)
+      await mgr.connect('attached-p9-0badc0de', OTHER_PORT).catch(() => undefined)
+
+      await mgr.killSessions('attached-p9-0badc0de', ['abc'])
+
+      expect(await onFile()).toEqual([{ session: 'nt-abc', port: 2222 }])
+    })
+
+    it('of the live connection, when the host gave no answer over it', async () => {
+      const runs: string[][] = []
+      const mgr = new SshProjectManager({
+        run: async (args: string[]) => (runs.push(args), { code: 255, stdout: '' })
+      } as never)
+      ;(mgr as unknown as { conns: Map<string, unknown> }).conns.set('p1', {
+        conn: OTHER_PORT,
+        controlPath: '/s.sock',
+        master: { kill: () => undefined }
+      })
+      // The persisted answer is not consulted while a master is up: the live one is where the
+      // session runs.
+      mgr.setScopeHostKey(() => ({ hostKey: HOST, port: 22 }))
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      await mgr.killSessions('p1', ['abc'])
+
+      expect(runs).toHaveLength(1)
+      expect(await onFile()).toEqual([{ session: 'nt-abc', port: 2222 }])
+      // The log names the endpoint a reader has to look at.
+      expect(warn.mock.calls.some(([line]) => String(line).includes(`${HOST}:2222`))).toBe(true)
+      warn.mockRestore()
+    })
+
+    it('a resolver that still answers with a bare user@host records a host-wide debt, as before', async () => {
+      const { mgr } = manager(() => 0, false)
+      mgr.setScopeHostKey(() => HOST)
+
+      await mgr.killSessions('p1', ['abc'])
+
+      expect(await onFile()).toEqual([{ session: 'nt-abc', port: undefined }])
+    })
+  })
+
   it('names the host of a scope it dialed earlier in this run', async () => {
     // A host attachment has no project row to read an endpoint from: the only place its host is
     // written down is the connect that opened it. The dial below fails (there is no ssh here),

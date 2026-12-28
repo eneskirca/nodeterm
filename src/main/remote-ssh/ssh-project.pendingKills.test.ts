@@ -17,19 +17,25 @@ vi.mock('electron', () => ({
 
 import { SshProjectManager } from './ssh-project'
 import { sshRunExitCode } from './ssh-run-exit'
-import { remoteTmuxPathPrologue } from '../../shared/ssh'
-import { SESSION_SOCKET_REF, sessionSocketProbe } from '../../core/remote-ssh/control-master'
+import {
+  REMOTE_KILL_AGE_MARGIN_S,
+  REMOTE_KILL_SPARED_EXIT,
+  REMOTE_KILL_UNREAD_EXIT,
+  remoteTmuxKillOwedArgs
+} from '../../core/remote-ssh/control-master'
 import { initPlatform, resetPlatformForTests } from '../../core/platform'
 import { fakePlatform } from '../../core/platform-fake'
 import { pendingRemoteKillsFor, recordPendingRemoteKill } from '../../core/pending-remote-kills'
 
-const TP = remoteTmuxPathPrologue()
 const conn = { host: 'h.example.com', user: 'deploy', port: 22 }
 const HOST = 'deploy@h.example.com'
 
 /** `conns` is private; a test is the one caller allowed to seed it, since `connect()` would need a
  *  real ssh. Same pattern as ssh-project.killSessions.test.ts. */
-function managerWithConn(code: (session: string) => number): {
+function managerWithConn(
+  code: (session: string) => number,
+  on: { host: string; user: string; port?: number } = conn
+): {
   mgr: SshProjectManager
   runs: string[][]
 } {
@@ -40,7 +46,7 @@ function managerWithConn(code: (session: string) => number): {
   }
   const mgr = new SshProjectManager({ run } as never)
   ;(mgr as unknown as { conns: Map<string, unknown> }).conns.set('p1', {
-    conn,
+    conn: on,
     controlPath: '/s.sock',
     master: { kill: () => undefined }
   })
@@ -68,10 +74,121 @@ describe('SshProjectManager: settling owed remote kills on connect', () => {
 
     await settle(mgr)
 
-    expect(runs.map((r) => r.at(-1))).toEqual([
-      `${TP}${sessionSocketProbe('nt-abc')}tmux -L ${SESSION_SOCKET_REF} kill-session -t '=nt-abc'`
-    ])
+    expect(runs.map((r) => r.at(-1))).toEqual([remoteTmuxKillOwedArgs(conn, '/s.sock', 'nt-abc', 0).at(-1)])
+    expect(runs[0].at(-1)).toContain("kill-session -t '=nt-abc'")
     expect(await pendingRemoteKillsFor(HOST)).toEqual([])
+  })
+
+  // Issue #1420: `user@host` is not a machine. One address with a forwarded port per container or
+  // VM puts several behind it, and a request recorded for one of them used to be paid to whichever
+  // connected next.
+  describe('a debt is paid only to the endpoint it was recorded for', () => {
+    const OTHER_PORT = { ...conn, port: 2222 }
+    const owedOn = (port: number): Promise<string[]> =>
+      pendingRemoteKillsFor({ hostKey: HOST, port }).then((entries) => entries.map((e) => e.session))
+
+    it('a debt for another port of the same user@host is not asked of this one, and stays owed', async () => {
+      await recordPendingRemoteKill({ hostKey: HOST, port: 2222, session: 'nt-abc', reason: 'not-connected' })
+      const { mgr, runs } = managerWithConn(() => 0)
+
+      await settle(mgr)
+
+      expect(runs).toEqual([])
+      expect(await owedOn(2222)).toEqual(['nt-abc'])
+    })
+
+    it('and is paid when the port it was recorded for connects', async () => {
+      await recordPendingRemoteKill({ hostKey: HOST, port: 2222, session: 'nt-abc', reason: 'not-connected' })
+      const { mgr, runs } = managerWithConn(() => 0, OTHER_PORT)
+
+      await settle(mgr)
+
+      expect(runs.map((r) => r.at(-1))).toEqual([remoteTmuxKillOwedArgs(OTHER_PORT, '/s.sock', 'nt-abc', 0).at(-1)])
+      expect(runs[0]).toEqual(expect.arrayContaining(['-p', '2222']))
+      expect(await owedOn(2222)).toEqual([])
+    })
+
+    it('a connection that names no port is the default one', async () => {
+      await recordPendingRemoteKill({ hostKey: HOST, port: 22, session: 'nt-abc', reason: 'not-connected' })
+      await recordPendingRemoteKill({ hostKey: HOST, port: 2222, session: 'nt-def', reason: 'not-connected' })
+      const { mgr, runs } = managerWithConn(() => 0, { host: conn.host, user: conn.user })
+
+      await settle(mgr)
+
+      expect(runs).toHaveLength(1)
+      expect(await owedOn(22)).toEqual([])
+      expect(await owedOn(2222)).toEqual(['nt-def'])
+    })
+
+    it('an entry from before ports were recorded is paid by whichever port of its host connects', async () => {
+      await recordPendingRemoteKill({ hostKey: HOST, session: 'nt-abc', reason: 'not-connected' })
+      const { mgr, runs } = managerWithConn(() => 0, OTHER_PORT)
+
+      await settle(mgr)
+
+      expect(runs).toHaveLength(1)
+      expect(await pendingRemoteKillsFor(HOST)).toEqual([])
+    })
+  })
+
+  // Issue #1420: the request is paid at some later connect, and the same `nt-<id>` may have been
+  // started again from another computer since (an SSH project's file lives on the host).
+  describe('a payment is dated, so it ends only the session the request was about', () => {
+    /** A request recorded `seconds` ago, in the shape the store writes. */
+    const owedSince = (seconds: number): Promise<void> =>
+      fs.writeFile(
+        path.join(dir, 'pending-remote-kills.json'),
+        JSON.stringify([{ hostKey: HOST, session: 'nt-abc', reason: 'not-connected', at: Date.now() - seconds * 1000 - 500 }])
+      )
+
+    it("sends the request's age with the kill, for the host to compare by its own clock", async () => {
+      await owedSince(3600)
+      const { mgr, runs } = managerWithConn(() => 0)
+
+      await settle(mgr)
+
+      expect(runs.map((r) => r.at(-1))).toEqual([remoteTmuxKillOwedArgs(conn, '/s.sock', 'nt-abc', 3600).at(-1)])
+      expect(runs[0].at(-1)).toContain(`-gt ${3600 + REMOTE_KILL_AGE_MARGIN_S} ]`)
+    })
+
+    it('a session started after the request is left running, and the request is void', async () => {
+      await owedSince(3600)
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const { mgr, runs } = managerWithConn(() => REMOTE_KILL_SPARED_EXIT)
+
+      await settle(mgr)
+      await settle(mgr)
+
+      // Asked once, never again: the session it was about is gone.
+      expect(runs).toHaveLength(1)
+      expect(await pendingRemoteKillsFor(HOST)).toEqual([])
+      expect(warn.mock.calls.filter(([l]) => String(l).includes('after the request, so it was left running'))).toHaveLength(1)
+      warn.mockRestore()
+    })
+
+    it('a host that cannot say when the session started keeps the request for the next connect', async () => {
+      await owedSince(3600)
+      const { mgr, runs } = managerWithConn(() => REMOTE_KILL_UNREAD_EXIT)
+
+      await settle(mgr)
+
+      expect(runs).toHaveLength(1)
+      expect((await pendingRemoteKillsFor(HOST)).map((e) => e.session)).toEqual(['nt-abc'])
+    })
+
+    it('a record written before this change is read, and paid with its date', async () => {
+      // Byte for byte what the previous build wrote: no field was added that a payment needs.
+      await fs.writeFile(
+        path.join(dir, 'pending-remote-kills.json'),
+        `[{"hostKey":"${HOST}","session":"nt-old","reason":"delivery-failed","projectId":"p1","at":${Date.now() - 86_400_500}}]`
+      )
+      const { mgr, runs } = managerWithConn(() => 0)
+
+      await settle(mgr)
+
+      expect(runs.map((r) => r.at(-1))).toEqual([remoteTmuxKillOwedArgs(conn, '/s.sock', 'nt-old', 86_400).at(-1)])
+      expect(await pendingRemoteKillsFor(HOST)).toEqual([])
+    })
   })
 
   it("tmux's own exit 1 also settles it — the session was already gone", async () => {
