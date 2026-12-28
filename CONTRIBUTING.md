@@ -1292,6 +1292,25 @@ share node ids. And `lastWritten` is a record, not evidence that a file is on di
 can leave a folder behind the store's back (`git rm`, a checkout), so nothing may be deleted
 because the store remembers writing its replacement. The data-file sweep asks what THIS save wrote.
 
+**A renderer's save may delete only the projects that renderer held** (issue #1468). `workspace:save`
+carries the client's WHOLE workspace, so a missing id reads as "deleted" — and several browser tabs
+share one Server Edition store, so a tab that had not loaded yet, whose load failed, or that never saw
+a project another tab created would drop what it never had. The store records what each client was
+handed (`knownBySender`) and keeps every other entry (`withUnspokenProjects`); a renderer sends no save
+before its boot load hydrated (`canSendWorkspaceSave`). Three traps in the keep path: it reads on a
+SCRATCH store, never through this store's own load — a load refreshes `lastWritten`/`revs`, which
+`isSelfWrite` and the folder leg's "unchanged" skip answer from, and refreshing them hid an unprocessed
+`git pull` from the watcher — and a kept project's folder file is never written. And the index on
+disk can stop naming a project behind the store's back (deleted, unparsable, an older copy restored by
+hand), and that re-read then answers fewer projects WITHOUT failing. Those are kept from the store's own
+index; only a read that fails refuses the save (`E_SAVE_UNSPOKEN`). Never "leave out what could not be
+re-read": the partial-delete sweep then deletes its data file, the only copy of a folder-less canvas.
+Code inside the core is under the same rule. A plain `store.save()` deletes every indexed project its
+workspace omits, so a caller that edits a copy it loaded EARLIER and saves the whole copy passes
+`{ keepOmitted: true }` (canvas control's verbs, `castAndSave`): a tab may have created a project in
+between. The store's own read-modify-write steps (`adoptFolder`, the SSH refresh) need nothing, because
+they load and save inside ONE `saveChain` step.
+
 **A project with no folder is a real project — degrade explicitly, never silently.** "New project"
 creates a cwd-less canvas, so every folder-shaped feature meets one. Keep the affordance and
 disable it with its reason (`NEW_FILE_NO_CWD_HINT`,

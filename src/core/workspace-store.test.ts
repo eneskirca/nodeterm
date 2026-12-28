@@ -2605,7 +2605,9 @@ describe('a waiting local-only save is not kept behind other saves\' network leg
     const { io, calls, holdNextRead } = makeIo()
     const store = new WorkspaceStore(io)
     store.registerIpc()
-    const rendererSave = fake.handlers['workspace:save'] as (w: Workspace, o?: { localOnly?: boolean }) => Promise<void>
+    // The save is registered with `handleWithSender`: its first argument is the renderer it came from.
+    const handler = fake.handlers['workspace:save'] as (sender: number, w: Workspace, o?: { localOnly?: boolean }) => Promise<void>
+    const rendererSave = (w: Workspace, o?: { localOnly?: boolean }): Promise<void> => handler(1, w, o)
     await store.save(ws([sshProject('a', ['a1']), sshProject('b', ['b1'])]))
     calls.length = 0
     const held = holdNextRead()

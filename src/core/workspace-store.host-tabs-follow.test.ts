@@ -22,7 +22,14 @@ const ws = (projects: Project[], active = projects[0]?.id ?? ''): Workspace =>
   ({ version: 2, activeProjectId: active, projects })
 
 let fake: FakePlatform
-let save: (w: Workspace) => Promise<void>
+// The host's own renderer: `workspace:save` is sender-scoped (issue #1468), so every save names the
+// client it came from. `async`, as the IPC layer answers a handler that throws with a rejection.
+const HOST = 1
+let save: (w: Workspace, sender?: number) => Promise<void>
+const bindSave = (): typeof save => {
+  const handler = fake.handlers[IPC.workspaceSave] as (sender: number, w: Workspace) => Promise<void>
+  return async (w, sender = HOST) => handler(sender, w)
+}
 const nudges = (): Array<number | 'broadcast'> =>
   fake.sent.filter((s) => s.channel === IPC.relaySeatTabsChanged).map((s) => s.to)
 
@@ -30,7 +37,7 @@ beforeEach(() => {
   fake = fakePlatform()
   initPlatform(fake)
   new WorkspaceStore().registerIpc()
-  save = fake.handlers[IPC.workspaceSave] as (w: Workspace) => Promise<void>
+  save = bindSave()
 })
 afterEach(() => {
   for (const id of wholeWorkspacePeers.ids()) wholeWorkspacePeers.delete(id)
@@ -66,6 +73,22 @@ describe('workspace store — a seat hears when the host’s tab bar changes', (
     expect(new Set(nudges())).toEqual(new Set([41]))
   })
 
+  it('does not call a project closed because a second window that never held it saved', async () => {
+    // What a seat loads is what the save WROTE, and a save keeps every project its sender never
+    // held (issue #1468). Compared by what the renderer sent instead, the two windows' alternating
+    // saves would nudge every seat on each one.
+    const OTHER = 2
+    await save(ws([project('a')]), OTHER)
+    await save(ws([project('a'), project('b')]))
+    wholeWorkspacePeers.add(41)
+    await save(ws([project('a')]), OTHER)
+    await save(ws([project('a'), project('b')]))
+    expect(nudges()).toEqual([])
+    // The window that does hold it closing it is a change.
+    await save(ws([project('a')]))
+    expect(nudges()).toEqual([41])
+  })
+
   it('a save that fails tells nobody', async () => {
     await save(ws([project('a')]))
     wholeWorkspacePeers.add(41)
@@ -94,7 +117,7 @@ describe('workspace store — the nudge over a real relay session', () => {
     })
     initPlatform(fake)
     new WorkspaceStore().registerIpc()
-    save = fake.handlers[IPC.workspaceSave] as (w: Workspace) => Promise<void>
+    save = bindSave()
 
     const join = (sharedProjectId?: string) => {
       const hostKeys = genKeyPair()

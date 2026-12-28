@@ -113,6 +113,16 @@ Binding a **non-loopback** host (anything other than `127.0.0.1` / `localhost` /
 interface would leak the session cookie. The intended deployment is loopback-bound
 behind a TLS-terminating reverse proxy (see [TLS](#tls-reverse-proxy)).
 
+### If the project list is ever emptied
+
+A save that leaves `workspace.json` with no projects first copies the previous list to
+`workspace.json.pre-empty-<timestamp>` in the data dir, and deletes none of the canvas files under
+`inline-projects/`. That holds for an accident and for deleting every project on purpose, and the
+copies are never removed automatically. To bring the projects back: stop the server, keep a copy of
+the current `workspace.json` if projects were created since, copy the newest
+`workspace.json.pre-empty-<timestamp>` over `workspace.json`, and start the server. The desktop app
+keeps the same files in its user-data dir (see [uninstall.md](uninstall.md)).
+
 ## Headless notification host
 
 The Server Edition doubles as a **headless notification host**: a background process on any
