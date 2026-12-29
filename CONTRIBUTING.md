@@ -1742,7 +1742,8 @@ the board's subagent chip) is static, never a spinner: a fan-out is dozens of ro
 `@scope (:root[data-nt-reduce-motion='on'])`: `src/renderer/styles.reduced-motion.test.ts` fails on
 one that is neither stopped there nor listed in its `EXEMPT` map with a reason. Use that scope, never
 a raw `prefers-reduced-motion` query: Settings → Appearance → Reduce Motion can override the OS, and
-JS reads the resolved value through `useReducedMotion`.
+JS reads the resolved value through `useReducedMotion`. The notch panel (`hud.css`) follows the same
+rule in its own window: the setting arrives in its push, and `hud.reduced-motion.test.ts` is its scan.
 
 **The kanban board hides things it does not unmount.** The canvas and a pinned sessions sidebar
 stay mounted under the opaque board, and so do their terminals. An animation on something under

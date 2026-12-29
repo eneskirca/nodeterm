@@ -574,3 +574,21 @@ body {
   background: #ff453a;
   animation: hud-pulse 1.1s ease-in-out infinite;
 }
+
+/* --- Reduce Motion: nothing in the strip keeps looping ---
+   The two blocks above stop the hover grow and the breathing brand mark; this one stops the rest,
+   so Reduce Motion means the same here as in the app window. Each rests on a readable frame: the
+   walking mascots on their first frame, the dots and the done blob fully lit. The state is carried
+   by colour and shape (red dot = needs you, green blob = done, a mascot = working), never by the
+   motion, so nothing is lost. Last in the file, so it follows every rule it stops at the same
+   specificity. Enforced by hud.reduced-motion.test.ts: a new repeating animation that is not
+   stopped under this scope fails it. */
+@scope (:root[data-nt-reduce-motion='on']) {
+  .mascot--claude,
+  .mascot--codex,
+  .mascot--dot,
+  .done-blob,
+  .needs-dot {
+    animation: none;
+  }
+}
