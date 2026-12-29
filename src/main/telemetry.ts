@@ -2,11 +2,9 @@
 // process (like check.ts) so the renderer CSP stays 'self'. Sends version/OS on launch and once a
 // day; nothing personal, and the client IP is never stored server-side. Shares the same anonymous
 // device-id file as core/check.ts's install counter, so an install is never double-counted.
-import { promises as fs, readFileSync } from 'fs'
-import path from 'path'
-import { randomUUID } from 'crypto'
 import { app } from 'electron'
 import type { Settings } from '../shared/types'
+import { getDeviceId } from '../core/device-id'
 
 const API_BASE = process.env.NODETERM_API_BASE || 'https://api.nodeterm.dev'
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -19,20 +17,6 @@ function telemetryAllowed(getSettings: () => Settings): boolean {
   if (process.env.DO_NOT_TRACK || process.env.NODETERM_TELEMETRY_DISABLED) return false
   if (!app.isPackaged && !process.env.NODETERM_API_BASE) return false
   return getSettings().telemetryEnabled
-}
-
-// A stable anonymous id in its own file (kept out of the renderer-synced settings).
-function getOrCreateDeviceId(): string {
-  const file = path.join(app.getPath('userData'), 'device-id')
-  try {
-    const existing = readFileSync(file, 'utf-8').trim()
-    if (existing) return existing
-  } catch {
-    // not created yet
-  }
-  const id = randomUUID()
-  void fs.writeFile(file, id, 'utf-8').catch(() => {})
-  return id
 }
 
 let lastSent = 0
@@ -62,7 +46,9 @@ async function ping(getSettings: () => Settings, deviceId: string): Promise<void
 }
 
 export function initTelemetry(getSettings: () => Settings): void {
-  const deviceId = getOrCreateDeviceId()
+  // The one shared id (core/device-id.ts). A second minting copy here raced the license's on a
+  // fresh install and left them on different ids.
+  const deviceId = getDeviceId()
   void ping(getSettings, deviceId)
   setInterval(() => void ping(getSettings, deviceId), DAY_MS)
 }
