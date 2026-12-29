@@ -199,7 +199,11 @@ describe('where the verbs sit in the routing tables', () => {
     // `--after-success`: only a verified caller is provably the station the report is about.
     // `issues` / `prs` resolve the project to read from the CALLER's node, so a forgeable caller
     // could read any project's GitHub lane (bound sessions, dispatch state); new verbs.
+    // `approve` / `deny` answer ANOTHER node's held permission request; the approve dialog names the
+    // requester, so it must be provably that node. New verbs.
     expect([...requiresVerified].sort()).toEqual([
+      'approve',
+      'deny',
       'issues',
       'notify',
       'open-project',

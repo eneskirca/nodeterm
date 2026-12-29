@@ -906,7 +906,7 @@ export function createAgentNode(
     permissionMode,
     model,
     sharedIdentity: codexSharedIdentity(ssh),
-    approvalCaps: codexApprovalCaps(ssh)
+    approvalCaps: codexApprovalCaps(ssh, projectId)
   }
   if (resumeSessionId !== undefined && !canResumeWith(capabilityAgentId(agentId), resumeSessionId)) {
     throw new Error(`createAgentNode: refusing to resume ${agentId} session ${JSON.stringify(resumeSessionId)}`)

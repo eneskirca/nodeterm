@@ -18,6 +18,7 @@
 // table pinned to one release is not a stale mapping, it is a dead node. Every value this module
 // emits is therefore checked against what the CLI that will actually run the session says it
 // takes (`ApprovalCaps`), and a value we have not seen it advertise is never emitted.
+import { CODEX_AUTO_REVIEW_FLAGS } from './codex-reviewer'
 import {
   AGENT_CONFIG,
   ALL_PERMISSION_MODES,
@@ -52,6 +53,10 @@ export interface ApprovalCaps {
    *  what every launch site already threads to the two command assemblers. Anything but a literal
    *  `true` (a remote host, a relay tab, an unprobed or older CLI) emits nothing. */
   codexNoDaemon?: boolean | null
+  /** Codex only: the project's approval reviewer, already resolved against settings AND this
+   *  machine's probe (`codexApprovalCaps`). Only a literal `'auto_review'` adds
+   *  `-c approvals_reviewer=auto_review` (@shared/agents/codex-reviewer); anything else adds nothing. */
+  codexReviewer?: 'auto_review' | 'user' | null
 }
 
 /**
@@ -310,7 +315,13 @@ export function approvalFlags(
     const sw = standaloneFlag(dialect, mode)
     if (sw) return [sw]
     const value = emittableValue(dialect, mode, caps)
-    return value ? (dialect.spell?.(value) ?? [dialect.flag, value]) : []
+    if (!value) return []
+    const flags = dialect.spell?.(value) ?? [dialect.flag, value]
+    // Codex's reviewer answers escalations the policy would otherwise put to the person. Not with
+    // `never`: nothing is asked, so there is nothing to review.
+    return agentId === 'codex' && caps.codexReviewer === 'auto_review' && value !== 'never'
+      ? [...flags, ...CODEX_AUTO_REVIEW_FLAGS]
+      : flags
   }
   // claude + grok keep their exact historical spelling, validated at the interpolation site.
   return hasPermissionMode(agentId) ? permissionModeFlag(mode) : []

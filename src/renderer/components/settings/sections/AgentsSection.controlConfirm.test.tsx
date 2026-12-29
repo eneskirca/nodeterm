@@ -49,6 +49,7 @@ function bypassSwitch(): HTMLElement {
 const CLOSE_LABEL = 'Ask before an agent closes nodes'
 const WRITE_LABEL = 'Ask before an agent types into a node'
 const OPEN_PROJECT_LABEL = 'Ask before an agent opens or adds a project'
+const APPROVE_LABEL = 'Ask before an agent approves a permission request'
 
 async function render(): Promise<void> {
   host = document.createElement('div')
@@ -80,13 +81,14 @@ describe('destructive canvas-control confirmations in Settings', () => {
   it('shows one row per waivable verb, derived from the shared table', () => {
     // Derived, not hand-listed: a verb that becomes waivable in code but invisible here would be a
     // loosening the user cannot see or revoke.
-    expect(CONFIRM_WAIVABLE_VERBS.size).toBe(3)
+    expect(CONFIRM_WAIVABLE_VERBS.size).toBe(4)
     selectFor(WRITE_LABEL)
     selectFor(CLOSE_LABEL)
-    // `open-project` joined the table (2026-10) — and must arrive with its own sentence, not the
-    // honest-but-ugly fallback that only names the verb.
+    // `open-project` joined the table (2026-10) and `approve` after it: each must arrive with its
+    // own sentence, not the honest-but-ugly fallback that only names the verb.
     selectFor(OPEN_PROJECT_LABEL)
-    expect(host.textContent).not.toContain('Ask before an agent runs `open-project`')
+    selectFor(APPROVE_LABEL)
+    expect(host.textContent).not.toContain('Ask before an agent runs `')
   })
 
   it('defaults to Always ask with no setting stored', () => {

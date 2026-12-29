@@ -72,7 +72,7 @@ export function confirmExpiresAt(receivedAt: number): number {
  * trust being expressed is "the agents in that repo", and for a create/adopt there is no target
  * project yet to key on — and a waived registration still announces itself (`waivedNotice`).
  */
-export const CONFIRM_WAIVABLE_VERBS: ReadonlySet<string> = new Set(['write', 'close', 'open-project'])
+export const CONFIRM_WAIVABLE_VERBS: ReadonlySet<string> = new Set(['write', 'close', 'open-project', 'approve'])
 
 /** May this verb's confirm be waived at all? Table-driven, so "settings can never be waived" is a
  *  tested fact rather than a line somebody forgot to write at one of the call sites. */
@@ -397,7 +397,8 @@ export function otherWaiverHint(via: ConfirmWaiverVia): string {
 export const WAIVABLE_VERB_ACTIONS: Readonly<Record<string, string>> = {
   close: 'Close nodes',
   write: 'Type into terminals',
-  'open-project': 'Open or add projects'
+  'open-project': 'Open or add projects',
+  approve: 'Approve permission requests'
 }
 
 /**
