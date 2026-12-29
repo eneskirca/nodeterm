@@ -125,7 +125,7 @@ describe('code block syntax colors', () => {
     await render(TS_BLOCK)
     expect(host.querySelectorAll('code span.mtk6')).toHaveLength(2)
 
-    await act(async () => useSettings.setState({ settings: { ...DEFAULT_SETTINGS, appTheme: 'light' } }))
+    await act(async () => useSettings.setState({ settings: { ...DEFAULT_SETTINGS, appDarkMode: 'off' } }))
     await act(async () => {
       await new Promise((r) => setTimeout(r, 0))
     })
@@ -142,7 +142,7 @@ describe('code block syntax colors', () => {
     await render(TS_BLOCK)
     expect(setTheme).toHaveBeenLastCalledWith('dark')
 
-    await act(async () => useSettings.setState({ settings: { ...DEFAULT_SETTINGS, appTheme: 'light' } }))
+    await act(async () => useSettings.setState({ settings: { ...DEFAULT_SETTINGS, appDarkMode: 'off' } }))
 
     expect(setTheme).toHaveBeenLastCalledWith('light')
   })

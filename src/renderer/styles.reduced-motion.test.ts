@@ -11,7 +11,7 @@ import { describe, expect, it } from 'vitest'
  * (renderer 110 %, GPU 42 % with the OS setting on; 64 % / 3 % with those stopped).
  *
  * The rule: every REPEATING animation (`infinite`, or an iteration count of 2 or more) in
- * styles.css must be turned off (`animation: none`) by a `@media (prefers-reduced-motion: reduce)`
+ * styles.css must be turned off (`animation: none`) by the app’s Reduce Motion scope
  * rule that names its selector — or be listed below with the reason it is not. A one-shot
  * entrance animation is out of scope, and so is anything already inside a `no-preference` block.
  */
@@ -75,8 +75,8 @@ function blocks(marker: string): Array<[number, number]> {
   return out
 }
 
-const reduce = blocks('@media (prefers-reduced-motion: reduce)')
-const noPreference = blocks('@media (prefers-reduced-motion: no-preference)')
+const reduce = blocks("@scope (:root[data-nt-reduce-motion='on'])")
+const noPreference = blocks("@scope (:root[data-nt-reduce-motion='off'])")
 const inside = (at: number, ranges: Array<[number, number]>): boolean => ranges.some(([a, b]) => at > a && at < b)
 const selectorsOf = (head: string): string[] => head.split(',').map((s) => s.trim().replace(/\s+/g, ' '))
 
@@ -85,7 +85,7 @@ function stoppedUnderReduce(): Set<string> {
   const out = new Set<string>()
   for (const [a, b] of reduce) {
     for (const m of css.slice(a + 1, b).matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-      if (/animation(-name)?:\s*none/.test(m[2])) for (const s of selectorsOf(m[1])) out.add(s)
+      if (/animation(-name)?:\s*none/.test(m[2])) for (const s of selectorsOf(m[1])) out.add(s.replace(/^&(?=:root)/, ''))
     }
   }
   return out
@@ -131,7 +131,7 @@ describe('Reduce Motion stops every repeating animation', () => {
     expect(
       missing,
       'These animations keep moving for a Reduce Motion user. Add the selector to a\n' +
-        '`@media (prefers-reduced-motion: reduce)` rule with `animation: none` (and a static look if\n' +
+        'Reduce Motion scope with `animation: none` (and a static look if\n' +
         'the resting frame is not readable), or list it in EXEMPT with the reason.\n'
     ).toEqual([])
   })
