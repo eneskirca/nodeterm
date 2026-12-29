@@ -76,8 +76,11 @@ describe('patch-smart-whisper', () => {
     expect(patchSmartWhisper(dir)).toBe('patched')
     const gyp = fs.readFileSync(path.join(dir, 'binding.gyp'), 'utf8')
     // Apart from the _GNU_SOURCE line, the baseline target is untouched.
-    const gnuLine = new RegExp(`^.*${GNU_SOURCE_MARKER.replace(/[()]/g, '\\$&')}\\n`, 'gm')
-    expect(gyp.replace(gnuLine, '').startsWith(pristine.slice(0, pristine.lastIndexOf('  ],\n}')))).toBe(true)
+    const withoutGnuLines = gyp
+      .split('\n')
+      .filter((line) => !line.includes(GNU_SOURCE_MARKER))
+      .join('\n')
+    expect(withoutGnuLines.startsWith(pristine.slice(0, pristine.lastIndexOf('  ],\n}')))).toBe(true)
     expect(gyp).toContain(`['OS=="linux" and target_arch=="x64"', {`)
     expect(gyp).toContain(`"target_name": "${VARIANT_TARGET}",`)
     expect(gyp).toContain("'cflags': [ '-mavx', '-mavx2', '-mfma', '-mf16c' ],")
