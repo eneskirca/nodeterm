@@ -68,7 +68,7 @@ function parse(css: string): Rule[] {
   const out: Rule[] = []
   const re = /([^{}]+)\{([^{}]*)\}/g
   const src = css.replace(/\r\n/g, '\n').replace(/\/\*[\s\S]*?\*\//g, '')
-  const media = blocks(src, /media/)
+  const media = blocks(src, /(?:media|scope)/)
   let m: RegExpExecArray | null
   while ((m = re.exec(src))) {
     const head = m[1].replace(/\s+/g, ' ').trim()
@@ -76,7 +76,7 @@ function parse(css: string): Rule[] {
     if (/^(from|to|[\d.]+%)(\s*,\s*(from|to|[\d.]+%))*$/.test(head)) continue
     const at = m.index
     const cond = media.filter((b) => b.from < at && at < b.to).map((b) => b.prelude)
-    out.push({ selectors: splitTop(head), body: m[2], media: cond.join(' and '), index: out.length })
+    out.push({ selectors: splitTop(head).map((s) => s.replace(/^&(?=:root)/, '')), body: m[2], media: cond.join(' and '), index: out.length })
   }
   return out
 }
@@ -215,14 +215,14 @@ const transitionProps = (prop: string, v: string): string[] =>
 
 const MOTION_PREFS = ['reduce', 'no-preference'] as const
 type MotionPref = (typeof MOTION_PREFS)[number]
-const PREF_QUERY = /^\(prefers-reduced-motion:\s*(reduce|no-preference)\)$/
+const PREF_QUERY = /^\(:root\[data-nt-reduce-motion='(on|off)'\]\)$/
 /** The motion preferences a rule may apply in: any other condition may hold in either. */
 const mayApplyIn = (media: string): readonly MotionPref[] => {
-  const p = PREF_QUERY.exec(media)?.[1] as MotionPref | undefined
-  return p ? [p] : MOTION_PREFS
+  const p = PREF_QUERY.exec(media)?.[1]
+  return p ? [p === 'on' ? 'reduce' : 'no-preference'] : MOTION_PREFS
 }
 /** Does a rule surely apply in preference `p`? Only unconditional, or under exactly that query. */
-const surelyAppliesIn = (media: string, p: MotionPref): boolean => media === '' || PREF_QUERY.exec(media)?.[1] === p
+const surelyAppliesIn = (media: string, p: MotionPref): boolean => media === '' || PREF_QUERY.exec(media)?.[1] === (p === 'reduce' ? 'on' : 'off')
 
 /** Every glass surface or scrim selector that animates or transitions opacity (see rule 2). */
 function glassOpacityMotion(css: string, scrims: string[]): string[] {
@@ -379,13 +379,13 @@ describe('Liquid Glass: glass never fades (visual QA round 4, N4-H1)', () => {
       @keyframes pop { from { transform: scale(0.97); } }
       ${g} :is(.modal, .sheet, .card, .tip) { background: var(--glass-chrome-bg); backdrop-filter: blur(20px); }
       .modal { animation: fade 0.16s; }
-      @media (prefers-reduced-motion: no-preference) { ${g} .modal { animation-name: pop; } }
+      @scope (:root[data-nt-reduce-motion='off']) { &${g} .modal { animation-name: pop; } }
       .sheet { animation: fade 0.16s; }
-      @media (prefers-reduced-motion: no-preference) { ${g} .sheet { animation-name: pop; } }
-      @media (prefers-reduced-motion: reduce) { ${g} .sheet { animation: none; } }
+      @scope (:root[data-nt-reduce-motion='off']) { &${g} .sheet { animation-name: pop; } }
+      @scope (:root[data-nt-reduce-motion='on']) { &${g} .sheet { animation: none; } }
       .card { animation: fade 0.16s; }
-      @media (prefers-reduced-motion: no-preference) { ${g} .card { animation-name: pop; } }
-      @media (prefers-reduced-motion: reduce) { .card { animation: none; } }
+      @scope (:root[data-nt-reduce-motion='off']) { &${g} .card { animation-name: pop; } }
+      @scope (:root[data-nt-reduce-motion='on']) { .card { animation: none; } }
       .tip { animation: fade 0.16s; }
       @media (max-width: 600px) { ${g} .tip { animation: none; } }`
     expect(glassOpacityMotion(css, [])).toEqual(['.modal (animation)', '.tip (animation)'])
