@@ -251,3 +251,66 @@ export function mergeClosedHistory(projects: readonly Project[]): ClosedHistoryR
   }
   return rows.sort((a, b) => b.closedAt - a.closedAt)
 }
+
+/** The closed side of `mergeClosedHistory`, bucketed under the project each item belonged to. */
+export interface ClosedHistoryGroup {
+  projectId: string
+  project: Project
+  /** the project tab itself is closed and reopenable */
+  projectClosed: boolean
+  projectClosedAt?: number
+  /** closed sessions of this project, newest first */
+  sessions: Extract<ClosedHistoryRow, { kind: 'session' }>[]
+  /** max of projectClosedAt and every session closedAt; groups sort by this, newest first */
+  latestAt: number
+  /** sessions.length + (projectClosed ? 1 : 0) */
+  count: number
+}
+
+/** Persisted collapse key for a closed-history group. Own prefix so it never collides with the
+ *  live sidebar's `project:<id>` key for the same project in `sidebarCollapsedItems`. */
+export function closedGroupCollapseKey(projectId: string): string {
+  return `closed:${projectId}`
+}
+
+/**
+ * `mergeClosedHistory` grouped by project (same filtering, same `-1` sentinel). A query matching
+ * the project's name or folder keeps the whole group — the user named the project, so hiding its
+ * sessions would answer the wrong question; otherwise only sessions matching by title, kind or
+ * folder survive, and a group left empty is dropped.
+ */
+export function groupClosedHistory(
+  projects: readonly Project[],
+  opts?: { query?: string }
+): ClosedHistoryGroup[] {
+  const needle = opts?.query?.trim().toLowerCase() ?? ''
+  const groups: ClosedHistoryGroup[] = []
+  for (const p of projects) {
+    if (isClosedTeamTab(p)) continue
+    const projectClosed = isReopenableClosedProject(p)
+    const projectMatches = !needle || `${p.name} ${p.cwd ?? ''}`.toLowerCase().includes(needle)
+    const sessions = (p.closedSessions ?? [])
+      .filter(
+        (e) =>
+          projectMatches ||
+          `${e.node.title} ${e.node.kind} ${e.node.cwd ?? ''}`.toLowerCase().includes(needle)
+      )
+      .map((entry) => ({ kind: 'session' as const, projectId: p.id, closedAt: entry.closedAt, entry }))
+      .sort((a, b) => b.closedAt - a.closedAt)
+    // A group is the project's header plus its sessions, so a closed project whose sessions match
+    // still offers itself; one with nothing matching is dropped.
+    if (sessions.length === 0 && !(projectClosed && projectMatches)) continue
+    const projectClosedAt = projectClosed ? (p.closedAt ?? -1) : undefined
+    groups.push({
+      projectId: p.id,
+      project: p,
+      projectClosed,
+      ...(projectClosed ? { projectClosedAt } : {}),
+      sessions,
+      latestAt: Math.max(projectClosedAt ?? -1, ...sessions.map((s) => s.closedAt)),
+      count: sessions.length + (projectClosed ? 1 : 0)
+    })
+  }
+  // Array.prototype.sort is stable, so ties keep project array order.
+  return groups.sort((a, b) => b.latestAt - a.latestAt)
+}

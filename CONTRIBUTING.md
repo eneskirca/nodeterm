@@ -39,6 +39,8 @@ patches surviving upgrades.
 The same goes for `src/core/speech/smart-whisper-patch.test.ts`: `scripts/patch-smart-whisper.mjs`
 adds an AVX2 build of whisper.cpp beside the baseline on Linux x64 (issue #1267, ~10× faster
 dictation), and `npm run rebuild` applies it.
+On GCC 14+ a fresh install needs `CFLAGS=-D_GNU_SOURCE npm install` (smart-whisper compiles itself
+before our patches run); later installs and `npm run rebuild` do not, because the patch adds the define.
 After the rebuild, `scripts/stage-conpty-dll.mjs` copies node-pty's bundled `conpty.dll` +
 `OpenConsole.exe` back beside `build/Release/conpty.node` on Windows (the rebuild deletes them);
 without them Windows terminals fall back to the inbox ConPTY, where a fullscreen TUI cannot scroll.
