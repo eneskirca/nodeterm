@@ -653,7 +653,10 @@ describe('camera travel never keeps a mid-flight zoom (issue #1401)', () => {
     // Neither issues its own camera write: a write the flight did not make is a stranger to it.
     expect(travel).not.toMatch(/\bsetViewport\(/)
     expect(travel).not.toMatch(/\bsetCenter\(/)
-    expect(CANVAS_SRC).toContain('<StatusAwareMiniMap onNodeDoubleClick={goToNode} onPanTo={panToPoint} />')
+    // The canvas map is the one that pans. The focus-mode map (a second mount of the same
+    // component) has no camera to move, so it is handed no pan at all.
+    expect(CANVAS_SRC).toContain('<StatusAwareMiniMap onGoToNode={goToNode} onPanTo={panToPoint} />')
+    expect(CANVAS_SRC.match(/<StatusAwareMiniMap\b[^>]*\bonPanTo=/g)).toHaveLength(1)
   })
 
   it('nothing in Canvas reads the live zoom to build a destination', () => {

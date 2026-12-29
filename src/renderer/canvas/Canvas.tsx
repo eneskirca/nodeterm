@@ -6,6 +6,8 @@ import { withCodexNoDaemon } from '@shared/agents/codex-daemon'
 import { codexApprovalCaps } from '../state/codexCli'
 import { TEXT_NOT_SUBMITTED } from '@shared/text-delivery'
 import { VisibleMiniMap } from './VisibleMiniMap'
+import { FocusMinimap } from './FocusMinimap'
+import { useFocusModeBody } from './useFocusModeBody'
 import { GlassFrostSync } from './GlassFrostSync'
 import { MinimapDock } from './MinimapDock'
 import { keepGlassBlurWhileMoving } from '../lib/glassContrast'
@@ -1325,13 +1327,20 @@ const NO_KANBAN_SESSIONS: KanbanSession[] = []
 // the entire canvas), but the minimap's working/attention/unread strokes DO need to track those
 // flips live; a fresh `nodeStrokeColor` identity per status change is what busts React Flow's
 // internal MiniMap memo so it repaints. Re-render cost is confined to this component.
+//
+// In focus mode (`focusNodeId`) the camera is hidden, so the map frames the focused node instead of
+// the viewport, and a click on a node goes to it: there is no camera to pan or zoom, which is why
+// `onPanTo` is the canvas map's alone.
 function StatusAwareMiniMap({
-  onNodeDoubleClick,
-  onPanTo
+  onGoToNode,
+  onPanTo,
+  focusNodeId
 }: {
-  onNodeDoubleClick: (node: Node) => void
-  onPanTo: (position: { x: number; y: number }) => void
+  onGoToNode: (node: Node) => void
+  onPanTo?: (position: { x: number; y: number }) => void
+  focusNodeId?: string
 }) {
+  const inFocusMode = focusNodeId !== undefined
   const statusById = useAgentStatus((s) => s.byId)
   // React Flow's MiniMap only pans on drag (`pannable`) — a plain click is a no-op unless
   // wired up. `position` arrives already converted to flow coordinates.
@@ -1341,7 +1350,7 @@ function StatusAwareMiniMap({
   // while this pan is still in the air, and a zoom read off the live camera there is a mid-flight
   // one (issue #1401; see lib/cameraFlight).
   const onMinimapClick = useCallback(
-    (_e: React.MouseEvent, position: { x: number; y: number }) => onPanTo(position),
+    (_e: React.MouseEvent, position: { x: number; y: number }) => onPanTo?.(position),
     [onPanTo]
   )
   // The MiniMap has no double-click prop; `detail === 2` is the second click of a
@@ -1349,12 +1358,12 @@ function StatusAwareMiniMap({
   // re-centering at the raw pointer right after the zoom-to-node.
   const onMinimapNodeClick = useCallback(
     (e: React.MouseEvent, node: Node) => {
-      if (e.detail >= 2) {
+      if (inFocusMode || e.detail >= 2) {
         e.stopPropagation()
-        onNodeDoubleClick(node)
+        onGoToNode(node)
       }
     },
-    [onNodeDoubleClick]
+    [onGoToNode, inFocusMode]
   )
   // Status language matches the canvas glows/badges: amber = working, red = needs you,
   // clay = unread. The classes below add the minimap-scale glow/pulse (styles.css).
@@ -1390,9 +1399,10 @@ function StatusAwareMiniMap({
     <VisibleMiniMap
       className="minimap"
       position="bottom-right"
-      pannable
-      zoomable
-      onClick={onMinimapClick}
+      frameNodeId={focusNodeId}
+      pannable={!inFocusMode}
+      zoomable={!inFocusMode}
+      onClick={inFocusMode ? undefined : onMinimapClick}
       onNodeClick={onMinimapNodeClick}
       /* The mask dims what's OUTSIDE the viewport rectangle, so it has to be the app's own
          darkness — a near-black wash over a white minimap would invert the reading. */
@@ -10049,8 +10059,9 @@ export function Canvas() {
   // display:none while focused (so the WebGL budget can reclaim covered holders), and fitView
   // math against a 0-sized pane is exactly the origin-jump bug.
   const focusReturnRef = useRef<string | null>(null)
+  // Before the effect below, which frames the canvas once this has un-hidden it.
+  useFocusModeBody(!!focusedId)
   useEffect(() => {
-    document.body.classList.toggle('focus-mode', !!focusedId)
     if (!focusedId && focusReturnRef.current) {
       const returnId = focusReturnRef.current
       focusReturnRef.current = null
@@ -10063,21 +10074,7 @@ export function Canvas() {
         })
       )
     }
-    return () => document.body.classList.remove('focus-mode')
   }, [focusedId, goToNode])
-  useEffect(() => {
-    if (!focusedId) return
-    // Proximity reveal instead of an invisible hover band: a band over the terminal's bottom
-    // edge would eat clicks on the very row a shell keeps its prompt on.
-    const onMove = (e: MouseEvent): void => {
-      document.body.classList.toggle('focus-reveal-bottom', window.innerHeight - e.clientY < 90)
-    }
-    window.addEventListener('mousemove', onMove)
-    return () => {
-      window.removeEventListener('mousemove', onMove)
-      document.body.classList.remove('focus-reveal-bottom')
-    }
-  }, [focusedId])
 
   const toggleFocusMode = useCallback(() => {
     const store = useFocusNode.getState()
@@ -10521,6 +10518,31 @@ export function Canvas() {
   }, [setCopyError])
 
   /**
+   * Swap inside focus mode: the store change reparents the new node into the focus surface
+   * (TerminalNode's layout effect) and sends the old one home. The keyboard does NOT follow on
+   * its own — the reparent hands focus back to whichever xterm had it, i.e. the old node —
+   * so it is requested explicitly, the way every "go to node" path does. Selection follows
+   * too, so leaving focus mode later lands the camera on the node the user was in.
+   */
+  const swapFocusedNode = useCallback(
+    (id: string) => {
+      useFocusNode.getState().focus(id)
+      setNodes((ns) => ns.map((n) => ({ ...n, selected: n.id === id })))
+      useTerminalFocus.getState().request(id)
+      useAgentStatus.getState().setActive(id, true)
+      useAgentStatus.getState().clearUnread(id)
+    },
+    [setNodes]
+  )
+  // Only a terminal can fill the focus surface, so a click on any other node does nothing.
+  const swapToMinimapNode = useCallback(
+    (node: Node) => {
+      if (node.type === 'terminal' && node.id !== useFocusNode.getState().focusedId) swapFocusedNode(node.id)
+    },
+    [swapFocusedNode]
+  )
+
+  /**
    * ⌘←/→/↑/↓: hand the keyboard to the node in that direction — the multiplexer gesture
    * (Ghostty's goto_split, tmux's select-pane -L) on a canvas. The mouse is why it earns its
    * place: the wheel over a terminal belongs to that terminal's scrollback, so roaming a busy
@@ -10556,19 +10578,10 @@ export function Canvas() {
         focusNodeRef.current(move.id)
         return true
       }
-      // Swap inside focus mode: the store change reparents the new node into the focus surface
-      // (TerminalNode's layout effect) and sends the old one home. The keyboard does NOT follow on
-      // its own — the reparent hands focus back to whichever xterm had it, i.e. the old node —
-      // so it is requested explicitly, the way every "go to node" path does. Selection follows
-      // too, so leaving focus mode later lands the camera on the node the user was in.
-      useFocusNode.getState().focus(move.id)
-      setNodes((ns) => ns.map((n) => ({ ...n, selected: n.id === move.id })))
-      useTerminalFocus.getState().request(move.id)
-      useAgentStatus.getState().setActive(move.id, true)
-      useAgentStatus.getState().clearUnread(move.id)
+      swapFocusedNode(move.id)
       return true
     },
-    [viewCenter, setNodes]
+    [viewCenter, swapFocusedNode]
   )
 
   /**
@@ -20212,9 +20225,11 @@ export function Canvas() {
           {/* Peer cursors live INSIDE <ReactFlow>: PresenceLayer uses ViewportPortal +
               useReactFlow, which throw outside the provider — and cursors are flow coordinates. */}
           <PresenceLayer />
-          <MinimapDock>
-            <StatusAwareMiniMap onNodeDoubleClick={goToNode} onPanTo={panToPoint} />
-          </MinimapDock>
+          {!focusedId && (
+            <MinimapDock>
+              <StatusAwareMiniMap onGoToNode={goToNode} onPanTo={panToPoint} />
+            </MinimapDock>
+          )}
         </ReactFlow>
         </OwningProjectContext.Provider>
         </SessionProvider>
@@ -20990,6 +21005,13 @@ export function Canvas() {
           <button className="focus-exit" title="Exit focus (⌘⇧F)" onClick={toggleFocusMode}>
             Exit focus
           </button>
+        )}
+        {focusedId && (
+          <FocusMinimap nodeId={focusedId}>
+            <MinimapDock>
+              <StatusAwareMiniMap onGoToNode={swapToMinimapNode} focusNodeId={focusedId} />
+            </MinimapDock>
+          </FocusMinimap>
         )}
       </div>
     </div>
