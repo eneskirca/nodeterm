@@ -179,7 +179,9 @@ describe('breadcrumb wiring the CLAUDE.md bullet calls load-bearing', () => {
     )
     expect(frame.length).toBeGreaterThan(0)
     expect(frame).not.toContain('fitView(')
-    expect(frame).toContain('setViewport(viewport, { duration: 300 })')
+    // `flyToNodeFocus` computes the viewport (lib/nodeFocus) and applies it with an animated
+    // `setViewport` through the camera flight (lib/cameraFlight).
+    expect(frame).toContain('flyToNodeFocus(cameraFlight, node, rect, box,')
   })
 
   it('the resume card slot is spent only on a card that can render, and only when opted in', () => {
@@ -630,5 +632,49 @@ describe('the last-session offer joins the one-confirmation-at-a-time guard (iss
       CANVAS_SRC.indexOf('// Right-click on a sidebar project header')
     )
     expect(body).toContain('if (id === store.activeProjectId) commitActiveToStore()')
+  })
+})
+
+describe('camera travel never keeps a mid-flight zoom (issue #1401)', () => {
+  // The behaviour is `cameraFlight.test.ts`, against the real pan/zoom engine. What that file
+  // cannot see is whether Canvas still routes through it: each line below is one deletion away
+  // from the bug coming back with every test green.
+  const code = CANVAS_SRC.split('\n')
+    .filter((line) => !/^\s*(\/\/|\*|\/\*)/.test(line))
+    .join('\n')
+
+  it('frameNode and the minimap click fly through the tracked flight', () => {
+    const travel = CANVAS_SRC.slice(
+      CANVAS_SRC.indexOf('const frameNode = useCallback'),
+      CANVAS_SRC.indexOf('const goToNode = useCallback')
+    )
+    expect(travel).toContain('flyToNodeFocus(cameraFlight, node, rect, box,')
+    expect(travel).toContain('flyToPoint(cameraFlight, point, width, height)')
+    // Neither issues its own camera write: a write the flight did not make is a stranger to it.
+    expect(travel).not.toMatch(/\bsetViewport\(/)
+    expect(travel).not.toMatch(/\bsetCenter\(/)
+    expect(CANVAS_SRC).toContain('<StatusAwareMiniMap onNodeDoubleClick={goToNode} onPanTo={panToPoint} />')
+  })
+
+  it('nothing in Canvas reads the live zoom to build a destination', () => {
+    // `getZoom` is handed to the flight (its fallback at rest) and called nowhere else. A new
+    // "keep the zoom" move must ask `cameraFlight.restingZoom()`.
+    expect(code).not.toMatch(/\bgetZoom\(\)/)
+    expect(code).toContain('createCameraFlight({ getZoom, setViewport })')
+  })
+
+  it('onMove tells the flight about every camera move, before anything else', () => {
+    const onMove = CANVAS_SRC.slice(
+      CANVAS_SRC.indexOf('const onMove = useCallback('),
+      CANVAS_SRC.indexOf('// Focus a node by id (notification click)')
+    )
+    const body = onMove
+      .split('\n')
+      .filter((line) => !/^\s*\/\//.test(line))
+      .join('\n')
+    // Without the feed a flight interrupted by a wheel or a pinch would go on answering for a
+    // zoom the user has since left, and the next travel would force it back on them.
+    expect(body).toMatch(/\(_e: unknown, vp: Viewport\) => \{\s*cameraFlight\.noteMove\(\)/)
+    expect(CANVAS_SRC).toContain('onMove={onMove}')
   })
 })

@@ -159,6 +159,15 @@ describe('scoped guest — files and git', () => {
     expect(allowed(IPC.gitDiff, root, 'src/a.ts', false, false)).toBe(true)
     expect(allowed(IPC.gitSetActiveRemote, 'beta')).toBe(false)
   })
+  it('refuses the clone side channels to a guest whose project has no folder here (it can never clone)', () => {
+    const rootless: ScopedGuestDeps = { ...deps(), projectCwd: () => undefined, projectIsRemote: () => true }
+    const forRootless = (method: string) => decideScopedAccess('alpha', rootless, method, [])
+    expect(forRootless(IPC.gitCloneAbort)).toEqual({ allow: false, message: 'This shared project has no folder on the host.' })
+    expect(forRootless(IPC.gitCloneDefaultParent).allow).toBe(false)
+    // A project with a folder keeps both: its guest may clone inside it, and cancel that clone.
+    expect(allowed(IPC.gitCloneAbort)).toBe(true)
+    expect(allowed(IPC.gitCloneDefaultParent)).toBe(true)
+  })
   it('allows a worktree inside the root or in the default `<root>.worktrees` sibling only', () => {
     expect(allowed(IPC.gitWorktreeAdd, root, path.join(tmp, 'alpha.worktrees', 'feat'), 'feat', 'main', true)).toBe(true)
     expect(allowed(IPC.gitWorktreeAdd, root, path.join(tmp, 'beta', 'feat'), 'feat', 'main', true)).toBe(false)
@@ -409,6 +418,9 @@ describe('scoped guest — what it receives', () => {
     expect(filterScopedEvent(ev(IPC.workspaceExternalChange, { id: 'beta' }), s, owners)).toBe(false)
     // A hosted team's shared set: a viewer of a hosted team receives it, a Team Access guest never.
     expect(filterScopedEvent(ev(IPC.relayHostedSharedChanged, { projectIds: ['alpha', 'beta'] }), s, owners)).toBe(false)
+    // The host's tab-bar nudge is about its OTHER projects: a seat hears it, a scoped guest never
+    // (issue #1507) — not even its timing.
+    expect(filterScopedEvent(ev(IPC.relaySeatTabsChanged), s, owners)).toBe(false)
   })
   it("a scoped guest's snapshot holds only its project's nodes", () => {
     const hooks = scopedGuestHooks('alpha', deps())

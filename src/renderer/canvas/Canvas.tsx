@@ -220,6 +220,10 @@ import {
   autosaveDelay,
   shouldFlushOnQuit,
   nextSaveDelivery,
+  canSendWorkspaceSave,
+  workspaceLoadRetryDelay,
+  workspaceLoadRetryNotice,
+  isWorkspaceLoadRetryNotice,
   type SaveDelivery
 } from '../lib/savePersistence'
 import { SaveFailureBar } from '../components/SaveFailureBar'
@@ -246,9 +250,9 @@ import {
 import { planSetProjectFolder } from '../lib/setProjectFolder'
 import { moveProjectToAppData, moveProjectToFolder, type ProjectStorageMoveDeps } from '../lib/projectStorageMove'
 import { effectiveAccountId, observationIsRemote, type ObservationOrigin } from '../lib/accountChip'
-import { reopenVariants } from '../lib/reopenVariants'
-import { modelsForAgent, type GatewayModel } from '@shared/agents/model-gateway'
+import type { GatewayModel } from '@shared/agents/model-gateway'
 import { useModelGateway } from '../state/modelGateway'
+import { confirmUnknownModel, modelCheckApplies } from '../lib/modelRefusal'
 import { viewportAtZoom } from '../lib/zoomReset'
 import { containerOrigin, snapPointInRootSpace } from '../lib/gridSnap'
 import { zoomFromPct } from '../lib/zoomPresets'
@@ -419,11 +423,13 @@ import {
 } from '../lib/projectOpen'
 import {
   absolutePosition,
+  flyToNodeFocus,
+  flyToPoint,
   isMeasured,
   nodeFitRect,
-  viewportForNodeFocus,
   type FocusableNode
 } from '../lib/nodeFocus'
+import { createCameraFlight } from '../lib/cameraFlight'
 import { NODE_MAXIMIZE_MARGIN_PX, maximizeTargetRect } from '../lib/nodeMaximize'
 import { measurePinnedInsets, type ScreenInsets } from '../lib/pinnedInsets'
 import { measureMaximizeInsets, MAXIMIZE_CHROME_SELECTOR } from '../lib/maximizeInsets'
@@ -594,6 +600,7 @@ import {
   hasPermissionMode,
   PERMISSION_MODE_LABELS,
   type AgentId,
+  type BuiltinAgentId,
   type AgentPermissionMode
 } from '@shared/agents/config'
 import { comparablePath, type OpenLinkAcceptResult, type OpenLinkChoice, type OpenLinkPrompt } from '@shared/open-link'
@@ -686,6 +693,7 @@ import { createHostedJoiner, type HostedJoiner, type HostedMountOutcome } from '
 import { createTeamTabs, reconcileTeamTabs, type TeamTabs } from '../lib/hostedTeamTabs'
 import { isOpenTab, teamTabStoreOps } from '../lib/hostedTeamTabStore'
 import { relayTabPlacer, seatMount } from '../lib/relayTabPlacer'
+import { followSeatTabs } from '../lib/seatTabFollow'
 import { HOSTED_APPROVAL_WAIT_MS, isReadOnlyRole, stripIpcPrefix, viewerBannerText } from '../lib/hostedTeam'
 import { answerHostedRequest, type HostedAnswer } from '../lib/hostedOwner'
 import { headRequest, type QueuedRequest } from '../lib/hostedPendingQueue'
@@ -751,7 +759,7 @@ import {
 } from '../lib/closedHistory'
 import { projectSwitchHint } from '../lib/projectSwitchHint'
 import { uuid } from '../lib/uuid'
-import { CANVAS_LAYOUTS_CAP, findLayoutByName, type CanvasLayout } from '@shared/canvas-layout'
+import { findLayoutByName, type CanvasLayout } from '@shared/canvas-layout'
 import { applyLayout, captureLayout } from '../lib/canvasLayout'
 import {
   deleteLayoutMessage,
@@ -886,16 +894,11 @@ import {
   isWaivableVerb,
   waiveChoices,
   waivedNotice,
-  CONTROL_REQUEST_TIMEOUT_MS,
   type ConfirmWaiveChoice
 } from '@shared/control-confirm'
 import { useControlConfirm } from '../state/controlConfirm'
 import { controlConfirmDecision, waiveControlConfirmForProject } from '../state/controlConfirmGate'
-import {
-  bulkCloseMessage,
-  parseCloseTargets,
-  CLOSE_BULK_MAX
-} from '../lib/closeTargets'
+import { bulkCloseMessage, parseCloseTargets } from '../lib/closeTargets'
 import {
   canvasSyncTarget,
   followGoverned,
@@ -907,7 +910,6 @@ import {
 import {
   applyCanvasMutation,
   applyMutationToFlow,
-  agentLaunchOverride,
   claudeLaunchCommand,
   toggleCollapsed,
   endMaximizeOnUserGeometry,
@@ -986,8 +988,7 @@ import {
   isBusyState,
   registerActiveCanvasAccountMover
 } from '../lib/accountRemoval'
-import type { CodexAccount } from '@shared/codex-account'
-import { useSystemCodexAccount } from '../state/systemCodexAccount'
+import { refreshSystemCodexFor, systemCodexDisplayFor } from '../state/systemCodexAccount'
 import { kanbanSessionsFrom, toKanbanSession } from './toKanbanSession'
 import { boardVerbReply } from '../lib/boardVerb'
 import type { TeamStation } from '../lib/teamProgress'
@@ -1320,16 +1321,24 @@ const NO_KANBAN_SESSIONS: KanbanSession[] = []
 // the entire canvas), but the minimap's working/attention/unread strokes DO need to track those
 // flips live; a fresh `nodeStrokeColor` identity per status change is what busts React Flow's
 // internal MiniMap memo so it repaints. Re-render cost is confined to this component.
-function StatusAwareMiniMap({ onNodeDoubleClick }: { onNodeDoubleClick: (node: Node) => void }) {
+function StatusAwareMiniMap({
+  onNodeDoubleClick,
+  onPanTo
+}: {
+  onNodeDoubleClick: (node: Node) => void
+  onPanTo: (position: { x: number; y: number }) => void
+}) {
   const statusById = useAgentStatus((s) => s.byId)
-  const { setCenter, getZoom } = useReactFlow()
   // React Flow's MiniMap only pans on drag (`pannable`) — a plain click is a no-op unless
   // wired up. `position` arrives already converted to flow coordinates.
+  //
+  // The pan is Canvas's (`panToPoint`), not a `setCenter` at `getZoom()` here: a double-click is
+  // this click FIRST and the node's double-click a moment later, so the "go to node" always starts
+  // while this pan is still in the air, and a zoom read off the live camera there is a mid-flight
+  // one (issue #1401; see lib/cameraFlight).
   const onMinimapClick = useCallback(
-    (_e: React.MouseEvent, position: { x: number; y: number }) => {
-      setCenter(position.x, position.y, { zoom: getZoom(), duration: 300 })
-    },
-    [setCenter, getZoom]
+    (_e: React.MouseEvent, position: { x: number; y: number }) => onPanTo(position),
+    [onPanTo]
   )
   // The MiniMap has no double-click prop; `detail === 2` is the second click of a
   // double-click. stopPropagation keeps the svg-level click handler above from
@@ -2081,12 +2090,18 @@ export function Canvas() {
     zoomIn,
     zoomOut,
     screenToFlowPosition,
-    setCenter,
     getZoom,
     getInternalNode,
     getNodes,
     getNodesBounds
   } = useReactFlow()
+  // Camera travel ("go to node", breadcrumb steps, the minimap click) flies through this, and a
+  // travel that keeps the zoom asks IT which zoom that is: mid-flight the live `getZoom()` is a
+  // pulled-out value nobody chose (issue #1401; see lib/cameraFlight). `onMove` feeds it.
+  const cameraFlight = useMemo(
+    () => createCameraFlight({ getZoom, setViewport }),
+    [getZoom, setViewport]
+  )
 
   // `--nt-zoom` on React Flow's root: the resize grab zones size themselves in screen px with it.
   const rfStore = useStoreApi()
@@ -3272,8 +3287,12 @@ export function Canvas() {
 
   // 1) Load the whole workspace once and hydrate the projects store.
   const [workspaceLoaded, setWorkspaceLoaded] = useState(false)
+  // Set the instant the boot load has hydrated the projects store (a ref, so a save path reads it
+  // synchronously). Until then every whole-workspace save is refused: see `canSendWorkspaceSave`.
+  const hydratedRef = useRef(false)
   useEffect(() => {
     let cancelled = false
+    let loadRetry: ReturnType<typeof setTimeout> | undefined
     // Pull the current license status: the main process broadcasts it on launch, but that
     // broadcast races renderer load and is dropped if it fires first — without this pull a
     // Pro user can start (and stay) gated as free until the next restart.
@@ -3301,34 +3320,56 @@ export function Canvas() {
           markMobileLaunchSeen()
         }
       })
-    api.workspace.load().then((ws) => {
-      if (cancelled) return
-      // One-time unification: fold legacy free-text node `tags` into board labels (idempotent —
-      // a project with no tagged nodes is returned unchanged). The unconditional save below then
-      // persists the conversion, so the next load is a no-op.
-      const projects = ws.projects.map(migrateProjectTags)
-      useProjects.getState().hydrate({ ...ws, projects })
-      // The free-project limit state, read only now: core records the first-launch open count on
-      // the first read it answers with the workspace index loaded, which this load has guaranteed.
-      // Never rejects (a failed read stays dormant), and nothing here waits on it.
-      void useProjectLimit.getState().hydrate()
-      // Drop status entries whose node is in no project (past a grace window) — the table is
-      // persisted and otherwise grows forever. `orphanStatusIds` refuses to judge an incomplete
-      // load (no projects, or an unreadable one), so a bad index read never costs a live node its
-      // resume id.
-      const status = useAgentStatus.getState()
-      status.removeMany(orphanStatusIds(status.byId, useProjects.getState().projects, Date.now()))
-      setWorkspaceLoaded(true)
-      // Upgrade the on-disk format (e.g. v1 -> v2 migration) right away. Reported like every
-      // other save: a `void` here used to make the very first write of the session the one write
-      // that could fail with no signal at all — including the format migration.
-      api.workspace.save(useProjects.getState().toWorkspace()).catch((err: unknown) => {
-        console.warn('[canvas] initial workspace save failed', err)
-        setSaveDelivery((prev) => nextSaveDelivery(prev, Date.now()))
+    const loadWorkspace = (attempts: number): void => {
+      api.workspace.load().then((ws) => {
+        if (cancelled) return
+        setNotice((n) => (isWorkspaceLoadRetryNotice(n?.text) ? null : n))
+        // One-time unification: fold legacy free-text node `tags` into board labels (idempotent —
+        // a project with no tagged nodes is returned unchanged). The boot save below (it runs
+        // whenever the load returned projects) then persists the conversion, so the next load is a
+        // no-op.
+        const projects = ws.projects.map(migrateProjectTags)
+        useProjects.getState().hydrate({ ...ws, projects })
+        hydratedRef.current = true
+        // An edit marked dirty before this point had nothing to save (the store was empty) and its
+        // save was refused; re-arm the debounce so the hydrated workspace is written as usual.
+        if (dirtyRef.current) setResaveTick((v) => v + 1)
+        // The free-project limit state, read only now: core records the first-launch open count on
+        // the first read it answers with the workspace index loaded, which this load has guaranteed.
+        // Never rejects (a failed read stays dormant), and nothing here waits on it.
+        void useProjectLimit.getState().hydrate()
+        // Drop status entries whose node is in no project (past a grace window) — the table is
+        // persisted and otherwise grows forever. `orphanStatusIds` refuses to judge an incomplete
+        // load (no projects, or an unreadable one), so a bad index read never costs a live node its
+        // resume id.
+        const status = useAgentStatus.getState()
+        status.removeMany(orphanStatusIds(status.byId, useProjects.getState().projects, Date.now()))
+        setWorkspaceLoaded(true)
+        // Upgrade the on-disk format (e.g. v1 -> v2 migration) right away. Reported like every
+        // other save: a `void` here used to make the very first write of the session the one write
+        // that could fail with no signal at all — including the format migration.
+        // Nothing loaded means nothing to migrate, and the boot save would only write "no projects"
+        // back. That write is what erased every project ref on a long-running Server Edition: its
+        // store had read the index long ago, so `saveNow`'s never-read guard no longer applied.
+        // A genuinely fresh install has nothing to save either; its first real edit saves.
+        if (!ws.projects.length) return
+        api.workspace.save(useProjects.getState().toWorkspace()).catch((err: unknown) => {
+          console.warn('[canvas] initial workspace save failed', err)
+          setSaveDelivery((prev) => nextSaveDelivery(prev, Date.now()))
+        })
+      }, (err: unknown) => {
+        // A rejected load used to leave the tab on the welcome screen for good, with an empty store
+        // whose first save would erase the index. Say so and ask again; nothing is saved meanwhile.
+        if (cancelled) return
+        console.warn('[canvas] workspace load failed; retrying', err)
+        setNotice({ kind: 'error', text: workspaceLoadRetryNotice(err), sticky: true })
+        loadRetry = setTimeout(() => loadWorkspace(attempts + 1), workspaceLoadRetryDelay(attempts + 1))
       })
-    })
+    }
+    loadWorkspace(0)
     return () => {
       cancelled = true
+      if (loadRetry) clearTimeout(loadRetry)
     }
   }, [])
 
@@ -3761,6 +3802,10 @@ export function Canvas() {
     // takes seconds — and clearing `dirty` unconditionally afterwards marked edits made DURING the
     // await as saved, which let the watcher's not-dirty branch clobber them (field bug 2026-08-10).
     const gen = dirtyGenRef.current
+    // Nothing loaded yet means nothing to save: the store is empty, and this whole-workspace save
+    // would ask the core to drop every project. Not a failure — no strip, no backoff; the boot
+    // load re-arms the debounce when it lands.
+    if (!canSendWorkspaceSave(hydratedRef.current)) return false
     try {
       await api.workspace.save(useProjects.getState().toWorkspace())
     } catch (err) {
@@ -3823,6 +3868,7 @@ export function Canvas() {
       // `markDirty` above already owes the SSH mirror to the next ordinary save. Awaiting the
       // mirror here held every new agent on an SSH project on QUEUED for its round trips.
       save: async () => {
+        if (!canSendWorkspaceSave(hydratedRef.current)) throw new Error('the workspace has not loaded yet')
         await api.workspace.save(useProjects.getState().toWorkspace(), { localOnly: true })
       }
     })
@@ -5640,6 +5686,19 @@ export function Canvas() {
             } catch {
               off() // the session is already gone: nothing to follow
             }
+          }
+          // A seat follows its host's tab bar the same way (issue #1507): the host nudges when it
+          // opens or closes a project, and the seat's tabs change to what a fresh connect would
+          // open. Held by the session like the hosted subscription above (lib/seatTabFollow.ts);
+          // an older host never nudges, and the tabs then stay as this mount left them.
+          if (!hosted && api) {
+            followSeatTabs(teamTabs, {
+              projectId: tab.projectId,
+              sessionId: tab.sessionId,
+              label,
+              api,
+              notice: (text) => setNotice({ kind: 'info', text })
+            })
           }
           return hosted ? { projectId: tab.projectId, projectIds: tab.projectIds } : null
         })
@@ -9898,12 +9957,21 @@ export function Canvas() {
       if (!rect || !wrap) return
       const box = wrap.getBoundingClientRect()
       // `focusZoomToNode` off: keep the zoom the user settled on and only pan — the node still
-      // lands in the middle, only the rescale is dropped.
-      const keepZoom = useSettings.getState().settings.focusZoomToNode ? undefined : getZoom()
-      const viewport = viewportForNodeFocus(node, rect, box, keepZoom)
-      if (viewport) void setViewport(viewport, { duration: 300 })
+      // lands in the middle, only the rescale is dropped. WHICH zoom that is, is the flight's to
+      // say (`cameraFlight.restingZoom()` inside `flyToNodeFocus`), never `getZoom()`: a second
+      // travel started while the first is still in the air would keep its mid-flight zoom-out.
+      flyToNodeFocus(cameraFlight, node, rect, box, useSettings.getState().settings.focusZoomToNode)
     },
-    [setViewport, getInternalNode, getZoom]
+    [cameraFlight, getInternalNode]
+  )
+
+  /** The minimap click: pan to a point, zoom kept. Same flight, same rule as `frameNode`. */
+  const panToPoint = useCallback(
+    (point: { x: number; y: number }) => {
+      const { width, height } = rfStore.getState()
+      flyToPoint(cameraFlight, point, width, height)
+    },
+    [cameraFlight, rfStore]
   )
 
   const goToNode = useCallback(
@@ -11286,11 +11354,10 @@ export function Canvas() {
         .settings.codexAccounts.filter(
           (a) => !a.pending && (codexHostKey ? a.host === codexHostKey : !a.host)
         )
-      const codexSystemLabel = systemAccountDisplayOn(
-        codexHostKey,
-        { email: useSystemCodexAccount.getState().email },
-        codexHostKey ? useSystemCodexAccount.getState().remoteEmails[codexHostKey] : undefined
-      )
+      // This menu is already built when the answer lands, so a login that changed while the window
+      // kept focus shows in the next one.
+      if (codexAccountsHere.length > 0) refreshSystemCodexFor(codexHostKey, connectedProjectIdForHost)
+      const codexSystemLabel = systemCodexDisplayFor(codexHostKey)
       const itemForBuiltin = (aid: (typeof BUILTIN_AGENT_IDS)[number]): MenuItem => {
         // Claude gets an account picker submenu when ≥1 account exists. The System row is an
         // EXPLICIT pick (`null`), never "no pick": before that distinction, clicking the row
@@ -11827,6 +11894,9 @@ export function Canvas() {
   const gestureSettleRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const onMove = useCallback(
     (_e: unknown, vp: Viewport) => {
+      // FIRST, and for every move: this is how a camera flight learns that something else (a
+      // wheel, a pinch, another command) took the camera, and stops answering for its zoom.
+      cameraFlight.noteMove()
       viewportRef.current = vp
       markDirty()
       // SYNCHRONOUS, and deliberately OUTSIDE the coalescing rAF below. React Flow applies the
@@ -11865,7 +11935,7 @@ export function Canvas() {
         })
       }
     },
-    [markDirty]
+    [markDirty, cameraFlight]
   )
 
   // Focus a node by id (notification click): select + center it; if it lives in another
@@ -13366,6 +13436,72 @@ export function Canvas() {
       if (!prWaitPre.ok) {
         reply({ ok: false, error: prWaitPre.error })
         return
+      }
+      // `--model` (issue #519): refused at open time ONLY on a confident negative — the model
+      // gateway's catalogue is a finished read of the current settings, the agent launches through
+      // that gateway, and the id is not on it (lib/modelRefusal.ts lists every pass-through). Asked
+      // HERE, once, for the project the node opens in, before any path reads the store (the
+      // project launch-info lookup may cost a round trip). Dry runs get the same answer.
+      const modelRefusalFor = async (
+        agentId: string,
+        model: string | undefined,
+        project: Project | undefined
+      ): Promise<string | null> => {
+        const st = useSettings.getState().settings
+        const gw = useModelGateway.getState()
+        const input = {
+          agentId,
+          model,
+          catalogue: { models: gw.models, status: gw.status, forKey: gw.forKey },
+          gateway: st.modelGateway,
+          launchMode: st.agentLaunchMode,
+          relay: !!project?.remote,
+          ssh: !!project?.ssh,
+          launchOverride: st.agentLaunchCommands?.[agentId as BuiltinAgentId]
+        }
+        if (!project || !modelCheckApplies(input)) return null
+        if (!projectLaunchInfoNow(project.id)) await ensureProjectLaunchInfo(project.id)
+        return confirmUnknownModel({ ...input, projectInfo: projectLaunchInfoNow(project.id) }, () =>
+          gw.reread(st.modelGateway)
+        )
+      }
+      if (issueOpen && openScopePre?.ok) {
+        const modelErr = await modelRefusalFor(
+          verb === 'open-agent' ? (args.agent ?? '') : 'claude',
+          args.model,
+          openProjectPre
+        )
+        if (modelErr) {
+          reply({ ok: false, error: `${verb}: ${modelErr}` })
+          return
+        }
+      }
+      // spawn-team's per-role `model`, HERE for the same reason: its body reads the live canvas and
+      // the active project after this, and an await in there could land the team in another tab. A
+      // team the parser refuses is left to the verb body, which says why. The first refused role
+      // refuses the whole team.
+      if (verb === 'spawn-team') {
+        const scope = issueFlagScope({
+          targetId: undefined,
+          sourceNodeId,
+          liveNodes: nodesRef.current,
+          projects: useProjects.getState().projects,
+          activeProjectId: useProjects.getState().activeProjectId
+        })
+        const teamProject = scope.ok ? useProjects.getState().getProject(scope.projectId) : undefined
+        const known = new Set<string>([
+          ...BUILTIN_AGENT_IDS,
+          ...useSettings.getState().settings.customAgents.map((c) => c.id)
+        ])
+        const spec = parseTeamSpec(args.team ?? '', known)
+        for (const [ri, r] of (spec.ok ? spec.roles : []).entries()) {
+          const modelErr = await modelRefusalFor(r.agent, r.model, teamProject)
+          if (modelErr) {
+            const role = r.title ? `"${r.title}"` : `#${ri + 1}`
+            reply({ ok: false, error: `spawn-team: role ${role}: ${modelErr}` })
+            return
+          }
+        }
       }
       const prHoldPre = prWaitPre.hold
       // What the replies add: the wait, and any `:merged` wait that was already met when armed.
@@ -17921,9 +18057,11 @@ export function Canvas() {
         useAgentNodes.getState().clearForParent(n.id) // ephemeral fan-out of a session that just ended
       }
     })
-    // SSH project / host attachments: `transport.destroy` reaches a remote session only through a
-    // LIVE local client, which an unmounted node has not — kill by name over the still-alive
-    // masters, same as deleteProject (idempotent; a dead master is a best-effort miss).
+    // SSH project / host attachments: kill by name over the still-alive masters, same as
+    // deleteProject. Idempotent beside `transport.destroy` above (which reaches the host for an SSH
+    // project's own nodes, but knows nothing of a host attachment). A master that is down is not a
+    // miss: main records the kill and pays it on that host's next connect, and because these nodes
+    // STAY, their next spawn settles it first so it can never land on a reopened session (#1420).
     const terminalIds = project.nodes
       .filter((n) => (n.kind ?? 'terminal') === 'terminal')
       .map((n) => n.id)
@@ -20046,7 +20184,7 @@ export function Canvas() {
               useReactFlow, which throw outside the provider — and cursors are flow coordinates. */}
           <PresenceLayer />
           <MinimapDock>
-            <StatusAwareMiniMap onNodeDoubleClick={goToNode} />
+            <StatusAwareMiniMap onNodeDoubleClick={goToNode} onPanTo={panToPoint} />
           </MinimapDock>
         </ReactFlow>
         </OwningProjectContext.Provider>

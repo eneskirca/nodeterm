@@ -16,14 +16,18 @@ export interface HoverGuardProps {
   /** A primary press landed on the guard (it may still become a drag). */
   onPress: () => void
   /** The press was released within `GUARD_CLICK_SLOP` of where it started: a click. */
-  onClick: () => void
+  onClick: (e: ReactPointerEvent<HTMLDivElement>) => void
   /** The press was released after the node moved (or its start was never seen): a drag. */
   onDragEnd: () => void
+  /** A right press landed on the guard. Without a handler it stays the node's own context menu. */
+  onSecondaryPress?: () => void
+  title?: string
 }
 
 /**
- * The transparent overlay over a terminal body that makes a quick drag move the node and a wheel
- * pan the canvas until the terminal takes the keyboard (see TerminalNode's hover dwell / #757).
+ * The transparent overlay over a node body that makes a quick drag move the node and a wheel pan
+ * the canvas until the body is entered: a terminal's (`TerminalNode`, #757) or any other content's
+ * (`useContentGuard`, #1390). The timing is `useHoverDwell` for both.
  *
  * **It listens to POINTER events, and that is the whole point of this component.** The guard sits
  * inside a React Flow node wrapper carrying a d3-drag instance: a terminal node has no `dragHandle`
@@ -42,9 +46,16 @@ export interface HoverGuardProps {
  * keyboard (with mouse events it did, because React Flow's filter lets a right press through
  * untouched — the one click that ever reached the old handlers).
  */
-export function HoverGuard({ onPress, onClick, onDragEnd }: HoverGuardProps) {
+export function HoverGuard({
+  onPress,
+  onClick,
+  onDragEnd,
+  onSecondaryPress,
+  title = 'Click to type · drag to move · scroll to pan'
+}: HoverGuardProps) {
   const downAt = useRef<{ x: number; y: number } | null>(null)
   const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button === 2) onSecondaryPress?.()
     if (e.button !== 0) return
     downAt.current = { x: e.clientX, y: e.clientY }
     onPress()
@@ -54,7 +65,7 @@ export function HoverGuard({ onPress, onClick, onDragEnd }: HoverGuardProps) {
     const from = downAt.current
     downAt.current = null
     const moved = from ? Math.hypot(e.clientX - from.x, e.clientY - from.y) : Infinity
-    if (from && moved <= GUARD_CLICK_SLOP) onClick()
+    if (from && moved <= GUARD_CLICK_SLOP) onClick(e)
     else onDragEnd()
   }
   return (
@@ -62,7 +73,7 @@ export function HoverGuard({ onPress, onClick, onDragEnd }: HoverGuardProps) {
       className="term-hover-guard"
       onPointerDown={onPointerDown}
       onPointerUp={onPointerUp}
-      title="Click to type · drag to move · scroll to pan"
+      title={title}
     />
   )
 }

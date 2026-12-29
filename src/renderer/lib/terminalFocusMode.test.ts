@@ -246,22 +246,24 @@ describe('terminal focus mode (#757)', () => {
     it('TerminalNode reads the setting live and routes hover, leave and focus loss through it', () => {
       const src = read('src/renderer/nodes/TerminalNode.tsx')
       expect(src).toContain('useSettings((s) => s.settings.terminalFocusFollowsPointer)')
-      expect(src).toContain('hoverTakesKeyboard(focusFollowsPointer)')
-      expect(src).toContain('pointerLeaveRearmsGuard(focusFollowsPointer)')
+      // When the guard goes up and down is the shared hook's (its behaviour: useContentGuard.test.tsx).
+      expect(src).toMatch(/useHoverDwell\(\(\) =>\s*takeKeyboardByDwell\(\)\s*\)/)
       // Sloppy focus: DOM focus owns the keyboard in BOTH modes, so the hook always runs and only
       // the guard is mode-dependent.
       expect(src).toContain('useClickToFocus({')
       expect(src).toContain('if (focusDrivesGuard(focusFollowsPointer)) setArmed(armed)')
       expect(src).toContain('dwellBlursForeignTerminal({')
       // The pointer leaving never takes the keyboard away: no blur, no release, in either mode.
-      const leave = src.slice(src.indexOf('const onBodyLeave = () => {'), src.indexOf('useClickToFocus({'))
+      const dwellHook = read('src/renderer/nodes/useHoverDwell.ts')
+      const leave = dwellHook.slice(dwellHook.indexOf('onBodyLeave: (): void => {'), dwellHook.indexOf('}, [])'))
+      expect(leave).toContain('pointerLeaveRearmsGuard(')
       expect(leave).not.toContain('blur()')
       expect(leave).not.toContain('setActive(id, false)')
       expect(leave).not.toContain('releaseFocus(')
       // A dwell already running when the setting is switched off must not still take the keyboard:
       // the timer re-reads the LIVE setting, and switching off cancels a pending dwell.
-      expect(src).toContain('if (!hoverTakesKeyboard(focusFollowsPointerRef.current)) return')
-      expect(src).toMatch(/if \(focusFollowsPointer\) return\s*\n\s*if \(dwellRef\.current\) clearTimeout\(dwellRef\.current\)/)
+      expect(dwellHook).toContain('if (!hoverTakesKeyboard(live.current.followsPointer)) return')
+      expect(dwellHook).toContain('if (!followsPointer) actions.cancelDwell()')
       // Focus mode keeps the keyboard across its reparent in BOTH modes, and tells the hook.
       expect(src.match(/reparentKeepingFocus\(/g)?.length).toBe(2)
       expect(src).toContain('reparenting: () => reparentingRef.current')
