@@ -154,7 +154,8 @@ const tunables = (enabled: boolean): NotchHudTunables => ({
   align: 'center',
   offsetY: 0,
   hoverExpand: true,
-  percentMode: 'used'
+  percentMode: 'used',
+  reduceMotion: 'system'
 })
 
 describe('Notch HUD and the Dock (issue #1470)', () => {
