@@ -190,4 +190,69 @@ describe('ClosedHistorySection', () => {
     expect(host.textContent).toContain('Recently closed')
     expect(host.textContent).not.toContain('my shell')
   })
+
+  describe('grouped by project', () => {
+    const grouped = { ...baseProps, mode: 'project' as const, onModeChange: noop }
+
+    it('puts a closed session under its project header, newest project first', async () => {
+      await render(<ClosedHistorySection {...grouped} projects={projects} />)
+      const heads = Array.from(host.querySelectorAll('.sessions-sidebar__history-ghead'))
+      expect(heads.map((h) => h.textContent)).toEqual([
+        expect.stringContaining('open-proj'),
+        expect.stringContaining('closed-proj')
+      ])
+      const group = heads[0].parentElement!
+      expect(group.querySelector('.sessions-sidebar__history-item--nested')?.textContent).toContain('my shell')
+    })
+
+    it('offers Reopen on a closed tab only, from its header', async () => {
+      const onReopenProject = vi.fn()
+      await render(<ClosedHistorySection {...grouped} projects={projects} onReopenProject={onReopenProject} />)
+      const head = Array.from(host.querySelectorAll('.sessions-sidebar__history-ghead'))
+        .find((h) => h.textContent?.includes('closed-proj'))!
+      expect(host.querySelectorAll('.sessions-sidebar__history-reopen')).toHaveLength(1)
+      await act(async () => (head.querySelector('.sessions-sidebar__history-reopen') as HTMLElement).click())
+      expect(onReopenProject).toHaveBeenCalledWith('p1')
+    })
+
+    it('hides a collapsed group\'s sessions, and toggles through onToggleGroup', async () => {
+      const onToggleGroup = vi.fn()
+      await render(
+        <ClosedHistorySection {...grouped} projects={projects} isGroupCollapsed={(id) => id === 'p2'} onToggleGroup={onToggleGroup} />
+      )
+      expect(host.textContent).not.toContain('my shell')
+      const head = Array.from(host.querySelectorAll('.sessions-sidebar__history-ghead'))
+        .find((h) => h.textContent?.includes('open-proj')) as HTMLElement
+      await act(async () => head.click())
+      expect(onToggleGroup).toHaveBeenCalledWith('p2', true)
+    })
+
+    it('a query finds a session by its project name and opens collapsed groups', async () => {
+      await render(
+        <ClosedHistorySection {...grouped} projects={projects} query="open-pr" isGroupCollapsed={() => true} />
+      )
+      expect(host.textContent).toContain('my shell')
+      expect(host.textContent).not.toContain('closed-proj')
+    })
+
+    it('switches mode without toggling the section', async () => {
+      const onModeChange = vi.fn()
+      const onToggleCollapse = vi.fn()
+      await render(
+        <ClosedHistorySection {...grouped} projects={projects} onModeChange={onModeChange} onToggleCollapse={onToggleCollapse} />
+      )
+      const byTime = Array.from(host.querySelectorAll('.sessions-sidebar__history-mode'))
+        .find((b) => b.textContent === 'By time') as HTMLElement
+      await act(async () => byTime.click())
+      expect(onModeChange).toHaveBeenCalledWith('time')
+      expect(onToggleCollapse).not.toHaveBeenCalled()
+    })
+  })
+
+  it('flat mode names each session\'s project and says when nothing matches', async () => {
+    await render(<ClosedHistorySection {...baseProps} projects={projects} />)
+    expect(host.querySelector('.sessions-sidebar__history-project')?.textContent).toBe('open-proj')
+    await render(<ClosedHistorySection {...baseProps} projects={projects} query="zzz" />)
+    expect(host.textContent).toContain('Nothing closed matches')
+  })
 })

@@ -406,3 +406,70 @@ describe('describeCheckFailure', () => {
     expect(describeCheckFailure('HttpError: 500 latest.yml')).toMatch(/^update check failed/)
   })
 })
+
+describe('Settings → "Download and install updates automatically" off (issue #898)', () => {
+  it('Windows / AppImage with the setting off: nothing is installed on quit either', () => {
+    setPlatform('win32')
+    packageWith(undefined)
+    initUpdater({ autoInstallUpdates: false })
+    expect(autoUpdater.autoDownload).toBe(false)
+    expect(autoUpdater.autoInstallOnAppQuit).toBe(false)
+  })
+
+  it('macOS release with the setting off: checks, but does not download', () => {
+    setPlatform('darwin')
+    packageWith(undefined)
+    initUpdater({ autoInstallUpdates: false })
+    expect(autoUpdater.autoDownload).toBe(false)
+    // Stays on: on macOS it is the Squirrel.Mac hand-off of a FINISHED download (updater.ts
+    // applyPolicy), and with the setting off none is started.
+    expect(autoUpdater.autoInstallOnAppQuit).toBe(true)
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1) // it still looks
+    updaterEvents['update-available']?.({ version: '9.9.9' })
+    expect(sent.at(-1)).toEqual({
+      channel: IPC.appUpdateAvailable,
+      payload: { version: '9.9.9', notes: '', manual: true } // the Download card
+    })
+  })
+
+  it('switching it off at runtime stops the download of the next update', () => {
+    setPlatform('darwin')
+    packageWith(undefined)
+    const u = initUpdater({ autoInstallUpdates: true })
+    u.setAutoInstallUpdates(false)
+    expect(autoUpdater.autoDownload).toBe(false)
+    updaterEvents['update-available']?.({ version: '9.9.9' })
+    expect(sent.at(-1)?.payload).toEqual({ version: '9.9.9', notes: '', manual: true })
+  })
+
+  it('switching it back on resumes self-install and checks again, so a found update downloads', () => {
+    setPlatform('darwin')
+    packageWith(undefined)
+    const u = initUpdater({ autoInstallUpdates: false })
+    autoUpdater.checkForUpdates.mockClear()
+    u.setAutoInstallUpdates(true)
+    expect(autoUpdater.autoDownload).toBe(true)
+    expect(autoUpdater.autoInstallOnAppQuit).toBe(true)
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1)
+    u.setAutoInstallUpdates(true) // no change → no extra check
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1)
+  })
+
+  it('cannot make a Linux .deb self-install', () => {
+    setPlatform('linux')
+    packageWith(undefined)
+    const u = initUpdater({ autoInstallUpdates: false })
+    u.setAutoInstallUpdates(true)
+    expect(autoUpdater.autoDownload).toBe(false)
+    expect(autoUpdater.autoInstallOnAppQuit).toBe(false)
+  })
+
+  it('does nothing on a build without a channel', () => {
+    setPlatform('win32')
+    packageWith('disabled')
+    const u = initUpdater({ autoInstallUpdates: true })
+    u.setAutoInstallUpdates(false)
+    u.setAutoInstallUpdates(true)
+    expect(autoUpdater.checkForUpdates).not.toHaveBeenCalled()
+  })
+})

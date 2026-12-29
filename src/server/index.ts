@@ -863,9 +863,10 @@ export async function startServer(
   // pressure (10%-of-RAM watermark) or past a count cap, on BOTH the local socket and the
   // legacy SSH-remote socket (`nodeterm-rmt`, where pre-unification builds' SSH projects left
   // sessions — today an SSH project spawns on `node-terminal` too) — a host that served SSH
-  // projects accumulates sessions there, and this standing process is the natural owner of reaping
-  // them (field report: 95 sessions /
-  // 34 GB idle claude). Attached sessions are never touched; a reaped node cold-restores on next
+  // projects accumulates sessions there, and this standing process is the one that can reap
+  // them when the host is short of memory (field report: 95 sessions / 34 GB idle claude). The count
+  // cap covers only THIS instance's sessions: a desktop attached over SSH shares the socket.
+  // Attached sessions are never touched; a reaped node cold-restores on next
   // open. Kill switch + tuning via NODETERM_SESSION_* env (core/session-budget.ts).
   // `shadowed` subtracts our own control-mode shadows from tmux's attached flag: a shadow is a real
   // tmux client but NOT a watcher, so a shadowed session must stay exactly as cullable as an idle
@@ -1084,7 +1085,10 @@ export async function startServer(
                 paneCommand: (k) => ptyManager.paneCommand(k),
                 writeHeadless: (k, d) => ptyManager.writeHeadless(k, d),
                 onOutput: (k, cb) => ptyManager.onOutput(k, cb),
-                releaseHeadless: (k) => ptyManager.releaseHeadless(k)
+                releaseHeadless: (k) => ptyManager.releaseHeadless(k),
+                // This launch RELEASES its client, so its Enter must be the tmux server's (#1498):
+                // without this the launcher falls back to a client-written Enter and a 1 s wait.
+                sendPaneKeys: (k, d) => ptyManager.sendPaneKeys(k, d)
               },
               { ptyOptions: localNodePtyOptions(project, node, { cols: HEADLESS_COLS, rows: HEADLESS_ROWS }), command, release: true, requirePersistent: true }
             )

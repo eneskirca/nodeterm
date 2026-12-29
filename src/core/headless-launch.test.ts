@@ -72,6 +72,14 @@ describe('launchHeadless (#925)', () => {
     expect(structural).toBe(true)
   })
 
+  // `sendPaneKeys` is optional in the deps, so the check above still holds for a manager that lost
+  // it (a rename, a changed signature), and the desktop, which passes the manager itself, would go
+  // back to the client-written Enter without a single red test (#1498).
+  it('a PtyManager brings the server-typed Enter (checked by npm run typecheck)', () => {
+    const serverEnter: PtyManager extends Required<Pick<HeadlessLaunchDeps, 'sendPaneKeys'>> ? true : false = true
+    expect(serverEnter).toBe(true)
+  })
+
   it('refuses before spawning when no persistent backend exists', async () => {
     const { deps } = harness()
     ;(deps.persistentSpawnAvailable as ReturnType<typeof vi.fn>).mockReturnValue(false)
@@ -453,6 +461,22 @@ describe('the client is released only after the Enter has gone through', () => {
     expect(await p).toMatchObject({ outcome: 'delivered' })
   })
 
+  it('each attempt is verified on its own echo: two half echoes never earn the server Enter', async () => {
+    const { deps, writes, emit } = harness({ paneKeys: { ok: true }, echoFrom: 99, enterEcho: false })
+    const p = launchHeadless(deps, req())
+    await vi.advanceTimersByTimeAsync(SETTLE_CAP_MS)
+    // Attempt 1 echoes the head of the line only, attempt 2 the tail only, attempt 3 nothing: no
+    // single attempt showed both ends, so the delivery fails open and the line is NOT verified.
+    emit(CMD.slice(0, 30))
+    await vi.advanceTimersByTimeAsync(VERIFY_TIMEOUT_MS)
+    emit(CMD.slice(-30))
+    await vi.advanceTimersByTimeAsync((DELIVERY_ATTEMPTS - 1) * VERIFY_TIMEOUT_MS)
+    expect(writes).toEqual([CMD, KILL_LINE, CMD, KILL_LINE, CMD, '\r'])
+    expect(deps.sendPaneKeys).not.toHaveBeenCalled()
+    emit('\r\n')
+    expect(await p).toMatchObject({ outcome: 'delivered' })
+  })
+
   it('output from before the Enter does not count', async () => {
     const { deps, emit } = harness({ enterEcho: false, echoFrom: 99 })
     const p = launchHeadless(deps, req())
@@ -521,6 +545,30 @@ describe('the client is released only after the Enter has gone through', () => {
     expect(settled).toBe(false)
     emit('\r\n')
     expect(await p).toEqual({ outcome: 'delivered', fresh: true })
+  })
+
+  it('output while the server call is pending is from before the client fallback Enter', async () => {
+    const { deps, writes, emit } = harness({
+      paneKeys: { ok: false, reason: 'unsupported-backend' },
+      enterEcho: false
+    })
+    let answer: (r: PaneKeysResult) => void = () => undefined
+    ;(deps.sendPaneKeys as ReturnType<typeof vi.fn>).mockImplementation(
+      () => new Promise<PaneKeysResult>((r) => (answer = r))
+    )
+    const p = launchHeadless(deps, req())
+    await vi.advanceTimersByTimeAsync(SETTLE_CAP_MS)
+    expect(writes).toEqual([CMD])
+    // The line verified and its Enter is held for the server, which has not answered yet. A repaint
+    // now (a theme redrawing the line) says nothing about an Enter nobody has written.
+    emit('\x1b[2K% ')
+    answer({ ok: false, reason: 'unsupported-backend' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(writes).toEqual([CMD, '\r'])
+    expect(deps.releaseHeadless).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(ENTER_FORWARD_MAX_MS)
+    expect(await p).toEqual({ outcome: 'failed', reason: 'cancelled', fresh: true })
+    expect(deps.releaseHeadless).toHaveBeenCalledWith('n1')
   })
 
   it('a caller that keeps its client does not use the server path', async () => {
