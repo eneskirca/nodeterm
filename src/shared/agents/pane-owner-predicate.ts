@@ -43,6 +43,11 @@ export interface PaneOwner {
   /** Native Windows process birth times, paired with pids. Guards PID reuse when the
    * console root outlives a child. POSIX readers retain their existing contract. */
   processBirths?: readonly string[]
+  /**
+   * `#{session_attached}` of the pane's tmux session, counting every client — this desktop's own
+   * included. Read on the REMOTE (SSH) leg only; absent elsewhere and when the read did not parse.
+   */
+  sessionClients?: number
 }
 
 /**
