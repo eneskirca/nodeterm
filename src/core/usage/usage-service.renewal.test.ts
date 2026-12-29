@@ -217,7 +217,13 @@ describe('refresh on an expired managed login', () => {
     const read = vi.mocked(fs.readFile).getMockImplementation()!
     vi.mocked(fs.readFile).mockImplementation((file, ...rest) =>
       read(String(file).replace('meter-b', 'meter-a'), ...rest))
-    renewsTo(VALID)
+    // The renewal lands in the one file both names reach, whichever row gets to it first. Which
+    // row that is depends on real filesystem calls, and `renewsTo` writes under the name it was
+    // called with: a renewal through the second name went to a file nothing here reads.
+    renewLogin.mockImplementation(async () => {
+      login('a', VALID, 'new')
+      return 'attempted'
+    })
     const both = await Promise.all([refresh('a'), refresh('b')])
     expect(both.map((u) => u.status)).toEqual(['ok', 'ok'])
     expect(renewLogin).toHaveBeenCalledTimes(1)

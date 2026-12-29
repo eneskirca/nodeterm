@@ -2802,6 +2802,16 @@ export type SshProjectStatus = 'connecting' | 'connected' | 'disconnected' | 're
 export interface SshProjectStatusEvent {
   /** Hook-only health update; it does not imply an SSH reconnect or terminal restart. */
   hookTunnelVerified?: boolean
+  /**
+   * Hook-only, and one strike EARLIER than `hookTunnelVerified: false`: `true` when the tunnel's
+   * liveness probe fails, `false` when it answers again (by itself, through a repair, or on a fresh
+   * establish). Never shown to the user. The banner deliberately waits for a second failed probe
+   * and a repair that heals the tunnel never raises it, but the hook events posted in between are
+   * lost either way (the managed script neither queues nor retries), so anything that reads hook
+   * state as evidence of idleness (Eco) must distrust what it recorded before the window closed.
+   * Like `hookTunnelVerified`, it does not imply an SSH reconnect or terminal restart.
+   */
+  hookTunnelSuspect?: boolean
   projectId: string
   status: SshProjectStatus
   error?: string
