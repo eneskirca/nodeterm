@@ -9,6 +9,7 @@ import { useProjects } from '../state/projects'
 import { useActiveSessionPresence } from '../session/session'
 import { createDinoGame } from './dino/dino-game'
 import { shouldSpectate } from './dino/dino-authority'
+import { ContentGuardHost } from './useContentGuard'
 
 /**
  * A dino node: a small self-contained T-Rex–style runner on a canvas. No PTY.
@@ -128,7 +129,9 @@ export function DinoNode({ id, data, selected }: NodeProps<CanvasNode>) {
         </Tooltip>
       </div>
 
-      <div ref={hostRef} className="dino-node__body nodrag nowheel" tabIndex={0} />
+      <ContentGuardHost>
+        <div ref={hostRef} className="dino-node__body nodrag nowheel" tabIndex={0} />
+      </ContentGuardHost>
     </div>
     {/* Sibling of the root, not a child: under Liquid Glass the root has a backdrop-filter,
         which makes it the containing block for these absolute edges, so they were clipped and

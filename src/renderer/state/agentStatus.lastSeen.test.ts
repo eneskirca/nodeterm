@@ -170,6 +170,184 @@ describe('the first event after a restart (SessionStart of a cold-restore resume
   })
 })
 
+describe('the last KNOWN state is kept for the sidebar only (issue #1523)', () => {
+  // `lastSeen.state` keeps its upstream meaning (the state the LAST event asserted — a stateless
+  // event clears it), because bulk pause reads it. The remembered value rides `lastSeen.known`,
+  // which only the sidebar reads.
+  it('the first event after a restart keeps known, clears state; only the clock moves', async () => {
+    const now = Date.now()
+    const { useAgentStatus } = await boot(
+      seeded({ r: { agentId: 'claude' } }, { r: { at: now - 5 * HOUR, state: 'done' } })
+    )
+    useAgentStatus.getState().setState('r', undefined, 'claude') // SessionStart
+    const st = useAgentStatus.getState().byId.r
+    expect(st.lastSeen?.known).toBe('done')
+    expect(st.lastSeen?.state).toBeUndefined()
+    expect(st.lastSeen?.restored).toBeUndefined()
+    expect(Date.now() - st.lastSeen!.at).toBeLessThan(5000)
+    // Still not live: no state, no idle clock.
+    expect(st.state).toBeUndefined()
+    expect(st.lastEventAt).toBeUndefined()
+  })
+
+  it('bulk pause is unchanged versus upstream: a SessionStart after a restart makes the node NOT pausable', async () => {
+    const { idleForPause } = await import('../lib/bulkPause')
+    const now = Date.now()
+    const { useAgentStatus } = await boot(
+      seeded({ r: { agentId: 'claude', sessionId: 's' } }, { r: { at: now - 5 * HOUR, state: 'done' } })
+    )
+    expect(idleForPause(useAgentStatus.getState().byId.r)).toBe(true) // restored done, no event yet
+    useAgentStatus.getState().setState('r', undefined, 'claude')
+    expect(idleForPause(useAgentStatus.getState().byId.r)).toBe(false) // the start erased it, as upstream
+  })
+
+  it('a later same-state stateless event (in place) keeps known too', async () => {
+    vi.useFakeTimers()
+    const now = Date.now()
+    const { useAgentStatus } = await boot(
+      seeded({ r: { agentId: 'claude' } }, { r: { at: now - 5 * HOUR, state: 'done' } })
+    )
+    useAgentStatus.getState().setState('r', undefined, 'claude')
+    vi.advanceTimersByTime(60_000)
+    useAgentStatus.getState().setState('r', undefined, 'claude')
+    const st = useAgentStatus.getState().byId.r
+    expect(st.lastSeen?.known).toBe('done')
+    expect(st.lastSeen?.state).toBeUndefined()
+    expect(st.lastSeen?.at).toBe(Date.now())
+  })
+
+  it('a stateless event forgets a remembered question, approval or turn: the needs-you notice must not count it', async () => {
+    const { waitingBeforeRestart } = await import('../lib/nextNeedingYou')
+    const project = {
+      id: 'p',
+      name: 'P',
+      color: '#fff',
+      nodes: [{ id: 'r', kind: 'terminal' as const, title: 'r', color: '#fff', agentId: 'claude' as const }]
+    }
+    for (const state of ['waiting', 'blocked', 'working'] as const) {
+      vi.useFakeTimers()
+      const storage = memStorage()
+      const run1 = await boot(storage)
+      run1.useAgentStatus.getState().setState('r', state, 'claude')
+      run1.useAgentStatus.getState().setState('r', undefined, 'claude') // the CLI started again
+      expect(run1.useAgentStatus.getState().byId.r.lastSeen?.known).toBeUndefined()
+      vi.advanceTimersByTime(60_000)
+      const run2 = await boot(storage)
+      const lookup = lookupFromMap(run2.useAgentStatus.getState().byId)
+      expect(waitingBeforeRestart([project], null, 'p', lookup)).toBe(0)
+      const unknown = buildStatusList([project], null, 'p', lookup, '').find((g) => g.kind === 'unknown')!
+      expect(unknown.rows.map((x) => x.id)).toEqual(['r'])
+    }
+  })
+
+  it('an event that asserts a state sets both', async () => {
+    const now = Date.now()
+    const { useAgentStatus } = await boot(
+      seeded({ r: { agentId: 'claude' } }, { r: { at: now - 5 * HOUR, state: 'done' } })
+    )
+    useAgentStatus.getState().setState('r', 'working', 'claude')
+    expect(useAgentStatus.getState().byId.r.lastSeen).toMatchObject({ state: 'working', known: 'working' })
+  })
+
+  it('a SessionStart survives a reload: the row still says it was last known done, under Unknown', async () => {
+    vi.useFakeTimers()
+    const now = Date.now()
+    const storage = seeded({ r: { agentId: 'claude' } }, { r: { at: now - 5 * HOUR, state: 'done' } })
+    const run1 = await boot(storage)
+    run1.useAgentStatus.getState().setState('r', undefined, 'claude')
+    vi.advanceTimersByTime(60_000)
+    const saved = JSON.parse(storage.getItem(CLOCK_KEY)!)
+    expect(saved.r).toEqual({ at: expect.any(Number), known: 'done' })
+    const run2 = await boot(storage)
+    expect(run2.useAgentStatus.getState().byId.r.lastSeen).toMatchObject({ known: 'done', restored: true })
+    expect(run2.useAgentStatus.getState().byId.r.lastSeen?.state).toBeUndefined()
+    const project = {
+      id: 'p',
+      name: 'P',
+      color: '#fff',
+      nodes: [{ id: 'r', kind: 'terminal' as const, title: 'r', color: '#fff', agentId: 'claude' as const }]
+    }
+    const sections = buildStatusList([project], null, 'p', lookupFromMap(run2.useAgentStatus.getState().byId), '')
+    const unknown = sections.find((g) => g.kind === 'unknown')!
+    expect(unknown.rows.map((r) => r.id)).toEqual(['r'])
+    expect(unknown.rows[0].stateLabel).toBe('Last known: Done')
+  })
+
+  it('an explicit SessionEnd clears the hint persistently: after a reload the row says nothing', async () => {
+    vi.useFakeTimers()
+    const storage = memStorage()
+    const run1 = await boot(storage)
+    const s1 = run1.useAgentStatus.getState()
+    s1.setState('e', 'done', 'claude')
+    vi.advanceTimersByTime(60_000)
+    // What applyAgentEvent does for a SessionEnd: the state goes unknown, then the exit is recorded.
+    run1.useAgentStatus.getState().setState('e', undefined, 'claude')
+    run1.useAgentStatus.getState().setSessionEnded('e', true)
+    expect(run1.useAgentStatus.getState().byId.e.lastSeen?.known).toBeUndefined()
+    vi.advanceTimersByTime(60_000)
+    const run2 = await boot(storage)
+    const project = {
+      id: 'p',
+      name: 'P',
+      color: '#fff',
+      nodes: [{ id: 'e', kind: 'terminal' as const, title: 'e', color: '#fff', agentId: 'claude' as const }]
+    }
+    const rows = buildStatusList([project], null, 'p', lookupFromMap(run2.useAgentStatus.getState().byId), '')
+    const row = rows.find((g) => g.kind === 'unknown')!.rows[0]
+    expect(row.id).toBe('e')
+    expect(row.stateLabel).toBe('Unknown')
+  })
+
+  it('through the real event path: a SessionStart keeps the hint, a SessionEnd drops it', async () => {
+    vi.useFakeTimers()
+    const storage = seeded({ r: { agentId: 'claude' } }, { r: { at: Date.now() - HOUR, state: 'done' } })
+    const run = await boot(storage)
+    const { applyAgentEvent } = await import('./applyAgentEvent')
+    const send = (sessionPhase: 'start' | 'end'): void =>
+      void applyAgentEvent(run.useAgentStatus, null, { nodeId: 'r', agentId: 'claude', kind: 'session', sessionPhase }, { observationRemote: false })
+    const label = (): string | undefined =>
+      buildStatusList(
+        [
+          {
+            id: 'p',
+            name: 'P',
+            color: '#fff',
+            nodes: [{ id: 'r', kind: 'terminal' as const, title: 'r', color: '#fff', agentId: 'claude' as const }]
+          }
+        ],
+        null,
+        'p',
+        lookupFromMap(run.useAgentStatus.getState().byId),
+        ''
+      ).find((g) => g.kind === 'unknown')?.rows[0]?.stateLabel
+    expect(label()).toBe('Last known: Done')
+    send('start')
+    expect(label()).toBe('Last known: Done')
+    send('end')
+    expect(label()).toBe('Unknown')
+    // `/clear`: the next start has nothing left to remember.
+    send('start')
+    expect(label()).toBe('Unknown')
+  })
+
+  it('the tooltip of a clock from this run names the last-known state too', async () => {
+    const { sessionStateAgeTitle } = await import('../lib/sessionList')
+    expect(sessionStateAgeTitle('seen 1h ago', 'seen', 'done')).toBe(
+      'Last hook event 1h ago. Last known state: Done. The current state is unknown until the agent reports one.'
+    )
+  })
+
+  it('the restored tooltip names the last-known state in its own sentence, not glued to the event time', async () => {
+    const { sessionStateAgeTitle } = await import('../lib/sessionList')
+    const title = sessionStateAgeTitle('seen 1h ago', 'restored', 'done')
+    expect(title).toBe(
+      'Last hook event 1h ago, before nodeterm restarted. Last known state: Done. ' +
+        'The current state is unknown until the agent reports again.'
+    )
+    expect(title).not.toMatch(/\(Done\)/)
+  })
+})
+
 describe('hostile / corrupt persisted values', () => {
   const now = Date.UTC(2026, 8, 30)
   it('readLastSeen refuses what is not a sane past clock', async () => {
@@ -198,6 +376,13 @@ describe('hostile / corrupt persisted values', () => {
     expect(readLastSeen({ at: now - HOUR, state: 'blocked', extra: 1, restored: 'no' }, now)).toEqual({
       at: now - HOUR,
       state: 'blocked'
+    })
+    // The display-only `known` (issue #1523) is read the same way, and never fills in `state`.
+    expect(readLastSeen({ at: now - HOUR, known: 'done' }, now)).toEqual({ at: now - HOUR, known: 'done' })
+    expect(readLastSeen({ at: now - HOUR, known: '__proto__' }, now)).toEqual({ at: now - HOUR })
+    expect(readLastSeen({ at: now - HOUR, state: 'working', known: 9 }, now)).toEqual({
+      at: now - HOUR,
+      state: 'working'
     })
   })
 
@@ -323,6 +508,10 @@ describe('sidebar ordering and age label', () => {
     const groups = buildStatusList([project], null, 'p', lookupFromMap(useAgentStatus.getState().byId), '')
     const unknown = groups.find((g) => g.kind === 'unknown')!
     expect(unknown.rows.map((r) => r.id)).toEqual(['recent', 'old', 'noClock'])
+    // Last known done stays here too, in clock order, with no live state (issue #1523).
+    const old = unknown.rows[1]
+    expect(old.statusKind).toBe('unknown')
+    expect(old.statusClock).toBe('restored')
     expect(groups.flatMap((g) => g.rows).some((r) => r.id === 'ghost')).toBe(false)
     const recent = unknown.rows[0]
     expect(recent.statusClock).toBe('restored')

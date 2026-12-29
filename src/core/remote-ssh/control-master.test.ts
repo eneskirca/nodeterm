@@ -9,6 +9,7 @@ import {
   remoteTmuxPasteArgs,
   remoteTmuxEnterArgs,
   probeSaysAbsent,
+  sshSessionRefused,
   remoteCapturePaneArgs,
   remoteCaptureVisibleArgs,
   remotePaneCommandArgs,
@@ -580,6 +581,23 @@ describe('probeSaysAbsent (has-session probe discrimination)', () => {
     expect(probeSaysAbsent(new Error('plain'))).toBe(false)
     expect(probeSaysAbsent(undefined)).toBe(false)
     expect(probeSaysAbsent(null)).toBe(false)
+  })
+})
+
+describe('sshSessionRefused (the host turned the child away)', () => {
+  // Captured from a real sshd at its MaxSessions, with a fallback login that did not get in either.
+  const line = 'mux_client_request_session: session request failed: Session open refused by peer\r\n'
+  it('recognises both transports', () => {
+    expect(sshSessionRefused(255, line)).toBe(true)
+    expect(sshSessionRefused(255, 'ssh: channel open failed: the server refused more sessions (MaxSessions)\n')).toBe(true)
+  })
+  it('a child whose fallback login worked carries the remote command\'s own status', () => {
+    for (const code of [0, 1, 127]) expect(sshSessionRefused(code, line)).toBe(false)
+  })
+  it('a timeout or any other ssh failure is not a refusal', () => {
+    expect(sshSessionRefused(null, line)).toBe(false)
+    expect(sshSessionRefused(255, 'ssh: connect to host h port 22: Connection refused')).toBe(false)
+    expect(sshSessionRefused(255, undefined)).toBe(false)
   })
 })
 
