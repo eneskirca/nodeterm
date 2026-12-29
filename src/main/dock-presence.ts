@@ -1,9 +1,17 @@
 // Keeping nodeterm a REGULAR Dock app on macOS without re-registering it with the Dock.
 //
-// The Notch HUD is a `focusable:false` (non-activating) panel. If such a panel is the only window
-// ordered front, macOS can re-evaluate the app as having no regular window and drop its Dock tile
-// (the original "Dock icon disappears once the HUD opens" bug), so the app re-asserts its Dock
-// presence when the HUD is created and shown and whenever the main window is shown.
+// What took the tile away (issue #1470): the Notch HUD called
+// `setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })`, and in Electron that call runs
+// `Browser::DockHide()` — `TransformProcessType(kProcessTransformToUIElementApplication)` — unless
+// `skipTransformProcessType` is passed. The app asked macOS to remove it from the Dock, on every
+// launch with the HUD on. It was long read as macOS demoting an app whose only front window is a
+// non-activating panel; that reading was never measured, while the call path above is in
+// Electron's source (42.11.18, native_window_mac.mm). The HUD passes `skipTransformProcessType` now
+// (notch-hud.ts, pinned by notch-hud.dock.test.ts), so nothing in the app hides the Dock.
+//
+// This module is the net that remains: the app re-asserts its Dock presence when the HUD is
+// created and shown and whenever the main window is shown. Do not lean on it as a repair for a
+// hide made in the same turn — `isVisible()` cannot see one (see the last paragraph).
 //
 // That re-assert used to run unconditionally, on the claim that it was idempotent. It is not:
 // Electron's `app.dock.show()` calls `TransformProcessType(kProcessTransformToForegroundApplication)`
@@ -13,8 +21,10 @@
 // to open the app again, which reads to the user as "it opens a new instance".
 //
 // So the re-assert now acts only when the app has really lost its Dock presence.
-// `app.dock.isVisible()` answers exactly that: Electron reports it from the current
-// `NSRunningApplication` activation policy (`== Regular`).
+// `app.dock.isVisible()` answers that: Electron reports it from the current
+// `NSRunningApplication` activation policy (`== Regular`). The answer is one run-loop turn old at
+// best — AppKit keeps `NSRunningApplication` properties until the next turn of the main run loop —
+// so a hide and this check in the same tick always read "still visible".
 
 /** The slice of Electron's `app` this needs; structural so the decision tests without Electron. */
 export interface DockPresenceApp {

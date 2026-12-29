@@ -3,6 +3,11 @@ import path from 'path'
 import { describe, expect, it } from 'vitest'
 import {
   autosaveDelay,
+  canSendWorkspaceSave,
+  workspaceLoadRetryDelay,
+  workspaceLoadRetryNotice,
+  isWorkspaceLoadRetryNotice,
+  WORKSPACE_LOAD_RETRY_TEXT,
   nextSaveDelivery,
   saveFailureMessage,
   saveRetryDelay,
@@ -150,5 +155,147 @@ describe('shouldFlushOnQuit', () => {
     expect(shouldFlushOnQuit(false, false)).toBe(false)
     expect(shouldFlushOnQuit(true, true)).toBe(false)
     expect(shouldFlushOnQuit(false, true)).toBe(false)
+  })
+})
+
+describe('canSendWorkspaceSave (issue #1468 follow-up)', () => {
+  it('refuses every whole-workspace save until the boot load has hydrated the store', () => {
+    expect(canSendWorkspaceSave(false)).toBe(false)
+    expect(canSendWorkspaceSave(true)).toBe(true)
+  })
+})
+
+describe('workspaceLoadRetryDelay', () => {
+  it('backs off 1 s doubling to a 10 s cap and never gives up', () => {
+    expect([1, 2, 3, 4, 5, 6, 50].map(workspaceLoadRetryDelay)).toEqual([1000, 2000, 4000, 8000, 10_000, 10_000, 10_000])
+  })
+})
+
+describe('workspaceLoadRetryNotice', () => {
+  const EACCES = "EACCES: permission denied, open '/srv/data/workspace.json'"
+
+  it('says what is happening, that nothing is saved meanwhile, and WHY the load failed', () => {
+    const text = workspaceLoadRetryNotice(new Error(EACCES))
+    expect(text.startsWith(WORKSPACE_LOAD_RETRY_TEXT)).toBe(true)
+    expect(text).toContain('Nothing you do in this window is saved until they load')
+    // A failure that never heals (a file this user may not read) is only fixable with the reason
+    // and the path in view: "retrying…" alone reads the same on the first second and the third day.
+    expect(text).toContain(EACCES)
+  })
+
+  it('shows the core\'s reason without the wrapping either transport adds', () => {
+    const desktop = workspaceLoadRetryNotice(new Error(`Error invoking remote method 'workspace:load': Error: ${EACCES}`))
+    const server = workspaceLoadRetryNotice(new Error(`Error: ${EACCES}`))
+    expect(desktop).toBe(server)
+    expect(desktop).not.toContain('remote method')
+    expect(desktop.endsWith(`(${EACCES})`)).toBe(true)
+  })
+
+  it('a rejection that carries no reason shows none', () => {
+    for (const err of [undefined, null, '', new Error(''), {}]) {
+      expect(workspaceLoadRetryNotice(err)).not.toMatch(/[()]/)
+      expect(workspaceLoadRetryNotice(err).startsWith(WORKSPACE_LOAD_RETRY_TEXT)).toBe(true)
+    }
+    expect(workspaceLoadRetryNotice('disk is on fire')).toContain('(disk is on fire)')
+  })
+
+  it('keeps the reason to one bounded line', () => {
+    const text = workspaceLoadRetryNotice(new Error(`first line\n  second\tline ${'x'.repeat(2000)}`))
+    expect(text).not.toMatch(/[\n\t]/)
+    expect(text).toContain('(first line second line xxx')
+    expect(text.length).toBeLessThan(420)
+    expect(text.endsWith('…)')).toBe(true)
+  })
+
+  it('is recognised whatever its reason, so the load that finally answers clears it and nothing else', () => {
+    expect(isWorkspaceLoadRetryNotice(workspaceLoadRetryNotice(new Error(EACCES)))).toBe(true)
+    expect(isWorkspaceLoadRetryNotice(workspaceLoadRetryNotice(undefined))).toBe(true)
+    expect(isWorkspaceLoadRetryNotice('Saved')).toBe(false)
+    expect(isWorkspaceLoadRetryNotice(undefined)).toBe(false)
+  })
+})
+
+describe('no whole-workspace save leaves the renderer before the boot load hydrated (issue #1468)', () => {
+  // Same reason as the call-site block above: Canvas has no render harness, so its wiring is pinned
+  // by reading it. The core refuses to drop what a client never held, which is the authority; these
+  // keep the renderer from asking, and, the other way round, keep the gate from staying shut: a
+  // gate that never opens refuses every save without a strip or a log line.
+  const SRC = fs
+    .readFileSync(path.join(__dirname, '..', 'canvas', 'Canvas.tsx'), 'utf8')
+    .replace(/\r\n/g, '\n')
+  const GATE = 'canSendWorkspaceSave(hydratedRef.current)'
+  const SAVE = 'api.workspace.save('
+  /** The source between the previous save call (or the top) and each save call. */
+  const leadIns = (): string[] => {
+    const parts = SRC.split(SAVE)
+    return parts.slice(0, -1)
+  }
+
+  it('Canvas has exactly three save call sites: the boot save, writeDisk and the launch barrier', () => {
+    expect(leadIns()).toHaveLength(3)
+  })
+
+  it('every renderer save outside the boot path is gated on the hydrated ref', () => {
+    const [, writeDisk, launch] = leadIns()
+    // The gate is the last thing before the call: nothing between them can skip it.
+    expect(writeDisk.slice(-200)).toContain(`if (!${GATE}) return false\n    try {\n      await `)
+    expect(launch.slice(-160)).toContain(`if (!${GATE}) throw new Error('the workspace has not loaded yet')\n        await `)
+  })
+
+  it('the boot save runs only after the hydrate, and never when the load returned no projects', () => {
+    const [boot] = leadIns()
+    const hydrate = boot.lastIndexOf('useProjects.getState().hydrate({ ...ws, projects })')
+    const skip = boot.lastIndexOf('if (!ws.projects.length) return\n')
+    expect(hydrate).toBeGreaterThan(-1)
+    expect(skip).toBeGreaterThan(hydrate)
+    // Nothing but the comment-free tail separates the skip from the save.
+    expect(boot.slice(skip).trim()).toBe('if (!ws.projects.length) return')
+  })
+
+  it('the gate opens the moment the store is hydrated, and an edit refused before that is re-armed', () => {
+    expect(SRC).toContain(
+      'useProjects.getState().hydrate({ ...ws, projects })\n        hydratedRef.current = true\n'
+    )
+    expect(SRC).toContain('if (dirtyRef.current) setResaveTick((v) => v + 1)')
+    // Opened in exactly one place, and never closed again.
+    expect(SRC.split('hydratedRef.current = ').length - 1).toBe(1)
+  })
+
+  it('a rejected boot load says so and asks again instead of leaving an empty store behind', () => {
+    expect(SRC).toContain("setNotice({ kind: 'error', text: workspaceLoadRetryNotice(err), sticky: true })")
+    // Cleared by the load that answers, whatever reason the notice carried.
+    expect(SRC).toContain('setNotice((n) => (isWorkspaceLoadRetryNotice(n?.text) ? null : n))')
+    expect(SRC).toContain('loadRetry = setTimeout(() => loadWorkspace(attempts + 1), workspaceLoadRetryDelay(attempts + 1))')
+    expect(SRC).toContain('if (loadRetry) clearTimeout(loadRetry)')
+  })
+
+  it('only the boot asks this machine\'s core for the workspace', () => {
+    // The core records what a `workspace:load` answered as what that client now HOLDS, and its
+    // saves may drop exactly those. A second local load whose answer is not hydrated would hand
+    // the tab the right to delete projects it never rendered. The one other call in Canvas goes
+    // to a relay session's core (another machine's), where this client can never save.
+    expect(SRC.split('api.workspace.load()').length - 1).toBe(2)
+    expect(SRC).toContain('const loadWorkspace = (attempts: number): void => {\n      api.workspace.load().then((ws) => {')
+    expect(SRC).toContain('async () => (await api.workspace.load()).projects.map(sanitizeRelayProject)')
+    expect(SRC).toContain('const api = bound?.id === tab.sessionId ? bound.api : null')
+  })
+
+  it('no other renderer module sends a whole-workspace save', () => {
+    const root = path.join(__dirname, '..')
+    const offenders: string[] = []
+    const walk = (dir: string): void => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) walk(full)
+        else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) {
+          const text = fs.readFileSync(full, 'utf8')
+          // A call, not a mention in a comment: `.workspace.save(` followed by an argument.
+          const calls = text.split('\n').filter((line) => /\.workspace\.save\(/.test(line) && !/^\s*(\/\/|\*|\/\*)/.test(line))
+          if (calls.length) offenders.push(path.relative(root, full).split(path.sep).join('/'))
+        }
+      }
+    }
+    walk(root)
+    expect(offenders).toEqual(['canvas/Canvas.tsx'])
   })
 })

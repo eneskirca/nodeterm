@@ -306,6 +306,16 @@ anything else. Board-level fields survive every transform — `pullLinks` is one
   never shared (`core/relay/share-root.ts`). A UI that hides an option is convenience; the policy in
   `core/relay/` is the gate. See "Remote access" and "Hosted team relay" in `CLAUDE.md`.
 
+- **An event about the host's OTHER projects is addressed, never broadcast.** `broadcast` reaches
+  every relay peer, and the outbound filters are not a net under it: a hosted Editor's filter passes
+  every event (`filterOutboundEvent`). Send to `wholeWorkspacePeers.ids()`
+  (`core/relay/whole-workspace-peers.ts` — open, bound to no project, under no per-session policy)
+  with `sendTo`, and keep the payload empty when the peer can re-ask through a request that is
+  already scoped: the tab-bar nudge (`relay:seat:tabs-changed`) carries nothing and the seat reloads
+  the workspace. A new channel named in a relay api builder must be classified in BOTH
+  `access-policy.ts` and `scoped-guest-policy.ts`; add the builder to the guards' `BUILDERS` lists
+  or they never see it. See "Following the host's tab bar" in `docs/remote-sessions.md`.
+
 - **Branch labels describe a checkout on one core.** Share existing status reads through
   `renderer/state/gitBranches.ts`; do not cache a branch forever by project id or copy a project
   branch onto worktree nodes. Source, Sessions and worktree headers consume the same observations,
@@ -375,6 +385,12 @@ anything else. Board-level fields survive every transform — `pullLinks` is one
   flag and tty, and only the pane's foreground claude speaks for the node. Do not add a listener
   that runs before that gate, and do not "fix" a stuck node by loosening it: missing facts already
   fail open. Both shells call `wireClaudePaneOrigin` (pinned by `hook-verified-parity.test.ts`).
+  The same holds across agents (#1525): a `codex exec` started by a Claude node's claude posts to
+  `/hook/codex` under the Claude node. Non-claude scripts send the pane's `NODETERM_AGENT_ID` as
+  `nodeterm_agent_id`, and `core/agents/nested-agent-origin.ts` drops an event whose route agent and
+  node agent are both built-in and differ, unless that agent is in the foreground of the node's own
+  pane (typed by hand). Custom-agent labels, claude events and a missing label
+  are never judged by it.
 
 - **Never call the user's machine a Mac in user-visible copy.** Use `thisMachine()` /
   `thisMachineCap()` / `machineNoun()` from `src/renderer/lib/machineName.ts` — "this Mac" on
@@ -404,6 +420,10 @@ anything else. Board-level fields survive every transform — `pullLinks` is one
   one layer up: do not "fix" a routing question by moving `nowheel` outward, because a second
   consumer reads the class and no per-element opt-out can reach it. Deep version: CLAUDE.md §
   Terminal node lifecycle.
+
+- **A node body that scrolls (`nowheel`) goes inside a `ContentGuardHost`** (`nodes/useContentGuard.tsx`,
+  issue #1390), or a canvas pan stops dead at its edge. `useContentGuard.test.tsx` fails on a node
+  kind that has the one without the other.
 
 - **The node colour palette is ONE list, and it is also the control boundary.**
   `src/shared/node-colors.ts` is what every picker draws and what `nodeterm color --color C`
@@ -829,7 +849,8 @@ anything else. Board-level fields survive every transform — `pullLinks` is one
 
 - **Never write `chmod <mode> -- <file>` into a remote command.** macOS (BSD) chmod stops parsing
   options at the mode, so the `--` becomes a file operand and the command fails there while passing
-  on Linux. To test it on Linux, put a `POSIXLY_CORRECT=1` wrapper around GNU chmod first on PATH.
+  on Linux. To test it on Linux, put `installBsdChmod` (`src/main/bsd-chmod.test-stand-in.ts`)
+  first on PATH; a `POSIXLY_CORRECT=1` wrapper does nothing on Ubuntu 26.04.
 
 - **A write ack is a claim about a WRITE, never about what the remote now holds.** Do not retire
   state that records "the server still needs to be told X" just because the write returned true.
@@ -920,7 +941,31 @@ not only for reads. `catch {}` around a remote kill folded "tmux says there is n
 ANSWER) into "the ControlMaster is down" (a NON-answer, session still running). Classify the failure
 — and when the work genuinely cannot be done now, either refuse the action with a reason or write
 the debt down and settle it later (`core/pending-remote-kills.ts`). Silently dropping it is the one
-option that is never available.
+option that is never available. A debt names a tmux session, not a node, so it must not outlive a respawn of
+that name: a remote spawn pays or voids its own entry first (`claimPendingRemoteKill`), and a new
+payer goes through the same in-flight guard. Write the debt before the kill is sent, not after it
+failed (`requestRemoteKill`): a late write lands after a respawn already settled the name. Pay a debt with its age, never with a bare
+kill (`remoteTmuxKillOwedArgs`): the host ends only a session older than the request and not entered
+since, because another computer may have started or opened the same name. Name the machine a debt is owed to with
+`remoteKillHost(conn)`, never with `sshHostKey` alone: the port is part of it. And an exit code is an answer only when the process
+produced one: a child killed by a timeout has none (`sshRunExitCode`), so never default it to `1`.
+Any new one-shot ssh child that can go out once per node belongs in the shared `sshChildGate`
+(`core/remote-ssh/ssh-child-gate.ts`), with its timeout inside the gated call: a stock host refuses
+the surplus of a burst.
+
+**A full ControlMaster turns every remote command into a login, so four things are now rules**
+(CLAUDE.md → *A big SSH project at the host's session limit*; measured on an 86-terminal project
+where a new agent's launch line was typed 30 s late). (1) A periodic remote read is **background**
+work: tag it where it is issued, the way `RemoteFile.runPoll` does, so the gate serves what a person
+is waiting for first. Do not tag a user action background, and do not add a second queue. (2) Poll
+many remote files with ONE command and read only the ones that changed (`transcriptSizesCommand`);
+one exec per file per tick is what saturated the gate. (3) A save's SSH leg that has not started
+stands aside for a waiting local-only save (`WorkspaceStore.localSaveWaiting`) and is owed instead.
+If you add a network leg to the save chain, ask the same question before starting it, and never
+abandon one that is already on the wire. (4) The runner may send an exec child over a second
+control path when the master is full (`core/remote-ssh/overflow-master.ts`). Build remote commands
+with `childArgs` so they stay eligible, and do not match on the control path in a command's argv to
+decide which connection it used.
 
 **Server Edition sign-in rules are load-bearing** (security audit 2026-10; see CLAUDE.md →
 Server Edition sign-in). A login attempt reserves its rate-limit slot before its body is read and
@@ -1250,6 +1295,25 @@ app-data root, never into a folder every project shares: two folders holding one
 share node ids. And `lastWritten` is a record, not evidence that a file is on disk: a file
 can leave a folder behind the store's back (`git rm`, a checkout), so nothing may be deleted
 because the store remembers writing its replacement. The data-file sweep asks what THIS save wrote.
+
+**A renderer's save may delete only the projects that renderer held** (issue #1468). `workspace:save`
+carries the client's WHOLE workspace, so a missing id reads as "deleted" — and several browser tabs
+share one Server Edition store, so a tab that had not loaded yet, whose load failed, or that never saw
+a project another tab created would drop what it never had. The store records what each client was
+handed (`knownBySender`) and keeps every other entry (`withUnspokenProjects`); a renderer sends no save
+before its boot load hydrated (`canSendWorkspaceSave`). Three traps in the keep path: it reads on a
+SCRATCH store, never through this store's own load — a load refreshes `lastWritten`/`revs`, which
+`isSelfWrite` and the folder leg's "unchanged" skip answer from, and refreshing them hid an unprocessed
+`git pull` from the watcher — and a kept project's folder file is never written. And the index on
+disk can stop naming a project behind the store's back (deleted, unparsable, an older copy restored by
+hand), and that re-read then answers fewer projects WITHOUT failing. Those are kept from the store's own
+index; only a read that fails refuses the save (`E_SAVE_UNSPOKEN`). Never "leave out what could not be
+re-read": the partial-delete sweep then deletes its data file, the only copy of a folder-less canvas.
+Code inside the core is under the same rule. A plain `store.save()` deletes every indexed project its
+workspace omits, so a caller that edits a copy it loaded EARLIER and saves the whole copy passes
+`{ keepOmitted: true }` (canvas control's verbs, `castAndSave`): a tab may have created a project in
+between. The store's own read-modify-write steps (`adoptFolder`, the SSH refresh) need nothing, because
+they load and save inside ONE `saveChain` step.
 
 **A project with no folder is a real project — degrade explicitly, never silently.** "New project"
 creates a cwd-less canvas, so every folder-shaped feature meets one. Keep the affordance and

@@ -160,6 +160,23 @@ describe('electronPlatform + relay peers', () => {
     })
   })
 
+  it('denies a relay peer usage:refresh, which would start the Claude CLI on this machine', async () => {
+    // The refresh button's channel has core run `claude` to renew an expired managed/linked login
+    // (core/usage/claude-login-renewal.ts). A peer must be stopped before the handler.
+    const p = electronPlatform()
+    const reached: unknown[] = []
+    p.handle('usage:refresh', (accountId: unknown) => {
+      reached.push(accountId)
+      return 'must-not-run'
+    })
+    expect(await p.dispatch(PEER, { t: 'req', id: 11, method: 'usage:refresh', args: ['acct'] })).toEqual({
+      t: 'res', id: 11, ok: false,
+      error: { code: 'E_FORBIDDEN', message: 'host-control method is not available to relay peers' }
+    })
+    p.cast(PEER, 'usage:refresh', ['acct'])
+    expect(reached).toEqual([])
+  })
+
   it('clientIds = webContents ids ++ peer ids', () => {
     const p = electronPlatform()
     h.clientIds = [5]

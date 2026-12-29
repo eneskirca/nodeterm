@@ -22,7 +22,7 @@ import {
 } from '../core/agent-status-mirror'
 import type { NormalizedAgentEvent } from '../shared/agents/normalize'
 import { createHudModel, type HudModel, type HudContextUpdate } from './notch-hud-model'
-import { hudGeometry, hudPlacement, type HudGeometry } from './notch-hud-geometry'
+import { hudGeometry, hudPlacement, pickHudDisplay, type HudGeometry } from './notch-hud-geometry'
 import { ensureRegularDockPresence } from './dock-presence'
 import {
   sanitizeNotchAlign,
@@ -41,15 +41,13 @@ const PUSH_DEBOUNCE_MS = 150
 const SWEEP_MS = 60 * 1000
 
 /**
- * Keep the app a REGULAR Dock app even though the HUD is a `focusable:false` (non-activating
- * panel) overlay. On macOS `focusable:false` maps to AppKit's `setDisableKeyOrMainWindow:YES`, so
- * the HUD window can never become the app's key/main window. If such a panel is the only window
- * that is orderFront-ed on screen (e.g. it shows before the main window has finished loading, or
- * while the main window is hidden by hide-on-close), macOS re-evaluates the app as having no
- * regular window and drops its Dock tile — the "Dock icon disappears once the HUD opens" bug.
+ * Keep the app a REGULAR Dock app while the HUD overlay exists. The "Dock icon disappears once the
+ * HUD opens" bug was the HUD's own `setVisibleOnAllWorkspaces` call asking Electron to turn the
+ * app into a UI element (issue #1470; see `createWindow` and ./dock-presence.ts). That call no
+ * longer does, so this is a safety net, not the mechanism that keeps the tile.
  * It restores the Dock presence only when it is actually gone: `dock.show()` is NOT idempotent,
- * and calling it on an app already in the Dock can show the app twice (issue #1305; see
- * ./dock-presence.ts). No-op off macOS.
+ * and calling it on an app already in the Dock can show the app twice (issue #1305). No-op off
+ * macOS.
  */
 export function assertRegularDockPresence(): void {
   ensureRegularDockPresence(app, process.platform)
@@ -79,7 +77,7 @@ export interface NotchHudTunables {
   enabled: boolean
   /** Assumed physical notch width in px — the knob that makes the capsule sit flush. */
   notchWidth: number
-  /** Which side of the primary display the capsule sits on (settings.notchAlign). */
+  /** Which side of its display the capsule sits on (settings.notchAlign). */
   align: NotchAlign
   /** Vertical offset from the capsule's resting place, px, positive = down (settings.notchOffsetY). */
   offsetY: number
@@ -244,9 +242,9 @@ class NotchHudController {
   }
 
   private geometry(): HudGeometry {
-    // Always the PRIMARY display's live bounds — never a cached rect — so a display change (or a
+    // Always the chosen display's live bounds — never a cached rect — so a display change (or a
     // resolution change under a placement edit) is answered from what the screen reports now.
-    const d = screen.getPrimaryDisplay()
+    const d = pickHudDisplay(screen)
     return hudGeometry({
       bounds: d.bounds,
       workArea: d.workArea,
@@ -307,11 +305,17 @@ class NotchHudController {
     hudWin = win
     // Float above full-screen apps and every Space; screen-saver level keeps it over normal windows.
     win.setAlwaysOnTop(true, 'screen-saver')
-    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+    // LOAD-BEARING `skipTransformProcessType` (issue #1470). Without it this call is not only about
+    // the window: with `visibleOnFullScreen` Electron runs `Browser::DockHide()`, which turns the
+    // WHOLE APP into a UI element — no Dock tile, no menu bar, no app-switcher entry. That, not the
+    // panel being non-activating, is what made the Dock icon disappear when the HUD opened. A
+    // `type: 'panel'` window joins every Space and full-screen Spaces by its own window class, so
+    // the HUD does not need the app's process type changed to float there.
+    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true })
     // Passive by default: the strip is click-through; the renderer flips this OFF over the hotspot.
     win.setIgnoreMouseEvents(true, { forward: true })
-    // The HUD must NEVER affect the Dock: this is a regular Dock app. Creating a focusable:false
-    // panel can otherwise demote the app to accessory and drop the Dock icon — re-assert here.
+    // The HUD must NEVER affect the Dock: this is a regular Dock app. Nothing above asks macOS to
+    // change that any more; this stays as a net (it acts only when the tile is really gone).
     assertRegularDockPresence()
 
     win.on('closed', () => {
@@ -326,8 +330,8 @@ class NotchHudController {
     }
     win.webContents.on('did-finish-load', () => {
       win.showInactive() // show without stealing focus
-      // Showing the panel is exactly when macOS re-evaluates the app's window set — re-assert the
-      // regular Dock policy so the freshly-shown non-activating panel can't demote us to accessory.
+      // A later run-loop turn than the creation above, so this read of the Dock state is a fresh
+      // one: the place a lost tile would be noticed and restored.
       assertRegularDockPresence()
       this.pushNow()
     })

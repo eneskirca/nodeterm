@@ -32,6 +32,8 @@ import {
   RESYNC_NOTICE,
   CO_ATTACH_ALT_SCREEN_SEQ,
   CO_ATTACH_MOUSE_SEQ,
+  CO_ATTACH_PASTE_SEQ,
+  coAttachModesSeq,
   SHIFT_ENTER_SEQ,
   TERMINAL_LETTER_SPACING_MAX,
   TERMINAL_LETTER_SPACING_MIN,
@@ -842,6 +844,69 @@ describe('repaintResync', () => {
     expect(term.ops).toEqual(['write:', 'reset', 'write:FRESH', `write:${RESYNC_NOTICE}`])
   })
 
+  // Issue #1480. `reset()` clears bracketed paste as well, and nothing re-sends it — tmux enables
+  // it on a client once, at attach. A terminal that had been resynced once pasted UNFRAMED from
+  // then on: every newline of a multi-line paste reached the agent as an Enter.
+  describe('bracketed paste survives the reset', () => {
+    /** `fakeTerm` plus xterm's own mode record, which `reset()` clears like the real one does. */
+    function modedTerm(on: boolean) {
+      const term = fakeTerm() as ReturnType<typeof fakeTerm> & { modes: { bracketedPasteMode: boolean } }
+      term.modes = { bracketedPasteMode: on }
+      const reset = term.reset.bind(term)
+      term.reset = () => {
+        reset()
+        term.modes.bracketedPasteMode = false
+      }
+      return term
+    }
+
+    it('re-enables it right after the reset when it was on', () => {
+      const term = modedTerm(true)
+      repaintResync(term, 'FRESH')
+      term.parse()
+      expect(term.ops).toEqual([
+        'write:',
+        'reset',
+        `write:${CO_ATTACH_PASTE_SEQ}`,
+        'write:FRESH',
+        `write:${RESYNC_NOTICE}`
+      ])
+    })
+
+    it('for a tmux client it sits beside the alt-screen and mouse re-apply, before the paint', () => {
+      const term = modedTerm(true)
+      repaintResync(term, 'FRESH', () => true, true)
+      term.parse()
+      expect(term.ops).toEqual([
+        'write:',
+        'reset',
+        `write:${CO_ATTACH_PASTE_SEQ}`,
+        `write:${CO_ATTACH_ALT_SCREEN_SEQ}${CO_ATTACH_MOUSE_SEQ}`,
+        'write:FRESH',
+        `write:${RESYNC_NOTICE}`
+      ])
+    })
+
+    it('writes NOTHING when it was off — an app that did not ask is never sent a frame, tmux or not', () => {
+      for (const tmuxClient of [false, true]) {
+        const term = modedTerm(false)
+        repaintResync(term, 'FRESH', () => true, tmuxClient)
+        term.parse()
+        expect(term.ops.join('|')).not.toContain(CO_ATTACH_PASTE_SEQ)
+      }
+    })
+
+    it('reads the mode when the reset RUNS, not when the resync arrived', () => {
+      // The enable is still in xterm's write queue when the resync lands (a joiner's seed, or the
+      // tail of the attach). Reading the mode inline would miss it; behind the queue it is seen.
+      const term = modedTerm(false)
+      repaintResync(term, 'FRESH')
+      term.modes.bracketedPasteMode = true // …the queued enable is parsed before the callback runs
+      term.parse()
+      expect(term.ops).toContain(`write:${CO_ATTACH_PASTE_SEQ}`)
+    })
+  })
+
   it('coalescing is per terminal and per round (a later, separate resync still paints)', () => {
     const term = fakeTerm()
     repaintResync(term, 'ONE')
@@ -851,6 +916,26 @@ describe('repaintResync', () => {
     expect(term.ops.filter((o) => o === 'reset')).toHaveLength(2)
     expect(term.ops).toContain('write:ONE')
     expect(term.ops).toContain('write:TWO')
+  })
+})
+
+describe('coAttachModesSeq — every input mode a joiner missed, one function for both xterm owners', () => {
+  it('writes nothing for a view that missed nothing (a spawn, a plain shell with no modes on)', () => {
+    expect(coAttachModesSeq({})).toBe('')
+    expect(coAttachModesSeq({ coAttachMouse: false, coAttachPaste: false })).toBe('')
+  })
+
+  it('enables each mode core says is on, and only those', () => {
+    expect(coAttachModesSeq({ coAttachMouse: true })).toBe(CO_ATTACH_MOUSE_SEQ)
+    // A plain shell's joiner: the shell asked for bracketed paste, and there is no tmux mouse.
+    expect(coAttachModesSeq({ coAttachPaste: true })).toBe(CO_ATTACH_PASTE_SEQ)
+    expect(coAttachModesSeq({ coAttachMouse: true, coAttachPaste: true })).toBe(
+      CO_ATTACH_MOUSE_SEQ + CO_ATTACH_PASTE_SEQ
+    )
+  })
+
+  it('the paste enable is DECSET 2004, the mode xterm reads when it frames a paste', () => {
+    expect(CO_ATTACH_PASTE_SEQ).toBe('\x1b[?2004h')
   })
 })
 

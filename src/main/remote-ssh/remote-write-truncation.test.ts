@@ -13,8 +13,9 @@
 //
 // The `cut` runner below is that failure: every command that carries a body gets NO body — the
 // host sees stdin at EOF, exactly as when the channel dies first. Read commands run untouched.
+import { installBsdChmod } from '../bsd-chmod.test-stand-in'
 import { allRemote } from './remote-hooks.test-plan'
-import { execFileSync, spawn, spawnSync } from 'child_process'
+import { spawn, spawnSync } from 'child_process'
 import {
   chmodSync,
   existsSync,
@@ -45,14 +46,10 @@ beforeEach(() => {
   home = mkdtempSync(path.join(tmpdir(), "nt-remote-write-' h-"))
   warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
   // Every fake host runs a NON-PERMUTING chmod first on PATH, as a macOS host has: BSD chmod stops
-  // parsing options at the mode, so `chmod 600 -- f` treats `--` as a file and fails. GNU chmod
-  // under POSIXLY_CORRECT parses the same way. See remote-atomic-write.test.ts for the control.
+  // parsing options at the mode, so `chmod 600 -- f` treats `--` as a file and fails. The control
+  // case that proves the stand-in is in remote-atomic-write.test.ts.
   bsdBin = mkdtempSync(path.join(tmpdir(), 'nt-bsd-chmod-'))
-  if (process.platform !== 'win32') {
-    const real = execFileSync('/bin/sh', ['-c', 'command -v chmod'], { encoding: 'utf8' }).trim()
-    writeFileSync(path.join(bsdBin, 'chmod'), `#!/bin/sh\nPOSIXLY_CORRECT=1 exec '${real}' "$@"\n`)
-    chmodSync(path.join(bsdBin, 'chmod'), 0o755)
-  }
+  if (process.platform !== 'win32') installBsdChmod(bsdBin)
 })
 afterEach(() => {
   vi.restoreAllMocks()

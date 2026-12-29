@@ -221,6 +221,24 @@ describe('terminalChordBubbles', () => {
     ).toBe(true)
   })
 
+  it('hands a rebound Fit all chord out of xterm, except under terminal-first (#1399)', () => {
+    const event = {
+      ...bubbleEv({ ctrlKey: true, shiftKey: true, key: 'o' }), type: 'keydown', code: 'KeyO'
+    }
+    const actionUnder = (terminalShortcutPolicy: 'app-first' | 'terminal-first') => {
+      useSettings.setState({
+        settings: {
+          ...DEFAULT_SETTINGS,
+          keybindings: { 'canvas.fitAll': ['Ctrl+Shift+O'] } as never,
+          terminalShortcutPolicy
+        }
+      })
+      return terminalKeyAction(event, false, false, terminalChordBubbles(event, false))
+    }
+    expect(actionUnder('app-first')).toBe('bubble')
+    expect(actionUnder('terminal-first')).toBe('pass')
+  })
+
   it('false under terminal-first — the chord stays with the shell', () => {
     useSettings.setState({
       settings: {

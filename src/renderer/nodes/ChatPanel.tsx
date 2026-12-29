@@ -22,6 +22,7 @@ import { uuid } from '../lib/uuid'
 import { chatPaneRefusal, chatPaneRefusalToast } from '../lib/chatPaneGate'
 import { chatAgentLabel, isNearBottom, shouldFollowOnLoad, toolCardTitle, unseenAfter } from '../lib/chatPanel'
 import { useSettings } from '../state/settings'
+import { useMarkdownFontZoom } from '../terminal/useMarkdownFontZoom'
 import {
   CHAT_OLDER_PAGE_BYTES,
   CHAT_TAIL_PAGE_BYTES,
@@ -102,6 +103,9 @@ export const MarkdownText = memo(function MarkdownText({ text }: { text: string 
 
 interface ChatPanelProps {
   nodeId: string
+  /** The node's own font size (`data.terminalFontSize`, issue #915). Scales the chat's Markdown
+   *  size, and ⌘+ / ⌘− / ⌘0 in this view step it (useMarkdownFontZoom). Absent = global size. */
+  terminalFontSize?: number
   sessionId?: string
   cwd?: string
   /** Managed Claude account this node runs under; resolves the transcript in the right root. */
@@ -254,6 +258,7 @@ const EMPTY_TEXT: Record<LoadState, { title: string; detail?: string }> = {
  */
 export function ChatPanel({
   nodeId,
+  terminalFontSize,
   sessionId,
   cwd,
   accountId,
@@ -275,6 +280,7 @@ export function ChatPanel({
   // A subagent's thread is read-only: there is no pane of its own to send into.
   const subagentAgentId = subagent?.agentId
   const readOnlyPanel = readOnly === true || subagentAgentId !== undefined
+  const fontZoom = useMarkdownFontZoom(nodeId, terminalFontSize)
   // Which transcript this panel reads. Keys are byte offsets into ONE file, so a thread is only
   // ever merged with a read of the same identity (see lib/chatPaging.ts).
   // The cwd a transcript read carries: none while reading the fallback id (the composer keeps `cwd`).
@@ -1050,6 +1056,7 @@ export function ChatPanel({
   // Page Up / Page Down page the thread from anywhere in the panel, the composer included
   // (lib/chatPageKeys.ts). `contains`: a React portal's keydown bubbles here too.
   const onPanelKey = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (fontZoom.onKeyDown(e)) return
     const el = msgsRef.current
     if (!el || e.defaultPrevented || !(e.target instanceof Element) || !e.currentTarget.contains(e.target)) return
     if (
@@ -1357,7 +1364,14 @@ export function ChatPanel({
     // (lib/chatComposerDictation.ts `dictationTargetForNode`) so a take never reaches the hidden pane.
     // `data-chat-readonly`: no composer here, so a quote for this node does not count it as an open
     // chat view (lib/addQuoteToNode.ts `chatOpen`).
-    <div className="term-chat nodrag nowheel" data-chat-node-id={nodeId} data-chat-readonly={readOnlyPanel ? '' : undefined} onKeyDown={onPanelKey}>
+    <div
+      className="term-chat nodrag nowheel"
+      data-chat-node-id={nodeId}
+      data-chat-readonly={readOnlyPanel ? '' : undefined}
+      onKeyDown={onPanelKey}
+      style={fontZoom.style}
+      {...fontZoom.zoomAttr}
+    >
       <div className="term-chat__bar">
         <span>{title ?? 'Chat'}</span>
         <span className="term-chat__bar-end">
