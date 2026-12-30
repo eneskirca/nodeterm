@@ -1,22 +1,22 @@
 import { resolve } from 'path'
-import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
+import { defineConfig } from 'electron-vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { excalidrawAssetsPlugin } from './scripts/excalidraw-assets-plugin'
 
 export default defineConfig({
   main: {
-    // node-pty is a native module; keep it external so it is required from node_modules at runtime.
-    plugins: [externalizeDepsPlugin()],
+    // Runtime `dependencies` stay external (electron-vite's `build.externalizeDeps`, on by default):
+    // they are required from node_modules at runtime, node-pty (a native module) among them.
     resolve: {
       alias: {
         '@shared': resolve(__dirname, 'src/shared')
       }
     },
     build: {
-      rollupOptions: {
+      rolldownOptions: {
         input: { index: resolve(__dirname, 'src/main/index.ts') },
-        // 'electron' is a devDependency, so externalizeDepsPlugin (which reads
+        // 'electron' is a devDependency, so `build.externalizeDeps` (which reads
         // dependencies) does not externalize it — the npm wrapper at
         // node_modules/electron/index.js would get bundled in, making the app
         // try to download Electron at runtime. node-pty is a native module
@@ -33,14 +33,13 @@ export default defineConfig({
     }
   },
   preload: {
-    plugins: [externalizeDepsPlugin()],
     resolve: {
       alias: {
         '@shared': resolve(__dirname, 'src/shared')
       }
     },
     build: {
-      rollupOptions: {
+      rolldownOptions: {
         input: {
           index: resolve(__dirname, 'src/preload/index.ts'),
           // Tiny HUD-only preload for the macOS Notch HUD window (src/main/notch-hud.ts).
@@ -69,7 +68,7 @@ export default defineConfig({
     // excalidrawAssetsPlugin: the whiteboard node's fonts, served offline (see the plugin's doc).
     plugins: [react(), tailwindcss(), excalidrawAssetsPlugin(__dirname)],
     build: {
-      rollupOptions: {
+      rolldownOptions: {
         input: {
           index: resolve(__dirname, 'src/renderer/index.html'),
           // Second renderer entry: the macOS Notch HUD overlay window (src/main/notch-hud.ts).
