@@ -59,6 +59,8 @@
 export interface FanoutCard {
   parentNodeId: string
   state?: string
+  /** The parent's session when the card started (`SubagentViz.sessionId`). */
+  sessionId?: string
 }
 
 /**
@@ -74,4 +76,75 @@ export function fanoutStillWorking(
     if (c.parentNodeId === parentNodeId && c.state === 'working') return true
   }
   return false
+}
+
+/**
+ * Which sessions still have a background subagent working, for the sessions sidebar (a session
+ * whose own turn ended reads `done`, although its subagents are still at work).
+ *
+ * Same rule as `fanoutStillWorking`: only a card this store holds in `working` counts, and
+ * `sweepStaleWorking` marks a card done after `WORKING_STALE_MS` if its end never arrives. One
+ * addition: a card is tied to the session that launched it (`SubagentViz.sessionId`), so a card
+ * left over from an earlier CLI in the same pane does not count for the session running there now.
+ *
+ * The signature is a primitive so a store subscription re-renders only when the set of working
+ * (parent, session) pairs changes, not on every card update. One line per pair, sorted.
+ *
+ * Each pair is written with `JSON.stringify`, like `statusChipSig`: a node id comes from a
+ * git-shared, hand-editable project file and a session id from a hook payload, and one joined raw
+ * with the separators (a node id `x\nvictim`) split into a second line that named another node as working.
+ */
+export function workingFanoutSig(cards: Iterable<FanoutCard>): string {
+  const lines = new Set<string>()
+  for (const c of cards) {
+    if (c.state === 'working') lines.add(JSON.stringify([c.parentNodeId, c.sessionId ?? '']))
+  }
+  return [...lines].sort().join('\n')
+}
+
+const sigByCards = new WeakMap<object, string>()
+
+/**
+ * `workingFanoutSig` of a card map, computed once per map. The store replaces `byId` only when a
+ * card changes; a subagent's streamed output updates other fields, so a selector over this does no
+ * work per output chunk.
+ */
+export function workingFanoutSigOf(byId: Record<string, FanoutCard>): string {
+  let sig = sigByCards.get(byId)
+  if (sig === undefined) {
+    sig = workingFanoutSig(Object.values(byId))
+    sigByCards.set(byId, sig)
+  }
+  return sig
+}
+
+/** Parent node id → the sessions its working cards were launched from ('' = not recorded). */
+export type WorkingFanout = ReadonlyMap<string, ReadonlySet<string>>
+
+export function parseWorkingFanoutSig(sig: string): WorkingFanout {
+  const byParent = new Map<string, Set<string>>()
+  if (!sig) return byParent
+  for (const line of sig.split('\n')) {
+    // Our own output (`workingFanoutSig`): a JSON pair per line, and JSON escapes a line break.
+    const [parent, session] = JSON.parse(line) as [string, string]
+    const set = byParent.get(parent)
+    if (set) set.add(session)
+    else byParent.set(parent, new Set([session]))
+  }
+  return byParent
+}
+
+/**
+ * Does this node still have a working subagent from its CURRENT session? When either side does not
+ * know the session, the card counts (the `fanoutStillWorking` answer).
+ */
+export function fanoutWorksFor(
+  fanout: WorkingFanout,
+  parentNodeId: string,
+  sessionId: string | undefined
+): boolean {
+  const sessions = fanout.get(parentNodeId)
+  if (!sessions) return false
+  if (!sessionId) return true
+  return sessions.has('') || sessions.has(sessionId)
 }

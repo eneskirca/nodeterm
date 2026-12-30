@@ -6,10 +6,12 @@
 // entitlement-key signature that carries their deviceId and a live `exp`, checking neither `typ`
 // nor `tier`, so an allowance token signed with the entitlement key would read as Pro everywhere.
 //
-// TODO(O1): the owner pastes the production SPKI PEM here (docs/project-limit.md, O1). Until then
-// it is empty: every allowance token verifies to null and core never switches the limit on (a
-// keyless build stays unlimited, like one from before the limit), so each release made before O1 is
-// one the limit will never reach. The flip (frozen-deadline) release is refused while it is empty
-// (scripts/check-project-limit-deadline.mjs); project-allowance-token.test.ts accepts only '' or a
-// real Ed25519 public-key PEM distinct from ENTITLEMENT_PUBLIC_KEY.
-export const PROJECT_ALLOWANCE_PUBLIC_KEY: string = ''
+// The production SPKI PEM (owner step O1, docs/project-limit.md). Releases made before it shipped
+// carried '' here: every allowance token verified to null and core never switched the limit on, so
+// those builds stay unlimited, like one from before the limit. The flip (frozen-deadline) release is
+// refused while it is empty (scripts/check-project-limit-deadline.mjs); project-allowance-token.test.ts
+// accepts only '' or a real Ed25519 public-key PEM distinct from ENTITLEMENT_PUBLIC_KEY.
+export const PROJECT_ALLOWANCE_PUBLIC_KEY: string = `-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAyD+luzP81gtPW7YwRP0hFRkpxoFuS8lLSkGMqp/foSg=
+-----END PUBLIC KEY-----
+`

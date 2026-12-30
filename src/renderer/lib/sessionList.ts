@@ -50,6 +50,21 @@ export const STATE_LABEL: Record<StatusKind, string> = {
   unknown: 'Unknown'
 }
 
+/** The label of a row with no live state whose last known state is `done` (issue #1523): it stays
+ *  in Unknown, and says the Done is remembered, not reported. */
+export const LAST_KNOWN_DONE_LABEL = `Last known: ${STATE_LABEL.done}`
+
+/**
+ * Whether the row SHOWS that label as text, not only on hover (`SessionRow`). An unread row does
+ * not: its check already says the turn finished. A row lifted to Running by its subagents carries
+ * no `lastSeenState`, so it does not either.
+ */
+export function showsLastKnownDone(
+  row: Pick<SessionRowVM, 'statusKind' | 'lastSeenState' | 'unread'>
+): boolean {
+  return row.statusKind === 'unknown' && row.lastSeenState === 'done' && !row.unread
+}
+
 /**
  * The status-MODE section a row falls in. Distinct from `StatusKind` (which drives the project-mode
  * dot/glyph) because a section also reflects the `unread` mark: a finished turn you have not looked
@@ -78,6 +93,11 @@ const STATUS_GROUP_LABEL: Record<StatusGroup, string> = {
  * matching the project-mode glyph) → `unread` (finished/settled but unlooked-at) → `idle` (a
  * finished turn already seen) → `unknown` (no hook signal). So a finished-and-unread session lands
  * in Unread, a working one stays in Running even if flagged, and a read-done one is Idle.
+ *
+ * A remembered state never picks the section (issue #1523). After a quit and reopen nothing has
+ * reported yet, so every read row is Unknown, one last known `done` included: it may have started a
+ * turn or stopped at an approval while the app was closed, and Idle would hide that until someone
+ * answered it. The row says "Last known: Done" instead (`showsLastKnownDone`).
  */
 export function sessionStatusGroup(kind: StatusKind, unread: boolean): StatusGroup {
   if (kind === 'attention') return 'attention'
@@ -219,7 +239,16 @@ export function groupSignalCounts(group: GroupBucket): SignalCounts {
   return signalCounts(groupSessionRows(group))
 }
 
-export function sessionStatusKind(state: AgentNodeStatus['state']): StatusKind {
+/**
+ * `fanoutWorking`: this session has a background subagent card still in `working`
+ * (`fanoutWorksFor`). Claude ends the parent's turn while its async subagents run, so its
+ * own state reads `done` (or nothing, after a reload) although work is still going on. Such a
+ * session is Running. A question or approval (`waiting` / `blocked`) still wins: the user must act.
+ */
+export function sessionStatusKind(
+  state: AgentNodeStatus['state'],
+  fanoutWorking = false
+): StatusKind {
   switch (state) {
     case 'working':
       return 'working'
@@ -227,13 +256,14 @@ export function sessionStatusKind(state: AgentNodeStatus['state']): StatusKind {
     case 'blocked':
       return 'attention'
     case 'done':
+      if (fanoutWorking) return 'working'
       // A finished turn is NOT an attention signal: the `unread` mark already carries "there is
       // something new for you here" (see SessionRow), and escalating every completed turn to the
       // red attention bell + project badge double-counts that. `done` is its own status — a
       // finished check in project mode, its own section in status mode.
       return 'done'
     default:
-      return 'unknown'
+      return fanoutWorking ? 'working' : 'unknown'
   }
 }
 
@@ -258,6 +288,10 @@ export function sessionStateAgeLabel(
   return clock === 'transition' ? relativeTime(updatedAt, nowMs) : `seen ${relativeTime(updatedAt, nowMs)}`
 }
 
+function lastKnownSentence(state: AgentState | undefined): string {
+  return state ? ` Last known state: ${STATE_LABEL[sessionStatusKind(state)]}.` : ''
+}
+
 /** The age label's tooltip. Pure, so the wording is pinned beside the label. */
 export function sessionStateAgeTitle(
   label: string,
@@ -266,9 +300,12 @@ export function sessionStateAgeTitle(
 ): string {
   if (clock === 'transition') return `Entered this state ${label}`
   const when = label.replace(/^seen /, '')
-  if (clock === 'seen') return `Last hook event ${when}. The current state is unknown until the agent reports one.`
-  const what = lastSeenState ? ` (${STATE_LABEL[sessionStatusKind(lastSeenState)]})` : ''
-  return `Last hook event ${when}${what}, before nodeterm restarted. The current state is unknown until the agent reports again.`
+  if (clock === 'seen') {
+    return `Last hook event ${when}.${lastKnownSentence(lastSeenState)} The current state is unknown until the agent reports one.`
+  }
+  // The last-known state gets its own sentence: the last hook event may have been a stateless one
+  // (a SessionStart), so gluing the state to its time would name the wrong event.
+  return `Last hook event ${when}, before nodeterm restarted.${lastKnownSentence(lastSeenState)} The current state is unknown until the agent reports again.`
 }
 
 /**
@@ -299,7 +336,11 @@ export interface SessionRowVM {
   statusUpdatedAt?: number
   /** Which clock `statusUpdatedAt` is (see `StatusClockKind`); absent when there is none. */
   statusClock?: StatusClockKind
-  /** The state a RESTORED clock was for (display only — never the row's live state). */
+  /** For a row with NO live state: the last state a hook event asserted (`lastSeen.known ??
+   *  lastSeen.state`, restored or from this run). Display only — never the row's live state nor its
+   *  status-mode section; it picks the label, the visible hint (`showsLastKnownDone`) and the
+   *  tooltip wording. Absent for a session whose CLI announced
+   *  its exit (`sessionEnded`): a shell owns that pane now. */
   lastSeenState?: AgentState
   unread: boolean
   session?: string
@@ -358,24 +399,48 @@ export interface SessionGroup {
   ungrouped: SessionRowVM[]
 }
 
-function statusClockOf(
-  status: AgentNodeStatus | undefined
-): Pick<SessionRowVM, 'statusClock' | 'lastSeenState'> {
+function statusClockOf(status: AgentNodeStatus | undefined): Pick<SessionRowVM, 'statusClock'> {
   if (status?.lastEventAt !== undefined) return { statusClock: 'transition' }
   const seen = status?.lastSeen
   if (!seen) return {}
   // `restored` is set only on load and dropped by the first hook event of this run.
-  return seen.restored ? { statusClock: 'restored', lastSeenState: seen.state } : { statusClock: 'seen' }
+  return { statusClock: seen.restored ? 'restored' : 'seen' }
+}
+
+/** See `SessionRowVM.lastSeenState`. */
+function lastKnownStateOf(status: AgentNodeStatus | undefined): AgentState | undefined {
+  if (!status || status.state !== undefined || status.sessionEnded) return undefined
+  // `known` is the display-only hint; a clock saved before it existed carries only `state`.
+  return status.lastSeen?.known ?? status.lastSeen?.state
 }
 
 function toRow(
   n: SessionNodeInput,
   status: AgentNodeStatus | undefined,
-  project?: Pick<ProjectInput, 'id' | 'name' | 'color' | 'icon'>
+  project?: Pick<ProjectInput, 'id' | 'name' | 'color' | 'icon'>,
+  fanoutWorking = false
 ): SessionRowVM {
   // Workflow state and read state are deliberately independent. `done` means the agent finished a
   // turn and is waiting for a new user prompt; `unread` only controls notification/read affordances.
-  const statusKind = sessionStatusKind(status?.state)
+  // A working background subagent lifts a finished session to Running only once its result has been
+  // read: an unread one stays under Unread, with its badge, until the user has looked.
+  // Nor a session whose state is unknown and whose last hook event was a question or an approval
+  // (after a reload the running cards are replayed, the session's own state is not): it is most
+  // likely still waiting, and Running would bury the one hint the row has left, its "seen" clock.
+  const lastSaid = status?.state === undefined ? status?.lastSeen?.state : undefined
+  const askedWhenLastSeen = lastSaid === 'waiting' || lastSaid === 'blocked'
+  // Nor a session whose CLI is known to be gone: we exited it (`hibernated`, `paused`), it announced
+  // its exit (`sessionEnded`) or its pane was seen at a bare shell (`dropped`, usually the OOM
+  // killer). The same four facts as `agentProcessInPane`. Subagents run inside that process, so a
+  // card still `working` there is one whose end can no longer arrive; without this the row read
+  // Running over a dead session until the stale sweep, while its node said DROPPED.
+  const cliGone = !!(status?.hibernated || status?.paused || status?.dropped || status?.sessionEnded)
+  const lifted = fanoutWorking && !status?.unread && !askedWhenLastSeen && !cliGone
+  const statusKind = sessionStatusKind(status?.state, lifted)
+  // The status clocks belong to the session's own state. A row lifted to Running by its subagents
+  // has no clock for THAT state, so it shows no age rather than the age of its finished turn.
+  const ownClock = statusKind === sessionStatusKind(status?.state)
+  const lastSeenState = ownClock ? lastKnownStateOf(status) : undefined
   return {
     id: n.id,
     title: n.title,
@@ -384,10 +449,12 @@ function toRow(
     icon: n.icon,
     isAgent: !!n.agentId,
     statusKind,
-    stateLabel: STATE_LABEL[statusKind],
+    stateLabel:
+      statusKind === 'unknown' && lastSeenState === 'done' ? LAST_KNOWN_DONE_LABEL : STATE_LABEL[statusKind],
     // Transition clock first; the "last seen" one only while this run has seen no transition.
-    statusUpdatedAt: status?.lastEventAt ?? status?.lastSeen?.at,
-    ...statusClockOf(status),
+    statusUpdatedAt: ownClock ? (status?.lastEventAt ?? status?.lastSeen?.at) : undefined,
+    ...(ownClock ? statusClockOf(status) : {}),
+    ...(lastSeenState ? { lastSeenState } : {}),
     unread: !!status?.unread,
     session: status?.session,
     // A dismissed cron/schedule entry is retained as a fact (the hibernation guard reads it) but
@@ -442,15 +509,25 @@ function projectsMatchingNeedle(projects: ProjectInput[], needle: string): Set<s
   return ids
 }
 
+/** Asked per row with the row's project, node and current agent session. */
+export type FanoutLookup = (projectId: string, nodeId: string, sessionId: string | undefined) => boolean
+const NO_FANOUT: FanoutLookup = () => false
+
 export function buildSessionList(
   projects: ProjectInput[],
   liveActiveNodes: SessionNodeInput[] | null,
   activeProjectId: string,
   statusFor: AgentStatusLookup,
-  filter: string
+  filter: string,
+  /** Does this session still have a background subagent working (`fanoutWorksFor`)? */
+  fanoutFor: FanoutLookup = NO_FANOUT
 ): SessionGroup[] {
   const needle = filter.trim().toLowerCase()
   const nameMatched = projectsMatchingNeedle(projects, needle)
+  const rowFor = (n: SessionNodeInput, projectId: string): SessionRowVM => {
+    const st = statusFor(projectId, n.id)
+    return toRow(n, st, undefined, fanoutFor(projectId, n.id, st?.sessionId))
+  }
 
   const groups: SessionGroup[] = projects.map((p) => {
     const isActive = p.id === activeProjectId
@@ -490,7 +567,7 @@ export function buildSessionList(
     const buildBucket = (gn: SessionNodeInput): GroupBucket | null => {
       const sessions = terminals
         .filter((n) => n.parentId === gn.id)
-        .map((n) => toRow(n, statusFor(p.id, n.id)))
+        .map((n) => rowFor(n, p.id))
         .filter(keep)
       const children = (childGroups.get(gn.id) ?? [])
         .map(buildBucket)
@@ -511,7 +588,7 @@ export function buildSessionList(
 
     const ungrouped = terminals
       .filter((n) => !n.parentId || !groupById.has(n.parentId))
-      .map((n) => toRow(n, statusFor(p.id, n.id)))
+      .map((n) => rowFor(n, p.id))
       .filter(keep)
 
     return {
@@ -562,7 +639,9 @@ export function buildStatusList(
   liveActiveNodes: SessionNodeInput[] | null,
   activeProjectId: string,
   statusFor: AgentStatusLookup,
-  filter: string
+  filter: string,
+  /** Does this session still have a background subagent working (`fanoutWorksFor`)? */
+  fanoutFor: FanoutLookup = NO_FANOUT
 ): StatusSection[] {
   const needle = filter.trim().toLowerCase()
   // Status mode drops project walls, so #543's rule is applied PER ROW instead of per group:
@@ -609,7 +688,8 @@ export function buildStatusList(
       const node = isActive && liveById.has(n.id) ? liveById.get(n.id)! : n
       if (seen.has(node.id)) continue
       seen.add(node.id)
-      const row = toRow(node, statusFor(p.id, node.id), p)
+      const st = statusFor(p.id, node.id)
+      const row = toRow(node, st, p, fanoutFor(p.id, node.id, st?.sessionId))
       if (keep(row, p.id)) tagged.push({ row, pidx })
     }
   })
@@ -623,7 +703,8 @@ export function buildStatusList(
       for (const n of liveActiveNodes) {
         if (n.kind !== 'terminal' || seen.has(n.id) || ownerById.has(n.id)) continue
         seen.add(n.id)
-        const row = toRow(n, statusFor(active.id, n.id), active)
+        const st = statusFor(active.id, n.id)
+        const row = toRow(n, st, active, fanoutFor(active.id, n.id, st?.sessionId))
         if (keep(row, active.id)) tagged.push({ row, pidx: activePidx })
       }
     }

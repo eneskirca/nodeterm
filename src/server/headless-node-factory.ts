@@ -706,7 +706,10 @@ export class HeadlessNodeFactory {
     if (opts.onlyIfChanged && !ops.length) return false
     for (const [projectId, m] of ops) cast(projectId, m)
     this.baselines.set(workspace, after)
-    await this.deps.workspaceStore.save(workspace)
+    // `keepOmitted`: no verb adds or removes a project, so one missing from this copy is one a
+    // browser tab created after `loadForEdit` read it. A plain whole-workspace save dropped it from
+    // the index and swept its data file with it (issue #1468).
+    await this.deps.workspaceStore.save(workspace, { keepOmitted: true })
     return true
   }
 

@@ -34,6 +34,7 @@ import {
   systemCodexHome,
   type CodexRolloutExposurePlan
 } from '../core/codex-accounts-core'
+import { readCodexLoginOnDisk } from '../core/codex-login-on-disk'
 import { readCodexAccountAt, readCodexThreadAt } from '../core/codex-session-name'
 import { directExecutableInvocation } from '../core/exec-path'
 import { linkSharedEntry } from '../core/shared-entry-link'
@@ -193,7 +194,7 @@ async function existingManagedIdentity(id: string): Promise<{ email: string | nu
     migrateLegacyCodexAccountHome(platform().userDataDir, id)
     const auth = await fs.lstat(path.join(localCodexAccountHome(id), 'auth.json'))
     if (!auth.isFile() || auth.isSymbolicLink()) return null
-    return await accountIdentity(id)
+    return (await readCodexLoginOnDisk(localCodexAccountHome(id))) ?? (await accountIdentity(id))
   } catch {
     return null
   }
@@ -325,13 +326,14 @@ export function initCodexAccounts(getSshManager?: () => SshProjectManager | unde
     return remote.mgr.remoteCodexAccountIdentity(remote.projectId, id).catch(() => null)
   })
 
-  // No ctx ⇒ this Mac's system identity. A `{ projectId }` ctx asks the connected HOST's own
-  // `~/.codex`, through its app-server. Every failure is `null` — a remote machine panel shows no
+  // No ctx ⇒ this Mac's system identity, from the login on disk first: a running app-server keeps
+  // naming the login it started with (`readCodexLoginOnDisk`). A `{ projectId }` ctx asks the connected HOST's own
+  // `~/.codex`, by the same rule. Every failure is `null` — a remote machine panel shows no
   // email rather than borrowing this Mac's login (§5 "system-account discovery must not fabricate").
   ipcMain.handle(IPC.codexAccountsSystemIdentity, async (_event, ctx?: { projectId?: string }) => {
     const remote = remoteForRead(ctx)
     if (remote === 'unservable') return null
-    if (!remote) return accountIdentity()
+    if (!remote) return (await readCodexLoginOnDisk(systemCodexHome())) ?? accountIdentity()
     return remote.mgr.remoteCodexAccountIdentity(remote.projectId, undefined).catch(() => null)
   })
 

@@ -1335,8 +1335,9 @@ are unchanged.
   Every nodeterm-server sweeps both the `node-terminal` and the legacy `nodeterm-rmt` sockets
   (`docs/SERVER.md`, "Session budget"), so once a server is installed there, the detached sessions
   of this desktop's OTHER SSH projects on that host fall under the same rules: never an attached
-  one, never one active within the grace window (6 h by default), and only under memory pressure or
-  past the detached-session cap. A reaped session cold-restores the next time it is opened.
+  one, never one active within the grace window (6 h by default), and only while that host is short
+  of memory or pty devices. The detached-session cap covers the server's own sessions, not this
+  desktop's. A reaped session cold-restores the next time it is opened.
 - **Processes in plain terminals stop at the handover.** Only agents continue; the confirm lists
   every plain terminal that is running something.
 - **A connection that drops while `team bootstrap` runs** leaves the desktop unable to tell whether

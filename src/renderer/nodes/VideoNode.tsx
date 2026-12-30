@@ -6,6 +6,7 @@ import { Handle, NodeResizer, Position, useReactFlow, type NodeProps } from '@xy
 import { NODE_MIN_SIZES } from '../lib/nodeSizing'
 import { isAudioFile, type CanvasNode } from '../state/workspace'
 import { useProjects } from '../state/projects'
+import { ContentGuardHost } from './useContentGuard'
 
 /**
  * A video player node. A local file is served over the `nt-media://` protocol (allowlisted on
@@ -102,7 +103,7 @@ export default function VideoNode({ id, data, selected }: NodeProps<CanvasNode>)
         </Tooltip>
       </div>
 
-      <div className="editor-node__body">
+      <ContentGuardHost className="editor-node__body">
         <div className="editor-node__image nodrag nowheel nopan">
           {src ? (
             audio ? (
@@ -121,7 +122,7 @@ export default function VideoNode({ id, data, selected }: NodeProps<CanvasNode>)
             </span>
           )}
         </div>
-      </div>
+      </ContentGuardHost>
     </div>
     {/* Sibling of the root, not a child: under Liquid Glass the root has a backdrop-filter,
         which makes it the containing block for these absolute edges, so they were clipped and

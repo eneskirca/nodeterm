@@ -7,6 +7,7 @@ import type { CanvasNode } from '../state/workspace'
 import { useAgentNodes } from '../state/agentNodes'
 import { applyLoopDismiss } from '../lib/loopCard'
 import { useSession } from '../session/session'
+import { ContentGuardHost } from './useContentGuard'
 
 /**
  * Loop/schedule/cron node — first-class (select/drag/resize). Shows the kind, schedule, full
@@ -89,16 +90,18 @@ export function LoopNode({ id, data, selected }: NodeProps<CanvasNode>) {
       </div>
       {(task || schedule) && !expanded && <div className="loop-node__task">{task || schedule}</div>}
       {expanded && (
-        <div className="loop-node__items nodrag nowheel" ref={bodyRef}>
-          {task ? <div className="loop-node__task-full">{task}</div> : null}
-          {items.length
-            ? items.map((it, i) => (
-                <div key={i} className="loop-node__item">
-                  <span className="loop-node__item-n">{i + 1}.</span> {it}
-                </div>
-              ))
-            : !task && <span className="loop-node__empty">No activity yet.</span>}
-        </div>
+        <ContentGuardHost>
+          <div className="loop-node__items nodrag nowheel" ref={bodyRef}>
+            {task ? <div className="loop-node__task-full">{task}</div> : null}
+            {items.length
+              ? items.map((it, i) => (
+                  <div key={i} className="loop-node__item">
+                    <span className="loop-node__item-n">{i + 1}.</span> {it}
+                  </div>
+                ))
+              : !task && <span className="loop-node__empty">No activity yet.</span>}
+          </div>
+        </ContentGuardHost>
       )}
     </div>
     {/* Sibling of the root, not a child: under Liquid Glass the root has a backdrop-filter,

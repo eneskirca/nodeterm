@@ -50,10 +50,27 @@
  *    kept out of subsequent plans by this flag. Issue #823: without the ownership question, a node
  *    whose ssh had since died was exited — `/exit` typed into the local login shell — recorded as
  *    SLEEPING, and its wake typed `claude --resume <remote id>` into that same local shell.
- *  - **Never a REMOTE session** (SSH project / relay tab) in v1 — and excluded at PLAN time, not
+ *  - **Never a RELAY session, and an SSH session only over a live connection.** A relay or
+ *    remote-server tab's CLI runs on the paired machine, which owns its lifecycle. An SSH-project
+ *    terminal is eligible only while its ControlMaster is `connected` AND its hook tunnel is
+ *    verified (`sshReadyForEco`): without the master the exit cannot reach the pane, and without
+ *    the tunnel `done` and `lastEventAt` are memories of hooks that may have stopped arriving, so a
+ *    session that has been working since would look idle. For the same reason the idle evidence
+ *    itself must postdate the connection's last return to ready (`remoteReadySince`, reset on
+ *    every reconnect and every lost→verified tunnel transition): a `done` recorded before a blind
+ *    window says nothing about what the pane did during it. Both are excluded at PLAN time, not
  *    only when the exit is attempted: the plan is a deterministic sort-and-slice, so two remote
- *    nodes at the head of the oldest-idle order would occupy both batch slots on every pass and no
- *    local node would ever hibernate.
+ *    nodes that will refuse at the head of the oldest-idle order would occupy both batch slots on
+ *    every pass and nothing else would ever hibernate.
+ *  - **Never an SSH session somebody else is attached to** (`remoteSessionWatchedElsewhere`,
+ *    asked at the exit). A phone attached to the host's tmux over its own SSH connection is a
+ *    viewer `isNodeWatched` cannot see; the remote ownership read carries the session's client
+ *    count, and anything beyond this desktop's own painter, or a count that cannot be read,
+ *    refuses the exit.
+ *  - **Never a node whose last exit was refused, for a while** (`coolingDown`). Some refusals are
+ *    not remembered anywhere else (`unreadable`, `exit-timeout`, a throw) and can repeat on every
+ *    attempt — over SSH a pane-owner read can fail each time. Without a cooldown such nodes would
+ *    sit at the head of the order and take both batch slots on every pass.
  *  - **`restartEligibility` is the shared gate.** Hibernation is exit + resume, so a node this
  *    module picks must be one the restart machinery could actually bring back: a CLI we cannot
  *    quit or resume, or a session with no provider session id, has nothing to resume INTO.
@@ -62,6 +79,7 @@
  * is real work in a real pane): the oldest-idle nodes go first, at most `HIBERNATE_BATCH_MAX` per
  * pass, so a long-idle backlog drains over several sweeps instead of in one storm.
  */
+import type { SshProjectStatus } from '@shared/types'
 import { restartEligibility } from './agent-restart'
 
 /** How many sessions one hibernation pass may take. */
@@ -70,6 +88,9 @@ export const HIBERNATE_BATCH_MAX = 2
 /** How often the canvas re-asks. Coarse on purpose: the shortest window the setting offers is
  *  measured in minutes, so a faster sweep would only pay for a plan that cannot have changed. */
 export const HIBERNATE_SWEEP_MS = 60_000
+
+/** How long a node whose exit was refused stays out of the plan (`coolingDown`): ten sweeps. */
+export const HIBERNATE_REFUSAL_COOLDOWN_MS = 10 * HIBERNATE_SWEEP_MS
 
 export interface HibernationCandidate {
   id: string
@@ -84,17 +105,34 @@ export interface HibernationCandidate {
   hibernated: boolean
   /**
    * The session runs on ANOTHER MACHINE (an SSH project's terminal, or a relay/remote-server tab).
-   * Excluded in v1, the same call the offscreen dispose makes: the exit and its much later resume
-   * would race the ControlMaster / relay lifecycle, and a wake that cannot reach the host leaves a
-   * dead conversation behind.
+   * Eligible only when it is not `relay` and `remoteReady` holds — see `remoteHibernationAllowed`.
    *
-   * Excluded HERE and not only at the moment of the exit, because this plan is a deterministic
+   * Decided HERE and not only at the moment of the exit, because this plan is a deterministic
    * sort-and-slice: two remote nodes sitting at the head of the oldest-idle order would fill both
-   * batch slots on every pass, refuse at fire time, and no local node would ever be hibernated —
-   * a feature that silently does nothing, which is the hardest kind of failure to notice. The
-   * fire-time check stays as the freshness re-ask (a project can BECOME an SSH project).
+   * batch slots on every pass, refuse at fire time, and nothing behind them would ever be
+   * hibernated — a feature that silently does nothing, which is the hardest kind of failure to
+   * notice. The fire-time check asks the same question again (a connection can drop, a project can
+   * BECOME an SSH project).
    */
   remote: boolean
+  /**
+   * The session's core is a relay or remote-server tab's peer. Never eligible: the paired machine
+   * owns that CLI's lifecycle, and the exit and its much later resume would race the relay link.
+   */
+  relay: boolean
+  /**
+   * For an SSH-project terminal: its ControlMaster is `connected` and its hook tunnel is verified
+   * (`sshReadyForEco`). Meaningless for a local node.
+   */
+  remoteReady: boolean
+  /**
+   * For an SSH-project terminal: when its connection last BECAME ready (master `connected`, or the
+   * hook tunnel verified again after a loss). `lastEventAt` older than this is idle evidence from
+   * before a window in which hooks may not have arrived, so it does not count. Absent = unknown.
+   */
+  remoteReadySince?: number
+  /** The last exit attempt for this node was refused recently (`HIBERNATE_REFUSAL_COOLDOWN_MS`). */
+  coolingDown: boolean
   /** Any `/loop`, `/schedule` or `/cron` indicator on this node (from `agentStatus.loop`). */
   recurring: boolean
   /** Any non-done subagent card whose parent is this node (from `state/agentNodes.ts`). */
@@ -171,6 +209,69 @@ export function shouldAutoWake(
   return !!hibernated && !paused
 }
 
+/** What the renderer knows about one SSH connection scope (`useSshConn`). */
+export interface SshEcoFacts {
+  /** The ControlMaster's last status event. Absent = never reported. */
+  status?: SshProjectStatus
+  /** Set when the connect verified the reverse hook tunnel end to end. */
+  hookEndpointPath?: string
+  /** The watchdog's liveness probe reported the tunnel lost since. */
+  hookTunnelLost?: boolean
+}
+
+/**
+ * May Eco exit a CLI over this SSH connection? Only with the master `connected` (the exit and the
+ * ownership read run over it) and a tunnel that was verified and not reported lost since: the
+ * idle evidence the plan reads is hook-fed, and over a dead tunnel it stops describing the pane.
+ * Unknown on any of the three reads as "no".
+ */
+export function sshReadyForEco(f: SshEcoFacts): boolean {
+  return f.status === 'connected' && !!f.hookEndpointPath && !f.hookTunnelLost
+}
+
+/**
+ * May a wake type the resume line into an SSH pane? Refused only on a status that says the master
+ * is gone (`disconnected`, `reconnecting`, `error`): the node stays hibernated, its chip stays
+ * clickable, and nothing is written. An unreported or `connecting` status proceeds to the pane
+ * check (`decideWakeResume`), which refuses on its own when the pane cannot be read. The hook
+ * tunnel is not required: a resumed CLI works without hooks, and holding a conversation hostage to
+ * the tunnel would turn a lost status badge into a lost session.
+ */
+export function sshReadyToWake(status: SshProjectStatus | undefined): boolean {
+  return status !== 'disconnected' && status !== 'reconnecting' && status !== 'error'
+}
+
+/**
+ * The remote half of the plan's filter, shared with the exit closure's fire-time re-ask so both
+ * answer one question: local always passes, relay never does, SSH only when `remoteReady` AND
+ * the idle evidence was recorded after the connection last became ready.
+ */
+export function remoteHibernationAllowed(
+  c: Pick<HibernationCandidate, 'remote' | 'relay' | 'remoteReady' | 'remoteReadySince' | 'lastEventAt'>
+): boolean {
+  if (c.relay) return false
+  if (!c.remote) return true
+  return (
+    c.remoteReady &&
+    c.remoteReadySince !== undefined &&
+    c.lastEventAt !== undefined &&
+    c.lastEventAt >= c.remoteReadySince
+  )
+}
+
+/**
+ * Does the remote session show a client this desktop does not own? `sessionClients` is tmux's
+ * `#{session_attached}`, which counts every client; `ownClients` is this desktop's share of it
+ * (the node's painter — shadows attach to the local socket only). A count that could not be read
+ * answers true: a viewer we cannot rule out is treated as present.
+ */
+export function remoteSessionWatchedElsewhere(
+  sessionClients: number | undefined,
+  ownClients: number
+): boolean {
+  return sessionClients === undefined || sessionClients - ownClients > 0
+}
+
 /** The node ids to hibernate now: oldest-idle first, at most `HIBERNATE_BATCH_MAX`. */
 export function planHibernation(
   candidates: HibernationCandidate[],
@@ -190,7 +291,8 @@ export function planHibernation(
       (c) =>
         !c.hibernated &&
         !c.paused &&
-        !c.remote &&
+        remoteHibernationAllowed(c) &&
+        !c.coolingDown &&
         !c.paneUnverified &&
         c.wired &&
         c.offscreen &&
