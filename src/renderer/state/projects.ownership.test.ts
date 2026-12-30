@@ -63,6 +63,24 @@ describe('project ownership guard (pop-out windows)', () => {
     expect(useProjects.getState().getProject('b')?.name).toBe('B2')
   })
 
+  it('a pop-out cannot switch away from its project, by any path that sets the active one', () => {
+    // Every switch path (the sidebar, the number keys, the palette, a cross-project focus, control
+    // routing) funnels through `setActive`, and a pop-out's saves are scoped to its one project:
+    // showing another would be a canvas whose edits are never written.
+    useProjects.getState().hydrate({ version: 2, activeProjectId: 'b', projects: [project('a'), project('b')] })
+    setPopoutProjectIdForTests('b')
+    useProjects.getState().setActive('a')
+    expect(useProjects.getState().activeProjectId).toBe('b')
+    useProjects.getState().setActive('')
+    expect(useProjects.getState().activeProjectId).toBe('b')
+    useProjects.getState().setActive('b')
+    expect(useProjects.getState().activeProjectId).toBe('b')
+    // The main window switches as it always did.
+    setPopoutProjectIdForTests(null)
+    useProjects.getState().setActive('a')
+    expect(useProjects.getState().activeProjectId).toBe('a')
+  })
+
   it('a pop-out writes only its own project', () => {
     setPopoutProjectIdForTests('b')
     useProjects.getState().renameProject('a', 'nope')
