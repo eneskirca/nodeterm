@@ -1,3 +1,5 @@
+import { readFileSync } from 'fs'
+import { join } from 'path'
 import { describe, expect, it } from 'vitest'
 import { claudeTrustGateMessage, claudeTrustGatePlace, claudeTrustGateRefusal, type TrustGateProject } from './claudeTrustGate'
 
@@ -89,3 +91,37 @@ describe('the sentences', () => {
     }
   })
 })
+
+// No unit test drives the control dispatch (a listener inside one React component), so that the
+// gate ASKS this module is a fact about the source. Without it the helper could be right and unused.
+describe('the dispatch asks this module where the node opens', () => {
+  const src = readFileSync(join(__dirname, '..', 'canvas', 'Canvas.tsx'), 'utf8').replace(/\r\n/g, '\n')
+  const start = src.indexOf("// Claude Code's folder-trust question (core/claude-trust.ts)")
+  const end = src.indexOf('// `--after-pr` (see @shared/pr-wait', start)
+  const gate = src.slice(start, end)
+
+  it('finds the gate block', () => {
+    expect(start).toBeGreaterThan(-1)
+    expect(end).toBeGreaterThan(start)
+  })
+
+  it('checks and grants the folder and account of the path the open takes', () => {
+    expect(gate).toContain('const trustPlace = claudeTrustGatePlace({')
+    expect(gate).toContain('const trustCwd = trustPlace.cwd')
+    expect(gate).toMatch(/resolveNewNodeAccount\(\s*trustPlace\.accountSeed,/)
+    expect(gate).toContain('api.claudeAccounts.trustCheck(trustCwd, trustAccount)')
+    expect(gate).toContain('api.claudeAccounts.trustGrant(trustCwd, trustAccount)')
+    // The project root is the helper's to fall back on (for `--project` only), never the gate's.
+    expect(gate).not.toContain('openProjectPre.cwd')
+  })
+
+  it('is never waivable, is skipped for SSH and relay projects, and replies in this module\'s words', () => {
+    expect(gate).not.toContain('waiveVerb:') // the property; the gate's own comment names the word
+    expect(gate).toContain('!openProjectPre.ssh')
+    expect(gate).toContain('!openProjectPre.remote')
+    for (const why of ['expired', 'declined', 'not-recorded']) {
+      expect(gate).toContain(`claudeTrustGateRefusal(verb, trust.folder, '${why}')`)
+    }
+  })
+})
+
