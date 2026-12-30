@@ -10080,8 +10080,10 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
   **Lane order** ("Sort: Priority", component state, never persisted) is `lib/swimlaneOrder.ts`: a
   lane ranks as its most urgent session in the sidebar's `STATUS_GROUP_ORDER`, empty lanes last, and
   ties keep TAB order. Never tie on a clock, a count or a column's name: a card drag or a second
-  agent starting then moves a lane under the pointer. A lane is numbered by its TAB, because that is
-  the digit Cmd/Ctrl+1..9 jumps by. **Column layout** (`viewMode.kanbanLayout`, both boards) is
+  agent starting then moves a lane under the pointer. The rank reads the facts `cardBadge` reads, not
+  the sidebar's subagent lift (`fanoutWorksFor`): teach the board that rule in the badge and the
+  order together, or a lane climbs for a reason no card in it shows. A lane is numbered by its TAB,
+  because that is the digit Cmd/Ctrl+1..9 jumps by. **Column layout** (`viewMode.kanbanLayout`, both boards) is
   per-machine localStorage (`nodeterm.kanbanLayout`), never the shared project file. In the vertical
   layout cards stand side by side, so `SessionCard` reads a drop's side from the grid, and
   `kanban-col--empty` hides the card area: a lane with a footer ("Show more") is not empty.

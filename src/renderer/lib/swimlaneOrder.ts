@@ -5,8 +5,15 @@ import { STATUS_GROUP_ORDER, sessionStatusGroup, sessionStatusKind } from './ses
  * Lane order of the all-projects board in "Sort: Priority".
  *
  * A lane ranks as its most urgent session, and "urgent" is the app's ONE status order
- * (`STATUS_GROUP_ORDER`: attention, unread, running, idle, unknown), so this board can never
- * disagree with the sessions sidebar about the same session. A lane with no sessions is last.
+ * (`STATUS_GROUP_ORDER`: attention, unread, running, idle, unknown). A lane with no sessions is
+ * last.
+ *
+ * The rank reads the facts the card badges in the lane read (`cardBadge`), so a lane is among the
+ * "needs you" ones exactly when a card in it says NEEDS YOU or DROPPED, and among the running ones
+ * only with a RUNNING card. The sessions sidebar knows one thing more: it lists a session whose
+ * turn ended while its background subagents still work under Running. Neither the badge nor this
+ * order does. Teach the board that rule in both places or in neither, or a lane climbs for a
+ * reason no card in it shows.
  *
  * Ties keep the TAB order, a fixed key, on purpose. A clock or a count (the last event, the last
  * board edit, how many agents run) moves a lane whose rank did not change: dragging a card, or a

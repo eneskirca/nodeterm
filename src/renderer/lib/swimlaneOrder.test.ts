@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest'
+import type { AgentNodeStatus } from '../state/agentStatus'
+import { cardBadge } from './kanbanStatusChips'
 import { swimlaneOrder, swimlaneRank, type SwimlaneOrderInput } from './swimlaneOrder'
 
 const lane = (statuses: Array<Record<string, unknown> | undefined>, kind = 'terminal'): SwimlaneOrderInput => ({
@@ -33,6 +35,27 @@ describe('swimlaneOrder', () => {
 
   it('a sticky note never ranks a lane by a status', () => {
     expect(swimlaneRank(lane([{ state: 'working' }], 'sticky'))).toBe(swimlaneRank(unknown))
+  })
+
+  it('ranks a lane by the facts its card badges show, for every mix of them', () => {
+    const states = [undefined, 'working', 'waiting', 'blocked', 'done'] as const
+    const flags = [false, true]
+    for (const state of states) {
+      for (const unread of flags) {
+        for (const dropped of flags) {
+          for (const paused of flags) {
+            for (const hibernated of flags) {
+              const status = { state, unread, dropped, paused, hibernated }
+              const badge = cardBadge('terminal', status as AgentNodeStatus)
+              const rank = swimlaneRank(lane([status]))
+              const said = JSON.stringify(status)
+              expect(rank === swimlaneRank(attention), said).toBe(badge === 'needs' || badge === 'dropped')
+              expect(rank === swimlaneRank(running), said).toBe(badge === 'running')
+            }
+          }
+        }
+      }
+    }
   })
 
   it('breaks ties by tab order only: neither a clock nor a count moves a lane', () => {
