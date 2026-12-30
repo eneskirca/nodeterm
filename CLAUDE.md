@@ -6942,7 +6942,11 @@ bridges enter live state only via `appendBridgeEdges`) and the server
     already on it, relay/unidentifiable, no conversation id yet) — and ONE summary accounts for the
     lot. Validity is `planClaudeAccountSwitch`'s per node (never a second copy), the move is the
     existing all-at-once `startBulkSwitch`, it shares the usage popover's one-bulk-move latch, and it
-    asks ONE confirm (each move quits a running CLI). The accounts offered are those of every machine
+    asks ONE confirm (each move quits a running CLI). **The latch is taken once that confirm is
+    answered, never across it** (`bulkMoveAfterAsking`): Canvas has one confirm slot and a dialog in
+    it can be replaced unanswered (the delete key over a live selection, an error alert), so a latch
+    held across the question never came back and every later account move was refused until a
+    reload. The accounts offered are those of every machine
     a selected Claude node runs on; the system account fits everywhere. **Codex is deliberately not
     in it** (its switch has its own plan and eligibility gates — a follow-up); the kanban board and
     the sessions sidebar have no multi-select, so they are unchanged. Desktop + Server Edition

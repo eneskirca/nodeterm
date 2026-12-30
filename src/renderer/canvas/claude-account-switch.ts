@@ -222,6 +222,35 @@ export function summarizeBulkSwitch(
   return { kind: stayed || skipped ? 'error' : 'info', text: `${parts.join(' · ')}.` }
 }
 
+/**
+ * A bulk move that ASKS first, under the one-bulk-move-at-a-time latch (the usage popover's move and
+ * a multi-selection's share it).
+ *
+ * The latch is taken once the question is answered, never while it is open. Canvas has ONE confirm
+ * slot, and a dialog in it can be replaced without ever being answered: the delete key, with the
+ * selection still selected, opens its own confirm over this one, and so does an error alert that
+ * lands meanwhile. A latch held across the question was then never released, and every later
+ * account move — this menu's and the usage popover's — was refused as "already in progress" until
+ * the window was reloaded. A move that started while the question was open is reported (`onBusy`),
+ * not dropped in silence.
+ */
+export async function bulkMoveAfterAsking(
+  latch: { current: boolean },
+  ask: () => Promise<boolean>,
+  run: () => Promise<void>,
+  onBusy: () => void
+): Promise<void> {
+  if (latch.current) return onBusy()
+  if (!(await ask())) return
+  if (latch.current) return onBusy()
+  latch.current = true
+  try {
+    await run()
+  } finally {
+    latch.current = false
+  }
+}
+
 /** A node of a multi-selection, as the selection move needs to see it. */
 export type SelectionSwitchNode = ClaudeSwitchNode & {
   id: string

@@ -1,6 +1,7 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import type { ClaudeAccount } from '@shared/types'
 import {
+  bulkMoveAfterAsking,
   claudeSwitchTargets,
   planClaudeAccountSwitch,
   planSelectionSwitch,
@@ -242,3 +243,70 @@ describe('selection move', () => {
   })
 })
 
+describe('bulkMoveAfterAsking — the one-bulk-move latch around a move that asks first', () => {
+  it('a question that is never answered leaves the latch free for the next move', async () => {
+    // The confirm slot can be replaced by another dialog without this one ever being answered.
+    const latch = { current: false }
+    const run = vi.fn(async () => {})
+    void bulkMoveAfterAsking(latch, () => new Promise<boolean>(() => {}), run, () => {})
+    await Promise.resolve()
+    expect(latch.current).toBe(false)
+    // ...so the next move (this menu's, or the usage popover's) is not refused.
+    const next = vi.fn(async () => {})
+    await bulkMoveAfterAsking(latch, async () => true, next, () => {})
+    expect(next).toHaveBeenCalledTimes(1)
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('holds the latch for exactly the run, and releases it when the run throws', async () => {
+    const latch = { current: false }
+    let during: boolean | undefined
+    await bulkMoveAfterAsking(latch, async () => true, async () => { during = latch.current }, () => {})
+    expect(during).toBe(true)
+    expect(latch.current).toBe(false)
+    await expect(
+      bulkMoveAfterAsking(latch, async () => true, async () => { throw new Error('boom') }, () => {})
+    ).rejects.toThrow('boom')
+    expect(latch.current).toBe(false)
+  })
+
+  it('a move already running refuses out loud, before asking', async () => {
+    const latch = { current: true }
+    const ask = vi.fn(async () => true)
+    const run = vi.fn(async () => {})
+    const onBusy = vi.fn()
+    await bulkMoveAfterAsking(latch, ask, run, onBusy)
+    expect(ask).not.toHaveBeenCalled()
+    expect(run).not.toHaveBeenCalled()
+    expect(onBusy).toHaveBeenCalledTimes(1)
+    expect(latch.current).toBe(true) // the running move's latch is not ours to release
+  })
+
+  it('a move that started while the question was open is reported, never dropped in silence', async () => {
+    const latch = { current: false }
+    const run = vi.fn(async () => {})
+    const onBusy = vi.fn()
+    await bulkMoveAfterAsking(
+      latch,
+      async () => {
+        latch.current = true // another bulk move took the latch while the dialog was up
+        return true
+      },
+      run,
+      onBusy
+    )
+    expect(run).not.toHaveBeenCalled()
+    expect(onBusy).toHaveBeenCalledTimes(1)
+    expect(latch.current).toBe(true)
+  })
+
+  it('a declined question runs nothing and says nothing', async () => {
+    const latch = { current: false }
+    const run = vi.fn(async () => {})
+    const onBusy = vi.fn()
+    await bulkMoveAfterAsking(latch, async () => false, run, onBusy)
+    expect(run).not.toHaveBeenCalled()
+    expect(onBusy).not.toHaveBeenCalled()
+    expect(latch.current).toBe(false)
+  })
+})
