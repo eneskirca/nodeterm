@@ -5143,6 +5143,11 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
     git-shared project, so a bar there would list local prompts under the host's node and type a
     click into the local session of that id. The store is fed by the Canvas listener alone, never by
     `relay-agent-status.ts`.
+  - **A list that did not change keeps its array** (`keepUnchangedLists`, behind the store's
+    `adopt`). Each bar subscribes to its own node's list, and every mutation re-reads the whole saved
+    map: without it one prompt on one node (a `/loop` tick included) re-rendered every mounted bar.
+    Canvas itself never subscribes to this store — it only calls `getState()` — and must not start
+    (the `loopSig` discipline).
   - **Node ids are input.** `project.json` is hand-editable and the id charset admits `__proto__`,
     `constructor`, `toString`, …: read a node's list through `promptsOf` (own entries only) and
     refuse such an id at every write (`isPromptNodeId`). A bare `byId[id]` answered a function and

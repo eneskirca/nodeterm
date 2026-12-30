@@ -297,6 +297,53 @@ describe('recordSubmittedPrompt — real hook payloads through the real normaliz
   })
 })
 
+// Each bar subscribes to its own node's list. The store re-reads the whole saved map on every
+// mutation, so a list that did not change must keep its array, or one prompt on one node re-renders
+// every bar on the canvas.
+describe('a node whose list did not change keeps its array', () => {
+  beforeEach(() => localStorage.clear())
+  afterEach(() => vi.restoreAllMocks())
+
+  it('across a prompt, a duplicate, a removal and a drop on ANOTHER node', async () => {
+    const store = await freshStore()
+    store.getState().record('n2', 'the other node')
+    const n2 = store.getState().byId.n2
+    store.getState().record('n1', 'first')
+    expect(store.getState().byId.n2).toBe(n2)
+    const whole = store.getState().byId
+    store.getState().record('n1', 'first') // a /loop tick: the same prompt again
+    expect(store.getState().byId).toBe(whole) // not even a store write
+    store.getState().record('n1', 'second')
+    store.getState().remove('n1', store.getState().byId.n1[0].id)
+    expect(store.getState().byId.n2).toBe(n2)
+    store.getState().drop('n1')
+    expect(store.getState().byId.n2).toBe(n2)
+    expect(texts(store, 'n2')).toEqual(['the other node'])
+  })
+
+  it("across another window's write, while the node it wrote does change", async () => {
+    const store = await freshStore()
+    store.getState().record('n1', 'mine')
+    store.getState().record('n2', 'untouched')
+    const { n1, n2 } = store.getState().byId
+    const saved = JSON.parse(localStorage.getItem(KEY) as string)
+    saved.n1.push({ id: 'theirs', text: 'from the other window', at: 99 })
+    window.dispatchEvent(new StorageEvent('storage', { key: KEY, newValue: JSON.stringify(saved) }))
+    expect(store.getState().byId.n2).toBe(n2)
+    expect(store.getState().byId.n1).not.toBe(n1)
+    expect(texts(store, 'n1')).toEqual(['mine', 'from the other window'])
+  })
+
+  it('but a list whose entry was rewritten under the same id is taken', async () => {
+    const store = await freshStore()
+    store.getState().record('n1', 'before')
+    const saved = JSON.parse(localStorage.getItem(KEY) as string)
+    saved.n1[0].text = 'after'
+    window.dispatchEvent(new StorageEvent('storage', { key: KEY, newValue: JSON.stringify(saved) }))
+    expect(texts(store, 'n1')).toEqual(['after'])
+  })
+})
+
 // A node id is `project.json`'s, which is hand-editable and git-shared, and the id charset admits
 // every name Object.prototype owns. A bare `byId[id]` answers the PROTOTYPE's member for those:
 // `byId.constructor` is a function, and spreading it as a list throws inside the hook listener.

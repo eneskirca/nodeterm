@@ -27,6 +27,7 @@ import {
   fitStoreBudget,
   isNodePrompt,
   isPromptNodeId,
+  keepUnchangedLists,
   NODE_PROMPT_STORE_MAX_BYTES,
   promptsOf,
   prunePromptNodes,
@@ -127,9 +128,13 @@ function withList(byId: PromptsById, nodeId: string, list: readonly NodePrompt[]
 export const useNodePrompts = create<NodePromptsStore>((set, get) => {
   /** The map a mutation starts from: the saved one (another window may have written since), else ours. */
   const current = (): PromptsById => readSaved() ?? get().byId
-  const commit = (next: PromptsById): void => {
-    set({ byId: save(next) })
+  /** Take `next` as this window's copy, keeping the array of every node whose list did not change:
+   *  each bar subscribes to its own node's list, and a re-read map is all new arrays otherwise. */
+  const adopt = (next: PromptsById): void => {
+    const shared = keepUnchangedLists(get().byId, next)
+    if (shared !== get().byId) set({ byId: shared })
   }
+  const commit = (next: PromptsById): void => adopt(save(next))
   return {
     byId: readSaved() ?? {},
     expanded: {},
@@ -143,7 +148,7 @@ export const useNodePrompts = create<NodePromptsStore>((set, get) => {
       const list = promptsOf(byId, nodeId) ?? []
       const next = appendPrompt(list, { id: newPromptId(now), at: now, ...remembered })
       if (next !== list) commit(withList(byId, nodeId, next))
-      else if (byId !== get().byId) set({ byId })
+      else adopt(byId)
     },
 
     remove: (nodeId, promptId) => {
@@ -165,7 +170,7 @@ export const useNodePrompts = create<NodePromptsStore>((set, get) => {
       const byId = current()
       const next = prunePromptNodes(byId, live)
       if (next !== byId) commit(next)
-      else if (byId !== get().byId) set({ byId })
+      else adopt(byId)
     },
 
     setExpanded: (nodeId, expanded) => {
@@ -184,7 +189,7 @@ export const useNodePrompts = create<NodePromptsStore>((set, get) => {
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
   window.addEventListener('storage', (e) => {
     if (e.key !== KEY && e.key !== null) return
-    useNodePrompts.setState({ byId: parse(e.newValue) })
+    useNodePrompts.setState((s) => ({ byId: keepUnchangedLists(s.byId, parse(e.newValue)) }))
   })
 }
 

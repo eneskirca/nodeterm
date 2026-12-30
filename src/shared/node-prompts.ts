@@ -162,6 +162,33 @@ export function promptsOf(byId: PromptsById, nodeId: string): readonly NodePromp
   return Array.isArray(list) ? list : undefined
 }
 
+const sameEntry = (a: NodePrompt, b: NodePrompt): boolean =>
+  a.id === b.id && a.at === b.at && a.text === b.text && a.full === b.full && a.partial === b.partial
+
+/**
+ * `next`, with every node's list that says the same as in `prev` replaced by `prev`'s own array, and
+ * `prev` itself when nothing differs at all. The store re-reads the whole saved map on every
+ * mutation, so without this one prompt on ONE node handed EVERY node a new array, and every
+ * mounted bar on the canvas re-rendered for it (a `/loop` tick included).
+ */
+export function keepUnchangedLists(prev: PromptsById, next: PromptsById): PromptsById {
+  const ids = Object.keys(next)
+  let same = Object.keys(prev).length === ids.length
+  const out: Record<string, readonly NodePrompt[]> = {}
+  for (const nodeId of ids) {
+    const list = promptsOf(next, nodeId)
+    if (!list) {
+      same = false
+      continue
+    }
+    const old = promptsOf(prev, nodeId)
+    const kept = old && old.length === list.length && old.every((p, i) => sameEntry(p, list[i])) ? old : list
+    if (kept !== old) same = false
+    out[nodeId] = kept
+  }
+  return same ? prev : out
+}
+
 /** What the whole map costs in localStorage: UTF-16, two bytes per code unit. */
 export function storeBytes(byId: PromptsById): number {
   return JSON.stringify(byId).length * 2
