@@ -5,7 +5,7 @@ import { useDevPortScanner } from './useDevPortScanner'
 import { withCodexNoDaemon } from '@shared/agents/codex-daemon'
 import { codexApprovalCaps } from '../state/codexCli'
 import { TEXT_NOT_SUBMITTED, WRITE_KEYS_NOT_DELIVERED, WRITE_TEXT_NOT_DELIVERED } from '@shared/text-delivery'
-import { describeControlKeys, parseControlKeys, writeKeyRefusal } from '@shared/control-keys'
+import { describeControlKeys, parseControlKeys, writeKeyRefusal, writeWaiverApplies } from '@shared/control-keys'
 import { claudeTrustGateMessage, claudeTrustGatePlace, claudeTrustGateRefusal } from '../lib/claudeTrustGate'
 import { VisibleMiniMap } from './VisibleMiniMap'
 import { FocusMinimap } from './FocusMinimap'
@@ -905,7 +905,7 @@ import {
   type ConfirmWaiveChoice
 } from '@shared/control-confirm'
 import { useControlConfirm } from '../state/controlConfirm'
-import { controlConfirmDecision, waiveControlConfirmForProject } from '../state/controlConfirmGate'
+import { controlConfirmDecision, waiveControlConfirmForProject, writeConfirmDecision } from '../state/controlConfirmGate'
 import { bulkCloseMessage, parseCloseTargets } from '../lib/closeTargets'
 import {
   canvasSyncTarget,
@@ -16559,7 +16559,10 @@ export function Canvas() {
             // `ctlProject?.id`, not the active project: the per-project waiver — and the
             // permission mode the bypass lock reads — belong to the project this call ACTS ON,
             // which since @shared/control-off-screen need not be the one on screen.
-            const writeWaiver = controlConfirmDecision(verb, ctlProject?.id)
+            // `--key` is never waived (`writeWaiverApplies`): a standing "type into terminals"
+            // waiver was given for prompts, and keys answer a CLI's own dialogs (folder trust, an
+            // approval). A person sees every key list before it is pressed.
+            const writeWaiver = writeConfirmDecision(args, ctlProject?.id)
             if (writeWaiver.via) {
               // A waived destructive action still ANNOUNCES itself, and names the waiver that let
               // it through. Losing the dialog must not mean losing the record.
@@ -16602,7 +16605,8 @@ export function Canvas() {
                   : `Agent "${srcTitle}" wants to send to ${args.node}:\n\n${args.text ?? ''}`,
               confirmLabel: keyList !== null ? 'Press' : 'Send',
               requestedBy: srcTitle,
-              waiveVerb: isWaivableVerb(verb) ? verb : undefined,
+              // No "don't ask again" on a key dialog: there is no waiver it could grant.
+              waiveVerb: isWaivableVerb(verb) && writeWaiverApplies(args) ? verb : undefined,
               waiveProjectId: ctlProject?.id,
               waiveProjectName: ctlProject?.name,
               expiresAt: confirmExpiresAt(Date.now()),

@@ -1082,7 +1082,8 @@ export function buildCanvasControlInstructions(shimPath: string): string {
     `  or its hex: ${nodeColorChoices()}. The agent names paint a node its CLI's own brand color.`,
     '- `write --node <id> --text "..."` / `close --node <id,id>` — type into / close nodes.',
     `  \`write --node <id> --key Down,Enter\` presses keys instead of typing text, for an agent's`,
-    `  own dialog (folder trust, a picker): ${controlKeyChoices()}. A failed \`write\` names why.`,
+    `  own dialog (folder trust, a picker): ${controlKeyChoices()}. The user is asked every time`,
+    '  (no waiver covers keys). A failed `write` names why.',
     '  `close` takes a COMMA LIST and asks about the whole list in ONE dialog, so close a finished',
     '  wave in a single call rather than one call per node. Every id must exist on the canvas: an',
     '  unknown one refuses the whole request and closes nothing.',
@@ -1726,8 +1727,9 @@ ${geometryGuidanceLines().join('\n')}
 - \`write --node <id> --text "..."\` — type text into a terminal node. (Asks the user to confirm.)
   \`write --node <id> --key Down,Enter\` presses keys instead, one at a time, for a dialog that
   takes no typed text (an agent's folder-trust prompt, a picker). Keys: ${controlKeyChoices()}.
-  Same confirm. A failed \`write\` says why (no session, the keys could not be delivered, the text
-  was pasted but not confirmed as submitted).
+  The user is asked about every key list, even where typing into terminals is waived: such a
+  dialog asks a person, so press only the answer the user gave you. A failed \`write\` says why
+  (no session, the keys could not be delivered, the text was pasted but not confirmed as submitted).
 - \`close --node <id,id>\` — close one node or several. \`--node\` takes a COMMA LIST, and the whole
   list is confirmed in ONE dialog — so when a wave of stations is finished, close them in a single
   call instead of one call per node (which asked the user once per node, and refused every call

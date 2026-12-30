@@ -32,3 +32,12 @@ describe('parseControlKeys', () => {
     expect(describeControlKeys([{ name: 'Down' }, { digit: '1' }, { name: 'Enter' }])).toBe('Down, 1, Enter')
   })
 })
+
+describe('writeWaiverApplies: a standing waiver never covers a key write', () => {
+  it('a text write may be waived, a key write may not (even an empty or invalid key list)', async () => {
+    const { writeWaiverApplies } = await import('./control-keys')
+    expect(writeWaiverApplies({ node: 'n', text: 'hi' })).toBe(true)
+    expect(writeWaiverApplies({ node: 'n', key: 'Enter' })).toBe(false)
+    expect(writeWaiverApplies({ node: 'n', key: '' })).toBe(false)
+  })
+})

@@ -6844,9 +6844,12 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   select menu never echoes text, so the settled paste is never confirmed, and the session host strips
   ESC). `--key Down,Enter` presses a closed set (Enter, Escape, Tab, the arrows, digits 1-9) through
   `PtyManager.sendKeys`, the phone's keyed-answer path, one key per write on tmux, SSH and the session
-  host; the phone's own vocabulary (`parseRelayKeys`) is unchanged. Same confirm and waiver as a text
-  write. A failed `write` now names its reason in `message`: the shim's text reply prints `message`
-  before `error`, and a bare `failed` there hid every cause.
+  host; the phone's own vocabulary (`parseRelayKeys`) is unchanged. **A key write is never
+  waived** (`writeConfirmDecision`, state/controlConfirmGate): the "Type into terminals" waiver was
+  given for prompts, and keys answer dialogs that ask a person (folder trust, an approval), so the
+  user sees every key list, with no "don't ask again" on that dialog. A failed `write` now names
+  its reason in `message`: the shim's text reply prints `message` before `error`, and a bare
+  `failed` there hid every cause.
 - **Context Link** — a node action gated by `CONTEXT_LINK_CAPABLE` (claude/codex/gemini/opencode/grok;
   custom agents + plain terminals excluded). **grok joined in 2026-09, and the file matters:** its
   readable conversation is `chat_history.jsonl`, NOT the `updates.jsonl` its own hook payloads

@@ -8,6 +8,7 @@ import {
   type ControlConfirmWaivers
 } from '@shared/control-confirm'
 import { resolvePermissionModeWithSource } from '@shared/agents/config'
+import { writeWaiverApplies } from '@shared/control-keys'
 
 import { useProjects } from './projects'
 import { useSettings } from './settings'
@@ -55,6 +56,19 @@ export function controlConfirmDecision(
     permissionMode: mode,
     permissionModeSource: source
   })
+}
+
+/**
+ * `write`'s decision. A `--text` write is `controlConfirmDecision('write', …)`; a `--key` write
+ * ALWAYS asks, whatever is waived (session, project, machine or Bypass), because keys answer a
+ * CLI's own dialog and those ask a person (`writeWaiverApplies`, @shared/control-keys). Decided
+ * here, beside the other waivers, so the dispatch is told what to do rather than left to remember.
+ */
+export function writeConfirmDecision(
+  args: Record<string, string | undefined>,
+  projectId?: string
+): ControlConfirmDecision {
+  return writeWaiverApplies(args) ? controlConfirmDecision('write', projectId) : { skip: false, via: null }
 }
 
 /**

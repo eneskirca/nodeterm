@@ -83,3 +83,19 @@ export function writeKeyRefusal(args: Record<string, string | undefined>): strin
   }
   return null
 }
+
+/**
+ * May a standing waiver of `write`'s confirm ("Agents may, without asking: Type into terminals",
+ * @shared/control-confirm) let THIS write through without a dialog? Never a `--key` write.
+ *
+ * The waiver was given for text typed at a prompt. Keys exist to answer a CLI's own dialog, and
+ * the dialogs they answer are the ones that ask a PERSON: Claude Code's folder-trust question (its
+ * yes lets the folder's files run code without asking), an agent's approval prompt. Under the
+ * waiver an orchestrating agent told a station "is waiting at its own dialog" could press the yes
+ * itself, which is the one thing the canvas's own trust dialog refuses to make waivable. So every
+ * key list is shown to the user first, whatever is waived.
+ */
+export function writeWaiverApplies(args: Record<string, string | undefined>): boolean {
+  return args.key === undefined
+}
+
