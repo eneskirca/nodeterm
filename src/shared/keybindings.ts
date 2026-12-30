@@ -181,8 +181,11 @@ export const COMMAND_DEFINITIONS: readonly CommandDefinition[] = [
     // Mirrors the current platform-blind handler; the typing guard keeps Backspace safe.
     defaultBindings: both('Delete', 'Backspace'),
     allowBareKey: true },
+  // allowInTerminal (issue #1399): the built-in Shift+1 gesture (lib/zoomShortcut.ts) must stand
+  // down in a terminal, where it types `!`, so a chord the user records here is the only
+  // single keystroke that reaches the overview from inside one. Ships unbound, so no shell loses a key by default.
   { id: 'canvas.fitAll', title: 'Fit all nodes in view', group: 'Canvas', scope: 'canvas',
-    defaultBindings: both() },
+    defaultBindings: both(), allowInTerminal: true },
   { id: 'canvas.tidy', title: 'Tidy canvas', group: 'Canvas', scope: 'canvas',
     // arrangeAllNodes self-guards (kanban open, <2 top-level nodes), same as the ⌘K/menu entries.
     defaultBindings: both('Cmd+Shift+A') },

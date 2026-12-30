@@ -17,7 +17,7 @@ function files(dir: string): string[] {
   })
 }
 
-const src = files(ROOT).map((p) => ({ p: p.slice(ROOT.length + 1), text: readFileSync(p, 'utf8').replace(/\r\n/g, '\n') }))
+const src = files(ROOT).map((p) => ({ p: p.slice(ROOT.length + 1).replace(/\\/g, '/'), text: readFileSync(p, 'utf8').replace(/\r\n/g, '\n') }))
 
 function sitesOf(pattern: RegExp): string[] {
   return src.flatMap(({ p, text }) =>

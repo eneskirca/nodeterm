@@ -294,8 +294,12 @@ three jobs. It never guards a frozen deadline's DATE — that is item 2's hazard
 
 ### O1: the allowance key pair
 
-`PROJECT_ALLOWANCE_PUBLIC_KEY` in `src/core/project-allowance-key.ts` ships as `''` until the owner
-generates the key pair:
+**Done 2026-12-28.** The private half is in the server's Dokploy env (boot logs
+`project-limit claims enabled`) and the public half is in `src/core/project-allowance-key.ts`.
+Releases up to and including v0.5.4 shipped `''` and stay unlimited (Accepted gaps).
+
+`PROJECT_ALLOWANCE_PUBLIC_KEY` in `src/core/project-allowance-key.ts` shipped as `''` until the owner
+generated the key pair:
 
 ```sh
 openssl genpkey -algorithm ed25519 -out allowance.pem && openssl pkey -in allowance.pem -pubout

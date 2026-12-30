@@ -130,10 +130,13 @@ describe('the mandatory policy', () => {
     expect(nextCardState(s, { type: 'progress', percent: 70 }).status).toMatchObject({ percent: 70 })
   })
 
-  it('never overrides ready or the manual download card', () => {
+  it('never overrides ready; the manual download card becomes required and keeps its link', () => {
     const p = { type: 'policy', policy: { mandatory: true, minSupported: '1.0.0' } } as const
     expect(run({ type: 'downloaded', version: '1.1.0' }, p).status.kind).toBe('downloaded')
-    expect(run({ type: 'available', version: '1.1.0', manual: true }, p).status.kind).toBe('manual')
+    expect(run({ type: 'available', version: '1.1.0', manual: true }, p).status).toMatchObject({
+      kind: 'required',
+      manualVersion: '1.1.0'
+    })
   })
 
   it('a real non-mandatory answer clears it; an empty read does not', () => {
@@ -175,5 +178,35 @@ describe('updated note', () => {
     s = nextCardState(s, { type: 'updatedExpired' })
     expect(s.status.kind).toBe('idle')
     expect(run({ type: 'checking' }, { type: 'updated', version: '1.1.0' }).status.kind).toBe('checking')
+  })
+})
+
+describe('automatic updates switched off (issue #898)', () => {
+  const mandatory = { type: 'policy', policy: { mandatory: true, minSupported: '1.0.0' } } as const
+  const manual = { type: 'available', version: '1.1.0', manual: true } as const
+
+  it('a mandatory update stays the required card whichever answer arrives first', () => {
+    for (const s of [run(mandatory, manual), run(manual, mandatory)]) {
+      expect(s.status).toMatchObject({ kind: 'required', minSupported: '1.0.0', manualVersion: '1.1.0' })
+      expect(nextCardState(s, { type: 'dismiss' }).status.kind).toBe('required')
+    }
+  })
+
+  it('a rolled-back minimum hands back the ordinary download card, not nothing', () => {
+    const s = run(manual, mandatory, { type: 'policy', policy: { mandatory: false, minSupported: '0.1.0' } })
+    expect(s.status).toMatchObject({ kind: 'manual', version: '1.1.0' })
+  })
+
+  it('switched back on: the required card stops offering the download page and shows progress', () => {
+    const s = run(mandatory, manual, { type: 'available', version: '1.1.0' })
+    expect(s.status).toEqual({ kind: 'required', minSupported: '1.0.0', percent: 0 })
+  })
+
+  it('a closed Download card does not silence the same version once it is being installed for the user', () => {
+    const closed = run(manual, { type: 'dismiss' })
+    expect(nextCardState(closed, manual).status.kind).toBe('idle') // a background repeat stays closed
+    const s = nextCardState(closed, { type: 'available', version: '1.1.0' })
+    expect(s.status.kind).toBe('available') // quiet, but the title-bar button follows it
+    expect(nextCardState(s, { type: 'downloaded', version: '1.1.0' }).status.kind).toBe('downloaded')
   })
 })

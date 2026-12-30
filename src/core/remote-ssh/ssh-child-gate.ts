@@ -28,6 +28,9 @@
 //  - **The terminals themselves.** A pty is spawned through node-pty, not through this runner, so
 //    a terminal never waits on a queue for a screen the user is looking at.
 //
+// And one thing it gates DIFFERENTLY: background work (`SshChildPriority`). Polls nobody is waiting
+// on stand in their own line, behind interactive children and inside a smaller share of the budget.
+//
 // The ceiling is per CONTROL PATH because that is what a `MaxSessions` limit is scoped to: one
 // connection. Two SSH projects on the same host have two masters and two independent budgets.
 
@@ -67,65 +70,133 @@ export function isMuxControlCommand(args: readonly string[]): boolean {
 }
 
 /**
+ * Which line a child waits in when its master's budget is full.
+ *
+ * `background` is for work nobody is waiting on — the remote context tail's transcript polls. WHY
+ * (measured 2026-12-26, an 86-terminal SSH project whose master sat at the host's `MaxSessions`, so
+ * every exec was a full ~1 s login): the polls alone asked for twice the execs six slots served
+ * (8.2/s against ~4.1/s), and with one strict FIFO the pane probe and the save in front of a new
+ * node's launch line each waited ~9 s behind polls of idle transcripts. A person saw a terminal
+ * open and its agent start half a minute later.
+ */
+export type SshChildPriority = 'interactive' | 'background'
+
+/** Slots of a master's budget that background children may never occupy, so interactive work
+ *  finds a slot at once instead of waiting for a poll to finish its login. */
+export const SSH_CHILD_INTERACTIVE_RESERVE = 2
+
+/** How long interactive arrivals may overtake a queued background child. Past it the child holds
+ *  its place in arrival order, so a long interactive burst delays a poll but cannot starve it. */
+export const SSH_CHILD_BACKGROUND_MAX_WAIT_MS = 5000
+
+interface Waiter {
+  grant: () => void
+  since: number
+}
+
+interface Bucket {
+  /** Children in flight, both classes. */
+  active: number
+  /** How many of those are background. */
+  activeBackground: number
+  interactive: Waiter[]
+  background: Waiter[]
+}
+
+/**
  * Per-control-path concurrency limiter for ssh exec children.
  *
- * FIFO within a bucket, so a queued read cannot be starved by later arrivals. A slot is always
- * released, including when the work throws — the runner this wraps resolves rather than rejects,
- * but a limiter that can leak a permit is a limiter that eventually wedges a whole project.
+ * Two lines per bucket, each FIFO. Interactive children are served first; a background child that
+ * has waited `SSH_CHILD_BACKGROUND_MAX_WAIT_MS` is served in arrival order instead, so neither line
+ * can be starved by later arrivals. Background children hold at most `limit - reserve` slots. A
+ * slot is always released, including when the work throws — the runner this wraps resolves rather
+ * than rejects, but a limiter that can leak a permit is a limiter that eventually wedges a whole
+ * project.
  */
 export class SshChildGate {
-  private active = new Map<string, number>()
-  private waiting = new Map<string, (() => void)[]>()
+  private buckets = new Map<string, Bucket>()
+  private backgroundLimit: number
+  private maxWaitMs: number
+  private now: () => number
 
-  constructor(private limit: number = SSH_CHILD_CONCURRENCY) {}
+  constructor(
+    private limit: number = SSH_CHILD_CONCURRENCY,
+    opts: { reserve?: number; backgroundMaxWaitMs?: number; now?: () => number } = {}
+  ) {
+    // Never zero: a budget too small to reserve anything must still run its polls.
+    this.backgroundLimit = Math.max(1, limit - (opts.reserve ?? SSH_CHILD_INTERACTIVE_RESERVE))
+    this.maxWaitMs = opts.backgroundMaxWaitMs ?? SSH_CHILD_BACKGROUND_MAX_WAIT_MS
+    this.now = opts.now ?? Date.now
+  }
 
   /** Run `fn` under this argv's budget. Mux control commands bypass the queue entirely. */
-  async run<T>(args: readonly string[], fn: () => Promise<T>): Promise<T> {
+  async run<T>(args: readonly string[], fn: () => Promise<T>, priority: SshChildPriority = 'interactive'): Promise<T> {
     if (isMuxControlCommand(args)) return fn()
     const key = controlPathOf(args) ?? ''
-    await this.acquire(key)
+    await this.acquire(key, priority)
     try {
       return await fn()
     } finally {
-      this.release(key)
+      this.release(key, priority)
     }
   }
 
   /** In-flight children for a control path — for tests and diagnostics. */
   inFlight(controlPath: string): number {
-    return this.active.get(controlPath) ?? 0
+    return this.buckets.get(controlPath)?.active ?? 0
   }
 
-  /** Children queued behind the limit for a control path. */
+  /** Children queued behind the limit for a control path, both classes. */
   queued(controlPath: string): number {
-    return this.waiting.get(controlPath)?.length ?? 0
+    const b = this.buckets.get(controlPath)
+    return b ? b.interactive.length + b.background.length : 0
   }
 
-  private acquire(key: string): Promise<void> {
-    const n = this.active.get(key) ?? 0
-    if (n < this.limit) {
-      this.active.set(key, n + 1)
-      return Promise.resolve()
+  private acquire(key: string, priority: SshChildPriority): Promise<void> {
+    let b = this.buckets.get(key)
+    if (!b) {
+      b = { active: 0, activeBackground: 0, interactive: [], background: [] }
+      this.buckets.set(key, b)
     }
+    const bucket = b
     return new Promise<void>((resolve) => {
-      const q = this.waiting.get(key)
-      if (q) q.push(resolve)
-      else this.waiting.set(key, [resolve])
+      const line = priority === 'background' ? bucket.background : bucket.interactive
+      line.push({ grant: resolve, since: this.now() })
+      this.drain(key, bucket)
     })
   }
 
-  private release(key: string): void {
-    const q = this.waiting.get(key)
-    const next = q?.shift()
-    if (next) {
-      if (q && q.length === 0) this.waiting.delete(key)
-      // The permit is handed straight to the waiter — `active` never dips, so a burst cannot
-      // slip past the limit in the gap between one child finishing and the next starting.
-      next()
-      return
+  private release(key: string, priority: SshChildPriority): void {
+    const b = this.buckets.get(key)
+    if (!b) return
+    b.active--
+    if (priority === 'background') b.activeBackground--
+    // Decrement and refill in ONE synchronous step — a burst cannot slip past the limit in a gap
+    // between one child finishing and the next starting.
+    this.drain(key, b)
+  }
+
+  /** Hand every free slot to the waiter entitled to it. */
+  private drain(key: string, b: Bucket): void {
+    while (b.active < this.limit) {
+      const interactive = b.interactive[0]
+      const background = b.activeBackground < this.backgroundLimit ? b.background[0] : undefined
+      const backgroundFirst =
+        background !== undefined &&
+        (interactive === undefined ||
+          (this.now() - background.since >= this.maxWaitMs && background.since <= interactive.since))
+      const next = backgroundFirst ? b.background.shift() : b.interactive.shift()
+      if (!next) break
+      b.active++
+      if (backgroundFirst) b.activeBackground++
+      next.grant()
     }
-    const n = (this.active.get(key) ?? 1) - 1
-    if (n <= 0) this.active.delete(key)
-    else this.active.set(key, n)
+    if (b.active === 0 && b.interactive.length === 0 && b.background.length === 0) this.buckets.delete(key)
   }
 }
+
+/** One concurrency budget per ControlMaster, shared by every ssh exec child that goes through a
+ *  gate in this process: main's runner (`initSshProject`) and the kill a respawn owes
+ *  (`PtyManager.settleOwedKillBeforeSpawn`). In core, and one instance, because a limit held in two
+ *  places is two limits; module-level so a manager rebuilt in a test does not hand a host two. */
+export const sshChildGate = new SshChildGate()

@@ -100,6 +100,12 @@ const run = (
         resolve({ code: typeof code === 'number' ? code : 1, stdout, stderr })
       }
     )
+    // Most of these command lines never read their stdin, and a short one can exit before this
+    // process gets to the `end()` below (a loaded machine is enough). The write then fails with
+    // EPIPE, which Node delivers as an 'error' EVENT on the stream, not as a throw: unheard, it is
+    // an uncaught exception that fails the whole run while every test passes. The exit code and the
+    // output are what these tests judge, so a stdin nobody read is not an error here.
+    child.stdin?.on('error', () => {})
     child.stdin?.end(opts.stdin ?? '')
   })
 

@@ -11,13 +11,36 @@ Owner decisions: hook-fed; its own mini panel with a "Go" button that opens the 
 
 One BrowserWindow: `{frame:false, transparent:true, hasShadow:false, resizable:false,
 alwaysOnTop:true, focusable:false, skipTaskbar:true}` + `setAlwaysOnTop(true,'screen-saver')` +
-`setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true})` + `setIgnoreMouseEvents(true,
-{forward:true})`. Its own renderer entry `hud.html` (add to electron.vite.config.ts
-`renderer.input`) sharing the existing preload plus a small HUD-specific API.
+`setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true,skipTransformProcessType:true})` +
+`setIgnoreMouseEvents(true,{forward:true})`. Its own renderer entry `hud.html` (add to
+electron.vite.config.ts `renderer.input`) sharing the existing preload plus a small HUD-specific API.
+
+- **`skipTransformProcessType` is load-bearing (issue #1470).** Without it, Electron answers
+  `visibleOnFullScreen` by turning the whole app into a UI element (`Browser::DockHide()`): the
+  Dock tile, the menu bar and the app-switcher entry go away. The window is `type:'panel'`, which
+  joins every Space and full-screen Spaces by its own window class, so the app's process type
+  never needs to change. Pinned by `src/main/notch-hud.dock.test.ts`.
 
 - **Geometry** is the pure `hudGeometry` (`notch-hud-geometry.ts`, unit-tested); the controller
-  only feeds it `screen.getPrimaryDisplay()` — the PRIMARY display's LIVE bounds on every call,
-  never a cached rectangle. The window spans the full top edge (`bounds`,
+  only feeds it the display chosen by the pure `pickHudDisplay` (same file) — its LIVE bounds on
+  every call, never a cached rectangle. **Which display: the one whose notch we can DETECT, primary
+  or not, else the primary one** (issue #1277: with an external display primary, the HUD used to
+  leave the notch and float on the external as a pill).
+
+  | displays | HUD on | shape (side center, offset 0) |
+  |---|---|---|
+  | notched built-in only | built-in | fused |
+  | notched built-in + external, either one primary | built-in | fused |
+  | external only (lid closed) | primary | pill |
+  | built-in without a notch + external | primary | pill |
+  | external primary, no menu bar on the built-in ("Displays have separate Spaces" off) | primary | pill |
+
+  The last row is why the rule is not simply "the built-in display": without a reserved strip the
+  notch is undetectable, and a pill placed there would sit behind it. The side and offset settings
+  do not take part in the choice, so moving a slider never moves the capsule to another
+  monitor.
+
+  The window spans the full top edge (`bounds`,
   `y = bounds.y`), sized to `bar + HUD_WINDOW_HEIGHT` (+ a positive vertical offset, so a lowered
   panel is not clipped) so the EXPANDED box clears the top strip in
   either layout; we never resize the frame except for that offset (`setTunables` → `reposition`).

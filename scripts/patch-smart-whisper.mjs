@@ -49,6 +49,14 @@
  *   a separate bug, the second patch above. The fix starts from
  *   whisper_context_default_params(), exactly what whisper.cpp's own examples do.
  *
+ * FOURTH PATCH: _GNU_SOURCE for C files (Linux, GCC 14+)
+ *   ggml.c calls CPU_ZERO, getcpu and pthread_setaffinity_np, which glibc declares only under
+ *   _GNU_SOURCE. whisper.cpp's CMake build defines it, binding.gyp does not, and GCC 14 made an
+ *   implicit declaration an error. gyp's `cflags_c` reaches C files only (g++ already defines it)
+ *   and the Xcode/MSVC generators ignore it. This covers our electron-rebuild, NOT smart-whisper's
+ *   own install script, which compiles the pristine package before any root script runs: a fresh
+ *   `npm install` on GCC 14+ still needs CFLAGS=-D_GNU_SOURCE.
+ *
  * GUARD: src/core/speech/smart-whisper-patch.test.ts asserts every marker is present in the
  * installed sources. If it is red, your node_modules is unpatched — run `npm run rebuild`.
  */
@@ -104,19 +112,25 @@ const PARAMS_REPLACE =
   '    whisper_context_params params = whisper_context_default_params();\n' +
   '    params.use_gpu'
 
+export const GNU_SOURCE_MARKER = 'NODETERM-PATCH(smart-whisper-gnu-source)'
+
+/** One match per target: the baseline, plus the AVX2 variant once that patch is in. */
+const GNU_SOURCE_FIND = /^( *)'cflags_cc!': \[ '-fno-exceptions' \],\n/gm
+
 /** Patches the smart-whisper package in `dir`. Returns 'patched' | 'already-patched'. */
 export function patchSmartWhisper(dir) {
   const gypPath = path.join(dir, 'binding.gyp')
   const jsPath = path.join(dir, 'dist', 'index.js')
-  const gyp = fs.readFileSync(gypPath, 'utf8')
+  let gyp = fs.readFileSync(gypPath, 'utf8')
   const js = fs.readFileSync(jsPath, 'utf8')
   const modelPath = path.join(dir, 'src', 'binding', 'model.cc')
   const model = readOrFail(modelPath, 'src/binding/model.cc')
   const gypDone = gyp.includes(PATCH_MARKER)
+  const gnuDone = gyp.includes(GNU_SOURCE_MARKER)
   const jsDone = js.includes(PATCH_MARKER)
   const metalDone = js.includes(METAL_MARKER)
   const modelDone = model.includes(CTX_PARAMS_MARKER)
-  if (gypDone && jsDone && metalDone && modelDone) return 'already-patched'
+  if (gypDone && gnuDone && jsDone && metalDone && modelDone) return 'already-patched'
 
   if (!modelDone) {
     expectOnce(model, PARAMS_FIND, 'model.cc context params')
@@ -156,8 +170,15 @@ export function patchSmartWhisper(dir) {
       `      'targets': [\n${variant}\n      ],\n` +
       `    }],\n` +
       `  ],\n`
-    fs.writeFileSync(gypPath, gyp.replace(GYP_FIND, `    }\n  ],\n${conditions}}`))
+    gyp = gyp.replace(GYP_FIND, `    }\n  ],\n${conditions}}`)
   }
+
+  // After the variant patch, so a package patched by an older version gets it in both targets too.
+  if (!gnuDone) {
+    if (gyp.match(GNU_SOURCE_FIND)?.length !== 2) fail('binding.gyp cflags_cc!', 'expected one per target')
+    gyp = gyp.replace(GNU_SOURCE_FIND, `$&$1'cflags_c': [ '-D_GNU_SOURCE' ], # ${GNU_SOURCE_MARKER}\n`)
+  }
+  if (!gypDone || !gnuDone) fs.writeFileSync(gypPath, gyp)
   return 'patched'
 }
 

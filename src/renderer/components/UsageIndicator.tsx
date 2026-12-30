@@ -1,5 +1,5 @@
 import { usageDiagnosticLines } from '../lib/usageDiagnostic'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { UsageOrganization } from './UsageOrganization'
 import { IconReload } from './icons'
 import type { ClaudeUsage, ProviderUsage, RemoteAccountUsage, UsageLimit } from '@shared/types'
@@ -36,7 +36,8 @@ import {
   providerPillSegments
 } from '@shared/usage-limits'
 import { systemAccountDisplay } from '../state/workspace'
-import { noteRemoteSystemEmails } from '../state/systemAccount'
+import { noteRemoteSystemEmails, useSystemAccount } from '../state/systemAccount'
+import { noteClaudeAccountUsage, noteRemoteClaudeAccountUsage } from '../state/managedAccountEmail'
 
 /** Grace period before a hover-opened popover closes, so the pointer can cross the pill's own
  *  gap (or clip a corner en route elsewhere) without the panel flickering shut. */
@@ -370,10 +371,22 @@ export function UsageIndicator({
   /** The bulk move in flight, if any (Canvas owns it; see `MoveSessionsControl`). */
   accountMove?: AccountMoveProgress | null
 }): JSX.Element | null {
-  const [usage, setUsage] = useState<ClaudeUsage | null>(null)
+  const [usage, setUsageState] = useState<ClaudeUsage | null>(null)
+  // The system email is shown from the shared store, never from this snapshot: the store keeps a
+  // known email through a failed read, and the tab bar, chips and Settings must say the same.
+  const systemEmail = useSystemAccount((s) => s.email)
+  const setUsage = useCallback((u: ClaudeUsage): void => {
+    setUsageState(u)
+    useSystemAccount.getState().noteLocal(u)
+  }, [])
   const [open, setOpen] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
-  const [acctUsage, setAcctUsage] = useState<Record<string, ClaudeUsage | null>>({})
+  const [acctUsage, setAcctUsageState] = useState<Record<string, ClaudeUsage | null>>({})
+  // A managed account's read names its login too: the saved email the rest of the app shows follows.
+  const setAcctUsage = useCallback((id: string, u: ClaudeUsage | null): void => {
+    setAcctUsageState((m) => ({ ...m, [id]: u }))
+    noteClaudeAccountUsage(id, u)
+  }, [])
   const [providers, setProviders] = useState<ProviderUsage[]>([])
   const [remote, setRemote] = useState<RemoteAccountUsage[]>([])
   const popRef = useRef<HTMLDivElement>(null)
@@ -447,7 +460,7 @@ export function UsageIndicator({
       id: undefined,
       label: scopeHostKey
         ? `System account (${scopeHostKey})`
-        : systemAccountDisplay(systemLabelSetting, usage?.email)
+        : systemAccountDisplay(systemLabelSetting, systemEmail)
     }
     const targets = [
       systemTarget,
@@ -480,7 +493,7 @@ export function UsageIndicator({
   useEffect(() => {
     void window.nodeTerminal.usage.fetch().then(setUsage)
     return window.nodeTerminal.usage.onUpdate(setUsage)
-  }, [])
+  }, [setUsage])
 
   // Fetched once on mount and again whenever the popover opens (the service caches, so the
   // second call is usually free). On mount rather than popover-only because the pill itself
@@ -496,6 +509,12 @@ export function UsageIndicator({
       cancelled = true
     }
   }, [open])
+
+  // Opening the popover re-reads the system account too: a `claude /login` finished since the last
+  // read shows here at once. Main answers from its cache unless the login on disk changed.
+  useEffect(() => {
+    if (open && scope.kind === 'local') void window.nodeTerminal.usage.fetch().then(setUsage).catch(() => {})
+  }, [open, scope.kind, setUsage])
 
   // Remote (SSH host) Claude accounts, for THIS project's host only. Same cadence as
   // `providers` — mount, popover open — plus the moment the project's connection comes up
@@ -521,6 +540,7 @@ export function UsageIndicator({
       if (cancelled) return
       setRemote(rows)
       noteRemoteSystemEmails(rows)
+      noteRemoteClaudeAccountUsage(rows)
     })
     return () => {
       cancelled = true
@@ -534,13 +554,13 @@ export function UsageIndicator({
     let cancelled = false
     for (const a of accounts) {
       void window.nodeTerminal.usage.fetch(a.id).then((u) => {
-        if (!cancelled) setAcctUsage((m) => ({ ...m, [a.id]: u }))
+        if (!cancelled) setAcctUsage(a.id, u)
       })
     }
     return () => {
       cancelled = true
     }
-  }, [open, accounts, scope.kind])
+  }, [open, accounts, scope.kind, setAcctUsage])
 
   // The LOCAL managed default's snapshot, kept fresh while the popover is CLOSED too — the pill
   // spells it out. (The popover's per-account fetch above only runs while open.)
@@ -550,7 +570,7 @@ export function UsageIndicator({
     let cancelled = false
     const load = (): void => {
       void window.nodeTerminal.usage.fetch(localDefaultId).then((u) => {
-        if (!cancelled) setAcctUsage((m) => ({ ...m, [localDefaultId]: u }))
+        if (!cancelled) setAcctUsage(localDefaultId, u)
       })
     }
     load()
@@ -559,7 +579,7 @@ export function UsageIndicator({
       cancelled = true
       window.clearInterval(timer)
     }
-  }, [localDefaultId])
+  }, [localDefaultId, setAcctUsage])
 
   // Close the popover on an outside click.
   useEffect(() => {
@@ -602,7 +622,7 @@ export function UsageIndicator({
     defaultAccountId,
     defaultUsage: localDefaultId && !hidden.has('claude') ? (acctUsage[localDefaultId] ?? null) : null
   })
-  const claudeUsage = scoped.claude
+  const claudeUsage = scoped.claude && { ...scoped.claude, email: systemEmail }
   const visibleProviders = scoped.providers
   const visibleRemote = scoped.remote
 
@@ -611,7 +631,14 @@ export function UsageIndicator({
   // Claude alone, which is what this did, left a Codex-only user with no pill at all.
   const enabled = enabledProviders([...visibleProviders,
     ...visibleRemote.flatMap(r => r.provider === 'codex' ? [r.usage] : [])])
-  if (!hasAnyUsage(claudeUsage, visibleProviders, visibleRemote) && scoped.pillLimits.length === 0)
+  // The local managed/linked Claude rows on show. They keep the control mounted by themselves:
+  // with no system login, ⟳ is the only way back for one whose login expired.
+  const accountRows = scope.kind === 'local' && !hidden.has('claude') ? accounts : []
+  if (
+    !hasAnyUsage(claudeUsage, visibleProviders, visibleRemote) &&
+    scoped.pillLimits.length === 0 &&
+    accountRows.length === 0
+  )
     return null
   // Name the identity when the pill shows a managed account, so its numbers are never read as the
   // system account's. The system identity stays unlabelled — exactly the pill as it always was.
@@ -625,7 +652,6 @@ export function UsageIndicator({
 
   // On an SSH project these are the HOST's limits — same shape, same labels, read somewhere else.
   const limits = scoped.pillLimits
-  const status = claudeUsage?.status ?? visibleRemote[0]?.usage.status ?? 'unavailable'
   const hasData = limits.length > 0 || enabled.length > 0
   const fetching = refreshing
   const providerError = visibleProviders.some((p) => p.status === 'error') ||
@@ -633,6 +659,8 @@ export function UsageIndicator({
   const claudeError = claudeUsage?.status === 'error' ||
     visibleRemote.some(r => r.provider !== 'codex' && r.usage.status === 'error')
   const isError = claudeError || providerError
+  // Only for a pill with nothing else to say; beside real numbers a row's failure stays in its row.
+  const accountError = accountRows.some((a) => acctUsage[a.id]?.status === 'error')
   // The pill leads with whatever is closest to biting, so a scoped model cap that is nearly
   // exhausted can't hide behind a comfortable 5h window. Considers every enabled provider, not
   // just Claude, so an exhausted Codex window drives the bar too.
@@ -654,21 +682,23 @@ export function UsageIndicator({
           .catch((): RemoteAccountUsage[] => [])
         if (remoteScope.current === requestedScope) setRemote(rows)
         noteRemoteSystemEmails(rows)
+        noteRemoteClaudeAccountUsage(rows)
       } else {
         // The other providers sit behind the same debounce, so a stale failure (an expired token
         // the CLI has since renewed) would otherwise stay on screen until it runs out. Settled
-        // separately: one read failing must not throw away the others' fresh answers.
-        const [sys, def, ps] = await Promise.allSettled([
-          window.nodeTerminal.usage.refresh(),
-          localDefaultId ? window.nodeTerminal.usage.refresh(localDefaultId) : Promise.resolve(null),
-          window.nodeTerminal.usage.providers(true)
+        // separately: one read failing must not throw away the others' fresh answers, and each
+        // lands as it arrives — an account whose login core has to renew first takes seconds.
+        // Every local account row, popover open or not: this click is the only thing that renews
+        // an expired one. Not while Claude is hidden — there are no account rows to refresh then.
+        await Promise.allSettled([
+          window.nodeTerminal.usage.refresh().then(setUsage),
+          ...accountRows.map((a) =>
+            window.nodeTerminal.usage
+              .refresh(a.id)
+              .then((u) => setAcctUsage(a.id, u))
+          ),
+          window.nodeTerminal.usage.providers(true).then(setProviders)
         ])
-        if (sys.status === 'fulfilled') setUsage(sys.value)
-        if (localDefaultId && def.status === 'fulfilled' && def.value) {
-          const fresh = def.value
-          setAcctUsage((m) => ({ ...m, [localDefaultId]: fresh }))
-        }
-        if (ps.status === 'fulfilled') setProviders(ps.value)
       }
     } finally {
       setRefreshing(false)
@@ -713,8 +743,11 @@ export function UsageIndicator({
   let pillBody: JSX.Element
   if (!hasData && fetching) {
     pillBody = <span className="usage-pill__dim usage-pill__pulse">···</span>
-  } else if (!hasData && isError) {
+  } else if (!hasData && (isError || accountError)) {
     pillBody = <span className="usage-pill__dim">⚠</span>
+  } else if (!hasData && !pillAccountLabel) {
+    // Mounted for the account rows alone, whose numbers live in the popover: never an empty pill.
+    pillBody = <span className="usage-pill__dim">Usage</span>
   } else {
     pillBody = (
       <>

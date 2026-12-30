@@ -170,12 +170,15 @@ from anywhere. Single-user auth (password + secure cookie), a WebSocket bridge, 
 exact same renderer as the desktop app.
 
 ```bash
-npm run server:dev     # build + serve; open http://127.0.0.1:8443 and set a password
+npm ci --ignore-scripts   # Linux host: dependencies without the desktop app's Electron step
+npm rebuild node-pty      # compile the terminal's native module for this Node
+npm run server:dev        # build + serve; open the setup link it prints and choose a password
 ```
 
 Terminals, files/editor/diff, the full git panel, the kanban board, and agent-status
 badges all work in the browser today. See [`docs/SERVER.md`](./docs/SERVER.md) for the
-quickstart, security model, and current limitations.
+quickstart (host requirements — Node 22 and tmux — and the macOS install), security model,
+and current limitations.
 
 #### 🔔 Get push notifications from any SSH host
 

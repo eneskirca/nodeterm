@@ -1,3 +1,5 @@
+import { stripIpcPrefix } from './hostedTeam'
+
 /** Pure rules for the renderer's whole-workspace autosave: when the debounce may be armed, how
  *  long it waits, and what the user is told when a save does not land.
  *
@@ -107,4 +109,51 @@ export function saveFailureMessage(delivery: SaveDelivery | undefined): string |
     `Canvas changes are NOT being saved — ${tries} refused and nothing will retry on its own. ` +
     'Cards opened since then will be gone on reload; your terminals keep running either way.'
   )
+}
+
+/**
+ * Whether a whole-workspace save may be SENT at all: only once this renderer has hydrated its
+ * projects from the boot load. Before that the store is empty, and every save is the whole
+ * workspace — so a debounce or a `writeDisk()` that fired while a reloaded tab's load was still in
+ * flight (or after it failed) sent `projects: []`, which the core used to read as "delete every
+ * project" (issue #1468 follow-up: several Server Edition tabs emptied the index five times in two
+ * days). The core now refuses to drop a project its client never loaded; this keeps the renderer
+ * from asking in the first place. Nothing is lost by waiting: an edit cannot predate the canvas.
+ */
+export function canSendWorkspaceSave(hydrated: boolean): boolean {
+  return hydrated
+}
+
+/** Retry delay for a boot `workspace.load()` that rejected, by attempts already made: 1 s doubling
+ *  to a 10 s cap, without end. Unlike a save a load writes nothing, and a tab with no projects is
+ *  useless, so it keeps asking until it gets an answer. */
+export function workspaceLoadRetryDelay(attemptsMade: number): number {
+  return Math.min(1000 * 2 ** Math.max(0, attemptsMade - 1), 10_000)
+}
+
+export const WORKSPACE_LOAD_RETRY_TEXT = 'Could not load your projects — retrying…'
+
+/** How much of the core's reason the notice shows: a path and an errno fit, a stack does not. */
+const LOAD_FAILURE_REASON_MAX = 300
+
+/**
+ * The sticky notice for a boot `workspace.load()` that rejected: the retry line, what it means for
+ * this window, and the reason the core gave. The reason is the point. The usual cause is one that
+ * never heals by itself (an index this user may not read, a path that is a directory), and
+ * "retrying…" alone reads the same on the first second and the third day, with nothing to act on.
+ * It names the file, which is the owner's own: only the app's own window and a signed-in browser
+ * tab run this load. Meanwhile the window holds an empty store and every save is refused
+ * (`canSendWorkspaceSave`), so whatever is built in it is replaced when the load answers.
+ */
+export function workspaceLoadRetryNotice(err: unknown): string {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : ''
+  const reason = stripIpcPrefix(raw).replace(/\s+/g, ' ').trim()
+  const shown = reason.length > LOAD_FAILURE_REASON_MAX ? `${reason.slice(0, LOAD_FAILURE_REASON_MAX)}…` : reason
+  const text = `${WORKSPACE_LOAD_RETRY_TEXT} Nothing you do in this window is saved until they load.`
+  return shown ? `${text} (${shown})` : text
+}
+
+/** Whether a notice's text is the load-failure notice, whatever reason it carries. */
+export function isWorkspaceLoadRetryNotice(text: string | undefined): boolean {
+  return text?.startsWith(WORKSPACE_LOAD_RETRY_TEXT) === true
 }

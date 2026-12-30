@@ -14,6 +14,7 @@ import { isLaunchShell } from '@shared/agents/pane'
 import { createLaunchWriter, deliverInitialLaunch, launchCommand, registerLaunchWriter } from '../terminal/launch-command'
 import { trustsFreshShell } from '@shared/launch-trust'
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { sessionNameFromTitle } from '../lib/sessionTitle'
 import { NODE_MIN_SIZES } from '../lib/nodeSizing'
 import {
   Handle,
@@ -107,7 +108,7 @@ import {
   applyLiveOptions,
   xtermOptionsFromSettings,
   SHIFT_ENTER_SEQ,
-  CO_ATTACH_MOUSE_SEQ,
+  coAttachModesSeq,
   CO_ATTACH_ALT_SCREEN_SEQ,
   type SessionLife
 } from '../terminal/terminal-config'
@@ -195,7 +196,6 @@ import {
   decideHibernateExit,
   decideWakeResume,
   wakeRefusalReason,
-  wakeVerdictIsTransient,
   type WakeVerdict
 } from '../terminal/wake-identity'
 import {
@@ -230,7 +230,14 @@ import {
   LIVENESS_POLL_MS,
   LIVENESS_QUERY_MS
 } from '../terminal/agent-liveness'
-import { shouldAutoWake, shouldColdResume } from '../terminal/hibernation-policy'
+import {
+  remoteHibernationAllowed,
+  remoteSessionWatchedElsewhere,
+  shouldAutoWake,
+  shouldColdResume,
+  sshReadyForEco,
+  sshReadyToWake
+} from '../terminal/hibernation-policy'
 import { skipsColdResume, takeColdResumeSkip } from '../terminal/handed-off-resume'
 import { coldSelfHealVerdict } from '../terminal/cold-self-heal'
 import { WakeInputBuffer } from '../terminal/wake-input-buffer'
@@ -261,11 +268,10 @@ import { ContextMeter } from '../components/ContextMeter'
 import { RemoteControlButton } from '../components/RemoteControlButton'
 import { isZoomModifierHeld } from '../lib/zoomModifier'
 import { HoverGuard } from './HoverGuard'
+import { useHoverDwell } from './useHoverDwell'
 import {
   dwellBlursForeignTerminal,
   focusDrivesGuard,
-  hoverTakesKeyboard,
-  pointerLeaveRearmsGuard,
   resolveFocusFollowsPointer
 } from '../lib/terminalFocusMode'
 import { XTERM_INPUT_CLASS } from '../lib/keyContext'
@@ -331,7 +337,6 @@ import {
   capabilityAgentId,
   type AgentId
 } from '@shared/agents/config'
-import { withPermissionMode } from '@shared/agents/approval-mode'
 import { assembleResumeCommand } from '@shared/agents/launch'
 import { agentEnvSnapshot } from '@renderer/lib/agentEnv'
 import { normalizedAgentModel } from '@shared/agents/model-gateway'
@@ -351,7 +356,7 @@ import {
   terminalShortcutPolicy
 } from '../lib/keybindingOverrides'
 import { matchesShortcut } from '@shared/shortcut'
-import { hintLabel, isWindowsPlatform, isMacPlatform } from '@shared/platform-utils'
+import { isWindowsPlatform, isMacPlatform } from '@shared/platform-utils'
 import { ColumnPill } from '../components/kanban/ColumnPill'
 import { NodeCommentsPanel } from '../components/kanban/NodeCommentsPanel'
 import { AgentMascot } from './AgentMascot'
@@ -1154,15 +1159,21 @@ function setSessionReady(nodeId: string, ready: boolean): void {
 const offscreenNodes = new Set<string>()
 
 /**
- * Nodes whose session runs on ANOTHER machine (SSH project terminal, relay/remote-server tab).
- * Published by the node itself, because the answer is a union of two independent facts only it can
- * see (`offscreenRemoteRef`). Read by the hibernation sweep at PLAN time — see the policy's
- * `remote` field for why excluding these only at the exit was not enough.
+ * Nodes whose session runs on ANOTHER machine (SSH project terminal, relay/remote-server tab), with
+ * the two facts Eco needs to tell them apart: whether the core is a relay peer, and which SSH
+ * connection scope the pane runs over (null when it does not run in a remote tmux over a
+ * ControlMaster of this machine). Published by the node itself, because the answer is a union of
+ * independent facts only it can see (`offscreenRemoteRef`). Read by the hibernation sweep at PLAN
+ * time — see the policy's `remote` field for why deciding only at the exit was not enough.
  */
-const remoteNodes = new Set<string>()
+interface NodeRemote {
+  relay: boolean
+  sshScope: string | null
+}
+const remoteNodes = new Map<string, NodeRemote>()
 
-function setNodeRemote(nodeId: string, remote: boolean): void {
-  if (remote) remoteNodes.add(nodeId)
+function setNodeRemote(nodeId: string, remote: NodeRemote | null): void {
+  if (remote) remoteNodes.set(nodeId, remote)
   else remoteNodes.delete(nodeId)
 }
 
@@ -1170,6 +1181,32 @@ function setNodeRemote(nodeId: string, remote: boolean): void {
  *  reported is local until it says otherwise; the exit closure re-asks at fire time regardless). */
 export function isNodeRemote(nodeId: string): boolean {
   return remoteNodes.has(nodeId)
+}
+
+/** Is this node's core a relay / remote-server tab's peer? */
+export function isNodeRelay(nodeId: string): boolean {
+  return !!remoteNodes.get(nodeId)?.relay
+}
+
+/** Can Eco reach this SSH node's pane right now, with live hook evidence? (`sshReadyForEco`) */
+export function isNodeRemoteReady(nodeId: string): boolean {
+  return sshScopeReadyForEco(remoteNodes.get(nodeId)?.sshScope ?? null)
+}
+
+/** When this SSH node's connection last became ready (`readySinceByProject`); undefined otherwise. */
+export function nodeRemoteReadySince(nodeId: string): number | undefined {
+  const scope = remoteNodes.get(nodeId)?.sshScope
+  return scope ? useSshConn.getState().readySinceByProject[scope] : undefined
+}
+
+function sshScopeReadyForEco(scope: string | null): boolean {
+  if (!scope) return false
+  const s = useSshConn.getState()
+  return sshReadyForEco({
+    status: s.statusByProject[scope],
+    hookEndpointPath: s.byProject[scope]?.hookEndpointPath,
+    hookTunnelLost: s.hookTunnelLostByProject[scope]
+  })
 }
 
 /**
@@ -1430,7 +1467,6 @@ export function TerminalNode({
   const transport = transportRef.current
   // Scoped selectors (not the whole settings object) so this node only re-renders when a
   // field it actually uses changes — not on every unrelated settings edit.
-  const panHoverDelay = useSettings((s) => s.settings.panHoverDelay)
   // Issue #757: does the keyboard follow the pointer (hover dwell in, mouseleave out — the default)
   // or a click (Mac-style: the clicked terminal keeps it until focus really moves elsewhere)? Read
   // live, so toggling it in Settings applies to every mounted node without a remount.
@@ -1598,9 +1634,11 @@ export function TerminalNode({
   // already re-run on what "covered" reads — the board flag and focus mode. See
   // `terminal/board-render-pause.ts`.
   const [boardPauseSlot] = useState(createBoardPauseSlot)
-  const dwellRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [showColors, setShowColors] = useState(false)
-  const [armed, setArmed] = useState(true)
+  // The hover guard, shared with every other node body that takes the wheel (#1390).
+  const { armed, setArmed, cancelDwell, onBodyEnter, onBodyLeave, onGuardPress } = useHoverDwell(() =>
+    takeKeyboardByDwell()
+  )
   const [dropping, setDropping] = useState(false)
   // Overlay while dropped files upload to an SSH host (scp is seconds-long with zero feedback);
   // doubles as a brief "Upload failed" flash when nothing made it.
@@ -1938,15 +1976,27 @@ export function TerminalNode({
   // belongs here, at the one call site that means it. A ref because a project can BECOME an SSH
   // project long after the lifecycle run that would otherwise have captured the answer.
   const offscreenRemoteRef = useRef(false)
-  offscreenRemoteRef.current = remoteSession || offscreenCoreIsRemote(session.source)
+  const relaySession = offscreenCoreIsRemote(session.source)
+  const relaySessionRef = useRef(false)
+  relaySessionRef.current = relaySession
+  offscreenRemoteRef.current = remoteSession || relaySession
+  // The connection scope Eco asks about for an SSH-project terminal: the ControlMaster its remote
+  // tmux pane runs over. Null for a relay tab (its host dials, not this machine) and for a node that
+  // does not run in a remote tmux (a plain `ssh` pty), so neither can ever read as ready.
+  const ecoSshScopeRef = useRef<string | null>(null)
+  ecoSshScopeRef.current =
+    !relaySession && data.sshRemoteTmux && data.ssh
+      ? sshConnectionScope(data.ssh as SshConnection)
+      : null
   // …and published for the hibernation sweep, which needs the same answer at PLAN time (see the
-  // policy's `remote` field: excluding these only at the exit let two remote nodes occupy both
-  // batch slots forever). Re-published whenever it changes — a local project can become an SSH one.
+  // policy's `remote` field: deciding only at the exit let two remote nodes occupy both batch slots
+  // forever). Re-published whenever it changes — a local project can become an SSH one.
   const nodeIsRemote = offscreenRemoteRef.current
+  const ecoSshScope = ecoSshScopeRef.current
   useEffect(() => {
-    setNodeRemote(id, nodeIsRemote)
-    return () => setNodeRemote(id, false)
-  }, [id, nodeIsRemote])
+    setNodeRemote(id, nodeIsRemote ? { relay: relaySession, sshScope: ecoSshScope } : null)
+    return () => setNodeRemote(id, null)
+  }, [id, nodeIsRemote, relaySession, ecoSshScope])
   const canMoveIntoWorktree =
     !!parentWtPath &&
     !parentWtStale &&
@@ -2113,6 +2163,18 @@ export function TerminalNode({
         wakeInFlightRef.current = false
       })
   }
+  // An SSH wake refused because the master was down (`sshReadyToWake`) gets its retry here: when
+  // the connection comes back, a hibernated node the user is looking at asks again. Fired on the
+  // transition only — the first observed value belongs to the mount timer below.
+  const ecoScopeStatus = useSshConn((s) => (ecoSshScope ? s.statusByProject[ecoSshScope] : undefined))
+  const prevEcoScopeStatusRef = useRef<string | undefined | null>(null)
+  useEffect(() => {
+    const prev = prevEcoScopeStatusRef.current
+    prevEcoScopeStatusRef.current = ecoScopeStatus
+    if (prev === null || prev === ecoScopeStatus || ecoScopeStatus !== 'connected') return
+    const st = agentStatusStore.getState().byId[id]
+    if (isNodeWatched(id) && shouldAutoWake(st?.hibernated, st?.paused)) wakeRef.current()
+  }, [id, ecoScopeStatus, agentStatusStore])
   // Ask once shortly after mount, for the node that is ALREADY visible: its observer reports
   // `visible` with no preceding hidden verdict, and an environment without IntersectionObserver
   // reports nothing at all. Delayed because the spawn this wake writes into is still in flight at
@@ -3645,11 +3707,12 @@ export function TerminalNode({
     if (!parked && showStatus) {
       cleanups.push(
         term.onTitleChange((t) => {
-          const title = t.trim()
-          // Ignore path/prompt-like titles (e.g. "user@host: ~/dir") which aren't session names.
+          // Without the CLI's spinner frame, or every frame is a new name and a write of the whole
+          // persisted status table (see sessionNameFromTitle, which also drops path/prompt titles).
           // This feeds the `session` chip only; the node title is synced from the transcript's
           // authoritative session name instead (see the readSessionName effect below).
-          if (title && !/[/:~]/.test(title)) agentStatusStore.getState().setSession(id, title)
+          const name = sessionNameFromTitle(t)
+          if (name) agentStatusStore.getState().setSession(id, name)
         }).dispose
       )
     }
@@ -3796,6 +3859,7 @@ export function TerminalNode({
           screen,
           cursor,
           coAttachMouse,
+          coAttachPaste,
           coAttachAltScreen,
           tmuxClient,
           persistent,
@@ -3823,8 +3887,9 @@ export function TerminalNode({
           // this remote node's id held by a session that is not on its host and did not join it —
           // nothing is offline, and "Try again" would refuse again while that session runs.
           // `new-only` too: a relay guest's create for a node it added found a session already
-          // running under that name and was refused (core/relay/scoped-guest-policy.ts).
-          if (unavailable === 'join-only' || unavailable === 'held-elsewhere' || unavailable === 'new-only') {
+          // running under that name and was refused (core/relay/scoped-guest-policy.ts). `ended`: this
+          // client ended the node while its create waited, so there is nothing to retry.
+          if (unavailable === 'join-only' || unavailable === 'held-elsewhere' || unavailable === 'new-only' || unavailable === 'ended') {
             setCo(termKey, {
               offline: false,
               spawnError: null,
@@ -4091,11 +4156,14 @@ export function TerminalNode({
               term.write(cursorPlacementSeq(cursor))
             }
           }
-          // A CO-ATTACH JOINER (a second window on this node — rare on the canvas, but possible)
-          // missed the mouse-tracking mode tmux only emits at its own attach, so it can't
-          // wheel-scroll tmux history. Enable it (see CO_ATTACH_MOUSE_SEQ). Only ever set on a join,
+          // A CO-ATTACH JOINER (a second window on this node, or this window after a reload — it
+          // re-joins its own still-attached tmux client) missed the modes the stream set before it
+          // subscribed: tmux's mouse tracking, so it can't wheel-scroll tmux history, and bracketed
+          // paste, so a multi-line paste would go out unframed and submit line by line (issue
+          // #1480). Enable what core says is on (see `coAttachModesSeq`). Only ever set on a join,
           // so this never fires on the solo spawn / warm-reattach-with-own-tmux-client path.
-          if (coAttachMouse) term.write(CO_ATTACH_MOUSE_SEQ)
+          const joinModes = coAttachModesSeq({ coAttachMouse, coAttachPaste })
+          if (joinModes) term.write(joinModes)
           // A restart we did not ask for: say why once, before the new session's output lands (the
           // gate below is still shut). We JOIN the replacement session, so tmux — which already has
           // a client — does not redraw for us. AFTER the seed, never before it: a joiner enters the
@@ -4799,11 +4867,21 @@ export function TerminalNode({
         // SLEEPING on screen until clicked. Deliberately the SAME `isNodeWatched` the plan and the
         // nudge ask — a second copy of this question is how the modal clause went missing once.
         if (isNodeWatched(id)) return 'not-eligible'
-        // SSH / relay sessions are excluded in v1, exactly as the offscreen dispose excludes them
-        // (offscreen-policy.ts): the exit and its much later resume would race the ControlMaster /
-        // relay lifecycle, and a wake that cannot reach the host leaves a dead conversation behind.
-        // Read at CALL time — a local project can BECOME an SSH project long after this mount.
-        if (offscreenRemoteRef.current) return 'not-eligible'
+        // The plan's remote question, asked again with fresh facts: a relay session never, an SSH
+        // one only while its master is `connected` and its hook tunnel verified — either can drop
+        // between the plan and this turn. Read at CALL time — a local project can BECOME an SSH
+        // project long after this mount.
+        const ecoScope = ecoSshScopeRef.current
+        if (
+          !remoteHibernationAllowed({
+            remote: offscreenRemoteRef.current,
+            relay: relaySessionRef.current,
+            remoteReady: sshScopeReadyForEco(ecoScope),
+            remoteReadySince: ecoScope ? useSshConn.getState().readySinceByProject[ecoScope] : undefined,
+            lastEventAt: agentStatusStore.getState().byId[id]?.lastEventAt
+          })
+        )
+          return 'not-eligible'
         const st = agentStatusStore.getState().byId[id]
         // Already paused (shallow OR deep — deep has `hibernated` unset, so this is the only
         // thing that catches it): the plan already excludes this via `HibernationCandidate.paused`,
@@ -4830,7 +4908,8 @@ export function TerminalNode({
         // group, so it sees through both disguises the name-based read cannot: `node` for every
         // npm-installed CLI, and `ssh` for an agent on another machine. Refusing costs one sweep;
         // being wrong costs a conversation.
-        const exitVerdict = decideHibernateExit(await readPaneOwner(), agentId, paneBinaries())
+        const exitOwner = await readPaneOwner()
+        const exitVerdict = decideHibernateExit(exitOwner, agentId, paneBinaries())
         if (exitVerdict !== 'agent-owns-pane') {
           // Only the TERMINAL verdict is recorded. `'unreadable'` is a probe that failed (no tmux,
           // a pane mid-teardown, a lapsed deadline) and the next sweep re-asks; latching it would
@@ -4839,6 +4918,11 @@ export function TerminalNode({
           return 'not-eligible'
         }
         agentStatusStore.getState().setPaneUnverified(id, false)
+        // A phone attached to the host's tmux over its own SSH connection is a viewer no
+        // visibility check on this desktop can see. The remote read carries the session's client
+        // count; this desktop's share of it is the node's painter (shadows attach to the local
+        // socket only), so anything above one is somebody else. An unreadable count refuses.
+        if (ecoScope && remoteSessionWatchedElsewhere(exitOwner?.sessionClients, 1)) return 'not-eligible'
         const outcome = await performExitPhase({
           agentId,
           sessionId: agentSessionId,
@@ -4867,6 +4951,12 @@ export function TerminalNode({
         const st = agentStatusStore.getState().byId[id]
         const agentSessionId = st?.sessionId
         if (!agentId || !agentSessionId || !restartTarget()) return 'not-eligible'
+        // An SSH pane is reached through its ControlMaster: with the master down nothing is
+        // written, and the node keeps its hibernated / paused flag and its chip for a later wake.
+        const wakeScope = ecoSshScopeRef.current
+        if (wakeScope && !sshReadyToWake(useSshConn.getState().statusByProject[wakeScope])) {
+          return 'not-eligible'
+        }
         // Command FIRST, pane check LAST. Both of these awaits can take a moment (the claude
         // version probe behind `ensureActivePermissionMode` most of all), and whatever is asked
         // first is stale by the time the delivery runs — so the fact that must be freshest is the
@@ -5270,7 +5360,7 @@ export function TerminalNode({
       window.removeEventListener('focus', resyncGridOnReturn)
       document.removeEventListener('visibilitychange', onVisibilityChange)
       if (resizeTimer) clearTimeout(resizeTimer)
-      if (dwellRef.current) clearTimeout(dwellRef.current)
+      cancelDwell()
       // The offscreen timer is deliberately NOT cleared here: it belongs to the mount-stable
       // observer effect below, reads every input through a ref, and refuses on its own when
       // `offscreenLiveRef` is null. Clearing it on a respawn would drop a window that has been
@@ -5778,7 +5868,8 @@ export function TerminalNode({
   /**
    * Take the keyboard: focus xterm, leave the guard, and report the node active.
    *
-   * Split out of `onBodyEnter` so a deliberate CLICK can run it with no delay — see `onGuardClick`.
+   * Split out of the dwell (`takeKeyboardByDwell`) so a deliberate CLICK can run it with no delay —
+   * see `onGuardClick`.
    *
    * `ack` (default true) says a human AIMED at this node, and two things follow from it. It marks
    * the node's finish read, which reaches past this machine (`clearUnread` → `ackDone` → the notch
@@ -5794,7 +5885,7 @@ export function TerminalNode({
    */
   const enterNow = (opts?: { ack?: boolean }) => {
     const aimed = opts?.ack !== false
-    if (dwellRef.current) clearTimeout(dwellRef.current)
+    cancelDwell()
     if (aimed) setArmed(false)
     focusXtermUnlessCovered(termRef.current, mdModeRef.current)
     useTerminalFocus.getState().remember(id)
@@ -5822,64 +5913,38 @@ export function TerminalNode({
     // enterNow closes over live refs/setters; re-running on its identity would fire spuriously.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusReq])
-  const focusFollowsPointerRef = useRef(focusFollowsPointer)
-  focusFollowsPointerRef.current = focusFollowsPointer
-  // Switching to click to focus cancels a dwell that was already counting down.
-  useEffect(() => {
-    if (focusFollowsPointer) return
-    if (dwellRef.current) clearTimeout(dwellRef.current)
-    dwellRef.current = null
-  }, [focusFollowsPointer])
-  const onBodyEnter = () => {
-    if (dwellRef.current) clearTimeout(dwellRef.current)
-    // Click to focus (#757): hovering never takes the keyboard. A click still does, at once, through
-    // the guard (`onGuardClick` → `enterNow`); a drag that started on the guard comes back here and,
-    // correctly, arms nothing.
-    if (!hoverTakesKeyboard(focusFollowsPointer)) return
-    const enter = () => {
-      // The setting can flip while this dwell is pending; the closure's value would be stale.
-      if (!hoverTakesKeyboard(focusFollowsPointerRef.current)) return
-      // While Cmd/Ctrl is held the user is zooming the canvas — don't grab focus / enter the
-      // terminal; just keep checking until the modifier is released.
-      if (isZoomModifierHeld()) {
-        dwellRef.current = setTimeout(enter, 200)
-        return
-      }
-      setArmed(false)
-      // Sloppy focus: this dwell, not the pointer leaving, takes the keyboard off the terminal the
-      // user came from — even when the ⌘M view leaves nothing here that could take it.
-      const held = document.activeElement
-      if (
-        held instanceof HTMLElement &&
-        dwellBlursForeignTerminal({
-          covered: mdModeRef.current,
-          activeIsForeignXterm: held.classList.contains(XTERM_INPUT_CLASS) && !rootRef.current?.contains(held)
-        })
-      ) {
-        held.blur()
-      }
-      focusXtermUnlessCovered(termRef.current, mdModeRef.current)
-      useTerminalFocus.getState().remember(id)
-      agentStatusStore.getState().setActive(id, true)
-      agentStatusStore.getState().clearUnread(id)
-      // "I am working in this node" — the same signal the agent-status active flag uses, i.e. the
-      // dwell has elapsed and the terminal actually took the keyboard (a mouse merely passing over
-      // never gets here). Deduped in the store, so re-entering the same node costs nothing.
-      presence.reportFocus(id)
+  // What a hover dwell does once it has lowered the guard (`useHoverDwell` owns when). Click to focus
+  // (#757) never gets here: hovering takes nothing there, and a click goes through `onGuardClick`.
+  const takeKeyboardByDwell = () => {
+    // Sloppy focus: this dwell, not the pointer leaving, takes the keyboard off the terminal the
+    // user came from — even when the ⌘M view leaves nothing here that could take it.
+    const held = document.activeElement
+    if (
+      held instanceof HTMLElement &&
+      dwellBlursForeignTerminal({
+        covered: mdModeRef.current,
+        activeIsForeignXterm: held.classList.contains(XTERM_INPUT_CLASS) && !rootRef.current?.contains(held)
+      })
+    ) {
+      held.blur()
     }
-    dwellRef.current = setTimeout(enter, panHoverDelay)
+    focusXtermUnlessCovered(termRef.current, mdModeRef.current)
+    useTerminalFocus.getState().remember(id)
+    agentStatusStore.getState().setActive(id, true)
+    agentStatusStore.getState().clearUnread(id)
+    // "I am working in this node" — the same signal the agent-status active flag uses, i.e. the
+    // dwell has elapsed and the terminal actually took the keyboard (a mouse merely passing over
+    // never gets here). Deduped in the store, so re-entering the same node costs nothing.
+    presence.reportFocus(id)
   }
-  const onBodyLeave = () => {
-    if (dwellRef.current) clearTimeout(dwellRef.current)
-    // The pointer wandering off — to the canvas, another card, the sidebar, a second display —
-    // never takes the keyboard away, in either mode: the terminal keeps it and the node stays
-    // active until another node takes it or the user clicks elsewhere (sloppy focus). That release
-    // is the focus-loss listener's below, which follows where the KEYBOARD goes rather than where
-    // the mouse goes. Strict focus-follows-pointer used to blur here, so typing with the mouse
-    // resting off the node silently went nowhere. Only the guard still follows the pointer while
-    // focus follows it: a pass-over scroll must pan the canvas until the next dwell.
-    if (pointerLeaveRearmsGuard(focusFollowsPointer)) setArmed(true)
-  }
+  // The pointer wandering off — to the canvas, another card, the sidebar, a second display — never
+  // takes the keyboard away, in either mode: the terminal keeps it and the node stays active until
+  // another node takes it or the user clicks elsewhere (sloppy focus). That release is the
+  // focus-loss listener's below, which follows where the KEYBOARD goes rather than where the mouse
+  // goes. Strict focus-follows-pointer used to blur on leave, so typing with the mouse resting off
+  // the node silently went nowhere. Only the guard still follows the pointer while focus follows it
+  // (`onBodyLeave`): a pass-over scroll must pan the canvas until the next dwell.
+
   // Who holds the keyboard follows DOM focus and deliberate presses, not the pointer, in BOTH modes
   // — the whole mechanism, its measurements and its refusals live in `useClickToFocus` (#757). The
   // modes differ in who owns the guard: focus here only in click to focus, the pointer otherwise.
@@ -5902,11 +5967,6 @@ export function TerminalNode({
     reportFocus: () => presence.reportFocus(id),
     releaseFocus: () => presence.releaseFocus(id)
   })
-  // While armed, a press might start a node drag — pause the dwell timer so the terminal doesn't
-  // grab focus mid-drag; the release decides what happens next (`onGuardClick` / `onBodyEnter`).
-  const onGuardPress = () => {
-    if (dwellRef.current) clearTimeout(dwellRef.current)
-  }
   /**
    * A release on the guard: focus NOW if it was a click, restart the dwell if it was a drag.
    *
@@ -6023,7 +6083,7 @@ export function TerminalNode({
       return
     }
     // Enter the terminal and paste the path(s) like a real drop (trailing space to continue).
-    if (dwellRef.current) clearTimeout(dwellRef.current)
+    cancelDwell()
     setArmed(false)
     // (The window was already raised at the drop, above — a paste came from THIS window.)
     term.focus()
@@ -7111,6 +7171,7 @@ export function TerminalNode({
             <Suspense fallback={<ChatPanelFallback />}>
               <ChatPanel
                 nodeId={id}
+                terminalFontSize={data.terminalFontSize}
                 sessionId={transcript.sessionId}
                 sessionFallback={transcript.fallback}
                 cwd={data.cwd as string | undefined}
@@ -7142,6 +7203,7 @@ export function TerminalNode({
           ) : (
             <TerminalMarkdownView
               nodeId={id}
+              terminalFontSize={data.terminalFontSize}
               capture={captureFull}
               hint={mdChip ? `${mdChip} to exit` : 'Exit'}
             />

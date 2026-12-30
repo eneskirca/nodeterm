@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { sshListArgs, sshReadArgs, sshReadBinaryArgs, sshWriteArgs, sshMkdirArgs, sshExistsArgs, sshCheckIgnoreArgs, sshAppendArgs, sshTailArgs, sshSizeArgs, sshQuickOpenArgs, parseQuickOpenListing, parseLsEntries, SshFs, SSH_QUICK_OPEN_MAX_BYTES } from './ssh-fs'
+import { SSH_RUN_NO_EXIT_STATUS } from './remote-ssh/ssh-run-exit'
 
 const conn = { host: 'h', user: 'u' }
 const ref = { conn, controlPath: '/s.sock' }
@@ -146,6 +147,8 @@ describe('SshFs (injected runner)', () => {
     expect(await new SshFs(async () => ({ code: 1, stdout: '' })).readTextChecked(ref, '/x')).toEqual({ status: 'absent' })
     expect(await new SshFs(async () => ({ code: 255, stdout: '' })).readTextChecked(ref, '/x')).toEqual({ status: 'error' })
     expect(await new SshFs(async () => { throw new Error('spawn') }).readTextChecked(ref, '/x')).toEqual({ status: 'error' })
+    // The runner's "no exit status": a read that timed out says nothing about the file.
+    expect(await new SshFs(async () => ({ code: SSH_RUN_NO_EXIT_STATUS, stdout: '' })).readTextChecked(ref, '/x')).toEqual({ status: 'error' })
   })
 })
 

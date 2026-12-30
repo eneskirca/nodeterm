@@ -779,6 +779,13 @@ export const IPC = {
   // whole shared set, so a joiner opens a tab for a newly shared project and closes the tab of one
   // that stopped being shared — with no new code and no new approval.
   relayHostedSharedChanged: 'relay:hosted:shared-changed',
+  // A desktop host → its Team Access SEATS (issue #1507): the set of projects a seat has tabs for
+  // changed (the host opened, closed, reopened or deleted a project). A bare nudge with NO payload:
+  // the seat answers by loading the workspace again, so it learns nothing a fresh connect would not.
+  // ADDRESSED to the peers served the whole workspace (core/relay/whole-workspace-peers.ts), never
+  // broadcast — a project-scoped guest and a hosted-team member must not hear it, and both policies
+  // refuse it as well (access-policy.ts EDITOR_ONLY, scoped-guest-policy.ts SCOPED_REFUSED).
+  relaySeatTabsChanged: 'relay:seat:tabs-changed',
   // The hosted teams THIS desktop has joined (src/main/remote/relay-bookmarks.ts). Unlike the
   // hosted verbs above, these two never ride the relay: they are raw `ipcMain` handlers in the
   // desktop main process, invisible to any relay peer. `relayHostedBookmarks` () lists them without

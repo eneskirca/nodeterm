@@ -4,6 +4,10 @@
 // from local. Claude uses parseLatestUsage + model-window resolution; Codex injects its own
 // parser and reported denominator. The read is an ssh round-trip, so it async-polls
 // with a per-session in-flight `reading` flag that skips a tick instead of overlapping reads.
+//
+// Sessions that are in idle backoff and share a connection are not read one by one: one size probe
+// asks all of them "did you grow?" in a single round trip, and only the ones that did are read (see
+// `probe` below, and `transcriptSizesCommand` for the measurement behind it).
 import { type BrowserWindow } from 'electron'
 import { IPC } from '../shared/ipc'
 import type { ContextWindowUsage } from '../shared/types'
@@ -19,6 +23,7 @@ import {
 import { splitCompleteLines } from '../core/subagent-tail'
 import { parseRemoteControl } from '../core/remote-control-scan'
 import { ContextReadError, type RemoteFile, type RemoteFileRef } from './remote-ssh/remote-file'
+import { chunkTranscriptPaths, type TranscriptSize } from '../core/remote-ssh/transcript-window'
 
 const POLL_MS = 1000
 const FAILURE_MAX_DELAY_MS = 60_000
@@ -224,8 +229,11 @@ export function createRemoteContextTail(
     } finally {
       t.reading = false
     }
+    reconcile(sessionId, t)
+  }
 
-    // Reconcile the window every pass, same resolution as the local tail.
+  // Reconcile the window every pass, same resolution as the local tail.
+  const reconcile = (sessionId: string, t: Tracked): void => {
     const window = customParse ? t.parsedWindow : t.sessionWindow ?? cachedWindowFor(t.model)
 
     if (sessions.get(sessionId) !== t) return
@@ -239,8 +247,85 @@ export function createRemoteContextTail(
     }
   }
 
+  /** In idle backoff, with a last read that worked: the session whose next answer is expected to be
+   *  "nothing new". Everything else — a fresh or just-woken session, one in failure backoff — keeps
+   *  its own read, which is where data, failures and their log lines are handled. */
+  const backedOff = (t: Tracked): boolean => t.failures === 0 && idleDelayMs(t.idleStreak) > 0
+
+  /**
+   * One size probe for the backed-off sessions of ONE connection, instead of one read each.
+   *
+   * It can only ever answer "unchanged" — the exact state an empty read (or a still-absent one)
+   * would have left. Anything else (grew, shrank, vanished, appeared, could not be sized) sends
+   * that session to its own read at once, and a probe that failed or cannot be trusted says nothing
+   * at all: the sessions that were due fall back to their own reads, the rest keep their schedule.
+   *
+   * Every member is asked, due or not — the extra path costs nothing in the same round trip — and
+   * an unchanged member's wait restarts from now. That is what lines a connection's idle sessions
+   * up on one probe per idle period instead of one per session per period. Only a member that was
+   * DUE has its streak advanced, so each session still walks the same 2/4/8/10 s ramp and is never
+   * looked at less often than before.
+   */
+  const probe = async (members: Array<[string, Tracked]>, now: number): Promise<void> => {
+    const due = new Set(members.filter(([, t]) => now >= t.idleUntil).map(([, t]) => t))
+    for (const [, t] of members) t.reading = true
+    let sizes: TranscriptSize[] | null = null
+    try {
+      const { conn, controlPath } = members[0][1].ref
+      const answer = await remoteFile.readSizes(conn, controlPath, members.map(([, t]) => t.ref.path))
+      if (Array.isArray(answer) && answer.length === members.length) sizes = answer
+    } catch {
+      // Not counted, not logged: the fallback reads below are the authority on failure.
+    }
+    for (const [, t] of members) t.reading = false
+    members.forEach(([sessionId, t], i) => {
+      if (sessions.get(sessionId) !== t) return // detached/replaced while SSH was in flight
+      if (!sizes) {
+        if (due.has(t)) void read(sessionId, t)
+        return
+      }
+      const size = sizes[i]
+      const unchanged = t.offset === null ? t.sawAbsent && size === 'absent' : size === t.offset
+      if (!unchanged) {
+        t.idleUntil = 0 // it was asked early; do not make its read wait for its own turn
+        void read(sessionId, t)
+        return
+      }
+      // Read AFTER the round trip: a hook that arrived meanwhile reset the streak (track()), and
+      // that reset has to win over an answer that was already on its way.
+      if (due.has(t)) t.idleStreak++
+      t.idleUntil = Date.now() + idleDelayMs(t.idleStreak)
+      reconcile(sessionId, t)
+    })
+  }
+
   const tick = (): void => {
-    for (const [sessionId, t] of sessions) void read(sessionId, t)
+    const now = Date.now()
+    const groups = new Map<string, Array<[string, Tracked]>>()
+    for (const [sessionId, t] of sessions) {
+      if (!backedOff(t)) {
+        void read(sessionId, t)
+        continue
+      }
+      if (t.reading || now < t.retryAt) continue
+      const key = `${t.ref.controlPath}\0${JSON.stringify(t.ref.conn)}`
+      const group = groups.get(key)
+      if (group) group.push([sessionId, t])
+      else groups.set(key, [[sessionId, t]])
+    }
+    for (const group of groups.values()) {
+      // A lone session gains nothing from a probe: one round trip either way, two when it grew.
+      if (group.length < 2) {
+        for (const [sessionId, t] of group) void read(sessionId, t)
+        continue
+      }
+      if (!group.some(([, t]) => now >= t.idleUntil)) continue
+      let at = 0
+      for (const chunk of chunkTranscriptPaths(group.map(([, t]) => t.ref.path))) {
+        void probe(group.slice(at, at + chunk.length), now)
+        at += chunk.length
+      }
+    }
     if (!sessions.size && timer) {
       clearInterval(timer)
       timer = null
