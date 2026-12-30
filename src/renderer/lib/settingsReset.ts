@@ -35,6 +35,7 @@ export const TERMINAL_RESET_KEYS = [
 /** The appearance settings the Appearance section owns. */
 export const APPEARANCE_RESET_KEYS = [
   'appTheme',
+  'appDarkMode',
   'uiScale',
   'tabBarHeight',
   'markdownFontFamily',
@@ -45,6 +46,8 @@ export const APPEARANCE_RESET_KEYS = [
   'hiddenHeaderButtons',
   'showResumeCard',
   'canvasDots',
+  'boardRunningPulse',
+  'reduceMotion',
   'glassTint',
   'glassBlurWhileMoving',
   'windowTitleActiveSession',

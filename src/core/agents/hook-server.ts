@@ -12,6 +12,7 @@ import { platform } from '../platform'
 import { writeFileAtomic } from '../fs-atomic'
 import { parseEndpointEnv } from './hook-endpoint-parse'
 import { hookSockPath } from './hook-sock-path'
+import { browserRequestRefusal } from './hook-browser-guard'
 import { canControlCanvas, type AgentId } from '../../shared/agents/config'
 import { normalizeFor, type NormalizedAgentEvent } from '../../shared/agents/normalize'
 import {
@@ -62,6 +63,7 @@ import {
 } from '../control-request-ledger'
 import { DurableFactFile } from '../durable-state'
 import { createPaneOriginGate, parseClaudeHookOrigin, type PaneOriginGate } from './claude-pane-origin'
+import { isNestedAgentEvent, paneAgentOrigin, parseNodeAgentLabel } from './nested-agent-origin'
 
 // v2 advertises NODETERM_NODE_TOKEN_DIR so clients read their per-node capability from a file
 // rather than receiving it in argv. Nothing consumes the posted version server-side, so the bump
@@ -572,9 +574,23 @@ export class HookServer {
    */
   private readonly paneOrigin: PaneOriginGate = createPaneOriginGate()
 
+  /** (node, route agent) pairs already logged as nested (#1525), so a steady poster logs once. */
+  private readonly nestedAgentLogged = new Set<string>()
+
   /** The node's pane tty, read by each shell from its own PtyManager (`paneOwner(...).tty`). */
   setPaneTtyResolver(fn: ((nodeId: string) => Promise<string | null>) | undefined): void {
     this.paneOrigin.setPaneTtyResolver(fn)
+  }
+
+  private logNestedAgent(nodeId: string, routeAgent: string, nodeAgent: string): void {
+    const key = `${nodeId}\u0000${routeAgent}`
+    if (this.nestedAgentLogged.has(key)) return
+    if (this.nestedAgentLogged.size > 1000) this.nestedAgentLogged.clear()
+    this.nestedAgentLogged.add(key)
+    console.warn(
+      `[agent-hooks] ignoring ${routeAgent} hook events for node ${nodeId}: that node runs ${nodeAgent} ` +
+        `(a ${routeAgent} started from inside it inherited NODETERM_NODE_ID; issue #1525)`
+    )
   }
 
   /** Drop the cached pane tty of a node whose session ended or was recycled (new pane, new tty). */
@@ -820,6 +836,16 @@ export class HookServer {
         if (req.method !== 'POST') {
           res.writeHead(404)
           res.end()
+          return
+        }
+        // Belt-and-braces BEFORE the bearer: a browser page (DNS rebinding included) is refused
+        // on the Origin / Host it cannot help sending, and learns nothing about the bearer — not
+        // even the 403-vs-421 distinction below. The bearer stays the real gate; every client we
+        // ship passes this unchanged (measured list in hook-browser-guard.ts).
+        const browserRefusal = browserRequestRefusal(req.headers)
+        if (browserRefusal) {
+          res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' })
+          res.end(`${browserRefusal}\n`)
           return
         }
         if (!this.tokenMatches(req.headers['x-nodeterm-hook-token'])) {
@@ -1153,6 +1179,23 @@ export class HookServer {
           // #1153). Decided per node in arrival order; see claude-pane-origin.ts for the rule and
           // the measurement behind it. Every claude event goes through the gate, with or without
           // an origin, so an event waiting for a pane read is never overtaken by the next one.
+          // An agent CLI STARTED INSIDE another built-in agent's node — a Claude node's claude
+          // running `codex exec` — inherits the node id AND the pane's agent label, which the
+          // non-claude scripts post as `nodeterm_agent_id`. Its events are not the node's and must
+          // reach NEITHER listener: the codex one turned a working Claude node into `done` with
+          // codex's thread id (#1525). Claude events are left to the pane-origin gate below; an
+          // absent or custom label is delivered as before, and so is an agent in the foreground of the
+          // node's own pane (typed by hand after the node's agent quit). Rule: nested-agent-origin.ts.
+          const typed = paneAgentOrigin(form)
+          if (
+            isNestedAgentEvent(agentId, parseNodeAgentLabel(form)) &&
+            !(typed && (await this.paneOrigin.admit(nodeId, typed, agentId)))
+          ) {
+            this.logNestedAgent(nodeId, agentId, form.nodeterm_agent_id ?? '')
+            res.writeHead(204)
+            res.end()
+            return
+          }
           if (agentId === 'claude' && !(await this.paneOrigin.admit(nodeId, parseClaudeHookOrigin(form)))) {
             res.writeHead(204)
             res.end()

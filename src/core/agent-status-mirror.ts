@@ -240,6 +240,22 @@ export interface MirrorSettings {
    */
   codexNoDaemon?: true
   /**
+   * THIS host's `claude` advertises `--session-id` in its own `--help` — present only as `true`.
+   * A reader that starts a Claude session on this host should then launch it as
+   * `claude --session-id <fresh uuid>` and hand that id over with the node it registers
+   * (`agentSessionId` — `RemoteNodeInput` on the relay verb, the same key in the project.json node
+   * it writes over direct SSH). That is what gives a phone-started node the persisted conversation
+   * id every canvas-minted node has; without it the node knows its session only once a hook event
+   * has reached the desktop, and until then has no chat view, no session-name title and nothing
+   * to cold-restore with.
+   *
+   * Absent = unknown = launch the bare command: claude EXITS on an option it does not know. A
+   * per-agent, per-host fact like its neighbours — it answers for *claude* on *this* host. FIRST
+   * launch only: `--session-id` with an id that already exists is a launch error, so a relaunch
+   * of the same node must resume instead.
+   */
+  claudeSessionIdFlag?: true
+  /**
    * The user's custom agents (Settings → Agents), reduced to what a phone needs to chat with one:
    * which builtin harness it inherits (the chat capability follows `baseAgent`) and which binary
    * names its pane runs as (the pane-owner check before a send). Built ONLY by
@@ -256,6 +272,16 @@ export interface MirrorSettings {
    */
   hostPlatform?: string
 }
+
+/**
+ * The `claudeSessionIdFlag` slot of a settings block, from a probe answer. ONE spelling of "only a
+ * seen `true`, otherwise absent" for the three writers of that block (desktop mirror, Server
+ * Edition mirror, the SSH slice) — each passes the probe that answers for the machine its file
+ * describes. Pinned per site in `mirror-session-id-flag.test.ts`.
+ */
+export const mirrorClaudeSessionIdFlag = (
+  supported: boolean | undefined
+): Pick<MirrorSettings, 'claudeSessionIdFlag'> => (supported === true ? { claudeSessionIdFlag: true } : {})
 
 /** One custom agent as the mirror advertises it (see MirrorSettings.customAgents). */
 export interface MirrorCustomAgent {
@@ -331,7 +357,8 @@ export interface MirrorUsageLimit {
 export interface MirrorUsageAccount {
   /** null = the system `~/.claude` account. */
   accountId: string | null
-  /** Account label from settings (managed accounts); null for the system account. */
+  /** Account label from settings: a managed account's own label, or for the system account the
+   *  user's `settings.systemAccountLabel`; null when neither names it. */
   label: string | null
   email: string | null
   agentId: string
@@ -378,10 +405,14 @@ export interface UsageSnapshotEntry {
 export function buildMirrorUsage(
   snapshot: ReadonlyArray<UsageSnapshotEntry>,
   accounts: ReadonlyArray<{ id: string; label?: string | null; email?: string | null }>,
-  now: number
+  now: number,
+  /** `settings.systemAccountLabel` — the system row has no account record, so this is the only
+   *  place its chosen name can come from. Blank ⇒ null (the phone then shows the email). */
+  systemLabel?: string | null
 ): MirrorUsage | undefined {
   if (snapshot.length === 0) return undefined
   const byId = new Map(accounts.map((a) => [a.id, a]))
+  const systemName = systemLabel?.trim() || null
   // System account (accountId null) first, then everything else in given order.
   const ordered = [...snapshot].sort((a, b) => {
     if (a.accountId === b.accountId) return 0
@@ -394,7 +425,7 @@ export function buildMirrorUsage(
     const u = e.usage
     return {
       accountId: e.accountId,
-      label: acct?.label ?? null,
+      label: e.accountId === null ? systemName : (acct?.label ?? null),
       email: u.email ?? acct?.email ?? null,
       agentId: 'claude',
       status: u.status ?? 'unavailable',
@@ -2268,6 +2299,28 @@ export function nodeState(nodeId: string): AgentState | undefined {
  */
 export function mirrorEntry(nodeId: string): MirrorEntry | undefined {
   return state.get(nodeId)
+}
+
+/**
+ * Every mirror entry, as a fresh array of `[nodeId, entry]` — the `agent:status-snapshot` a late
+ * relay tab starts from reads it (core/agent-status-snapshot.ts). Read-only by contract, like
+ * `mirrorEntry`: the array is a copy, the entries are the live ones.
+ */
+export function mirrorEntries(): ReadonlyArray<readonly [string, Readonly<MirrorEntry>]> {
+  return [...state]
+}
+
+/**
+ * Every node whose CURRENT agent session is `sessionId` (usually one; a session resumed in two nodes
+ * is two). Read-only peek: the relay access policies attribute a `context:update` — keyed by the
+ * agent session, not the node — to the nodes it describes, so a peer limited to some projects
+ * receives a meter only for a session that runs in one of them.
+ */
+export function nodesForAgentSession(sessionId: string): string[] {
+  const out: string[] = []
+  if (typeof sessionId !== 'string' || !sessionId) return out
+  for (const [nodeId, e] of state) if (e.sessionId === sessionId) out.push(nodeId)
+  return out
 }
 
 /**

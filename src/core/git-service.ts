@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'child_process'
+import { execFile, spawn, type ChildProcess } from 'child_process'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
@@ -43,11 +43,40 @@ function ghRunnable(): boolean {
 // Single-flight registry for the one clone the app runs at a time. Module-scoped so a
 // macOS window re-creation can't orphan it.
 type ActiveClone = {
-  child: import('child_process').ChildProcess | null
+  child: ChildProcess | null
   clonePath: string
   aborted: boolean
+  /** The attached UI that started it (the platform's sender id: this app's window, a browser tab,
+   *  a relay peer). The only one that may cancel it, and the only one that hears its progress:
+   *  the slot is shared by every client of this core, the clone is not. */
+  owner: number
 }
 let activeClone: ActiveClone | null = null
+
+/**
+ * End a clone: git AND the transport helpers it spawned (`git remote-http`, `ssh`). The helpers
+ * inherit git's stderr, so signalling git alone leaves them holding that pipe, and `close` (which
+ * is what frees the clone slot) then waits for the REMOTE to hang up. Measured on git 2.43: against
+ * a remote that accepts the request and never answers, SIGTERM ended `git clone` at once and the
+ * slot stayed taken for as long as the remote liked.
+ * POSIX: the clone runs in its own process group (`detached`), and the group is signalled.
+ * Windows has no such group; `taskkill /t` walks the same parent-child tree.
+ */
+function killCloneTree(child: ChildProcess): void {
+  if (!child.pid) return
+  if (process.platform === 'win32') {
+    execFile('taskkill', ['/pid', String(child.pid), '/t', '/f'], (err) => {
+      // No taskkill, or the tree is already gone: fall back to the one process we hold.
+      if (err) child.kill()
+    })
+    return
+  }
+  try {
+    process.kill(-child.pid, 'SIGTERM')
+  } catch {
+    child.kill('SIGTERM')
+  }
+}
 
 // `gh auth status` is a network-touching CLI call (it validates the token against the GitHub
 // API — measured ~700ms even on a fast link) but auth state changes rarely, so cache it.
@@ -231,8 +260,10 @@ export class GitService {
   registerIpc(): void {
     platform().handle(IPC.gitStatus, (cwd: string) => this.status(cwd))
     platform().handle(IPC.gitInit, (cwd: string) => this.init(cwd))
-    platform().handle(IPC.gitClone, (parentDir: string, url: string) => this.clone(parentDir, url))
-    platform().handle(IPC.gitCloneAbort, () => this.cloneAbort())
+    platform().handleWithSender(IPC.gitClone, (sender: number, parentDir: string, url: string) =>
+      this.clone(parentDir, url, sender)
+    )
+    platform().handleWithSender(IPC.gitCloneAbort, (sender: number) => this.cloneAbort(sender))
     platform().handle(IPC.gitCloneDefaultParent, () => this.cloneDefaultParent())
     platform().handle(IPC.gitCommit, (cwd: string, message: string) => this.commit(cwd, message))
     platform().handle(IPC.gitPush, (cwd: string) => this.push(cwd))
@@ -665,12 +696,12 @@ export class GitService {
   }
 
   /**
-   * Clone a repo into parentDir with live progress (IPC.gitCloneProgress) and abort
-   * support. Resolves at the END of the clone; success message = the cloned path.
+   * Clone a repo into parentDir with live progress (IPC.gitCloneProgress, sent to `owner` alone)
+   * and abort support. Resolves at the END of the clone; success message = the cloned path.
    * The target dir is claimed with a non-recursive mkdir: EEXIST is a friendly error,
    * and on failure/abort we only ever delete the directory WE created this run.
    */
-  async clone(parentDir: string, rawUrl: string): Promise<GitResult> {
+  async clone(parentDir: string, rawUrl: string, owner: number): Promise<GitResult> {
     if (activeClone) return { ok: false, message: 'A clone is already running.' }
     const url = expandCloneUrl(rawUrl ?? '')
     if (!parentDir || !url) return { ok: false, message: 'Folder and URL are required.' }
@@ -681,7 +712,7 @@ export class GitService {
     // Reserve the single-flight slot synchronously, BEFORE the mkdir await, so a
     // concurrent clone() can't slip past the guard during the await. child is filled
     // in once spawned; cloneAbort() guards against the null window.
-    const rec: ActiveClone = { child: null, clonePath, aborted: false }
+    const rec: ActiveClone = { child: null, clonePath, aborted: false, owner }
     activeClone = rec
     try {
       await fs.promises.mkdir(clonePath) // non-recursive claim; also validates parent exists
@@ -696,11 +727,20 @@ export class GitService {
       }
       return { ok: false, message: `Cannot create ${clonePath}: ${err.message}` }
     }
+    // Cancelled while the folder was being claimed: git never starts. (Spawning it anyway ran the
+    // whole clone to its end, and only then threw the result away.)
+    if (rec.aborted) {
+      activeClone = null
+      void fs.promises.rm(clonePath, { recursive: true, force: true })
+      return { ok: false, message: 'aborted' }
+    }
     return await new Promise<GitResult>((resolve) => {
       const child = spawn('git', ['clone', '--progress', '--', url, clonePath], {
         cwd: parentDir,
         env: GIT_ENV,
-        stdio: ['ignore', 'ignore', 'pipe']
+        stdio: ['ignore', 'ignore', 'pipe'],
+        // Its own process group on POSIX, so a cancel reaches the whole tree: `killCloneTree`.
+        detached: process.platform !== 'win32'
       })
       rec.child = child
       let tail = '' // last 4 KB of stderr for the error message
@@ -708,7 +748,7 @@ export class GitService {
         const text = d.toString('utf-8')
         tail = (tail + text).slice(-4096)
         const p = parseCloneProgress(text)
-        if (p) platform().broadcast(IPC.gitCloneProgress, p)
+        if (p) platform().sendTo(rec.owner, IPC.gitCloneProgress, p)
       })
       // Failure/abort: remove the dir we claimed (never anything pre-existing).
       const finishFail = (message: string): void => {
@@ -732,13 +772,16 @@ export class GitService {
     })
   }
 
-  /** Abort the in-flight clone (no-op when idle). */
-  cloneAbort(): void {
-    if (!activeClone) return
-    activeClone.aborted = true
-    // child may be null during the reservation→spawn window; the close handler still
-    // honors `aborted` once the process starts.
-    activeClone.child?.kill('SIGTERM')
+  /**
+   * Cancel the clone `sender` started. A no-op when idle, and for a clone somebody else started:
+   * one client never ends another's clone, and is not told there was one to end.
+   */
+  cloneAbort(sender: number): void {
+    const rec = activeClone
+    if (!rec || rec.owner !== sender) return
+    rec.aborted = true
+    // child is null during the reservation→spawn window; clone() then never starts git.
+    if (rec.child) killCloneTree(rec.child)
   }
 
   /** ~/projects when present, else the home dir. */

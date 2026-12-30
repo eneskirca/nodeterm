@@ -11,13 +11,36 @@ Owner decisions: hook-fed; its own mini panel with a "Go" button that opens the 
 
 One BrowserWindow: `{frame:false, transparent:true, hasShadow:false, resizable:false,
 alwaysOnTop:true, focusable:false, skipTaskbar:true}` + `setAlwaysOnTop(true,'screen-saver')` +
-`setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true})` + `setIgnoreMouseEvents(true,
-{forward:true})`. Its own renderer entry `hud.html` (add to electron.vite.config.ts
-`renderer.input`) sharing the existing preload plus a small HUD-specific API.
+`setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true,skipTransformProcessType:true})` +
+`setIgnoreMouseEvents(true,{forward:true})`. Its own renderer entry `hud.html` (add to
+electron.vite.config.ts `renderer.input`) sharing the existing preload plus a small HUD-specific API.
+
+- **`skipTransformProcessType` is load-bearing (issue #1470).** Without it, Electron answers
+  `visibleOnFullScreen` by turning the whole app into a UI element (`Browser::DockHide()`): the
+  Dock tile, the menu bar and the app-switcher entry go away. The window is `type:'panel'`, which
+  joins every Space and full-screen Spaces by its own window class, so the app's process type
+  never needs to change. Pinned by `src/main/notch-hud.dock.test.ts`.
 
 - **Geometry** is the pure `hudGeometry` (`notch-hud-geometry.ts`, unit-tested); the controller
-  only feeds it `screen.getPrimaryDisplay()` — the PRIMARY display's LIVE bounds on every call,
-  never a cached rectangle. The window spans the full top edge (`bounds`,
+  only feeds it the display chosen by the pure `pickHudDisplay` (same file) — its LIVE bounds on
+  every call, never a cached rectangle. **Which display: the one whose notch we can DETECT, primary
+  or not, else the primary one** (issue #1277: with an external display primary, the HUD used to
+  leave the notch and float on the external as a pill).
+
+  | displays | HUD on | shape (side center, offset 0) |
+  |---|---|---|
+  | notched built-in only | built-in | fused |
+  | notched built-in + external, either one primary | built-in | fused |
+  | external only (lid closed) | primary | pill |
+  | built-in without a notch + external | primary | pill |
+  | external primary, no menu bar on the built-in ("Displays have separate Spaces" off) | primary | pill |
+
+  The last row is why the rule is not simply "the built-in display": without a reserved strip the
+  notch is undetectable, and a pill placed there would sit behind it. The side and offset settings
+  do not take part in the choice, so moving a slider never moves the capsule to another
+  monitor.
+
+  The window spans the full top edge (`bounds`,
   `y = bounds.y`), sized to `bar + HUD_WINDOW_HEIGHT` (+ a positive vertical offset, so a lowered
   panel is not clipped) so the EXPANDED box clears the top strip in
   either layout; we never resize the frame except for that offset (`setTunables` → `reposition`).
@@ -96,16 +119,23 @@ Row shape sent to the HUD:
   prompt?, activity?, contextPercent?, unread,
   subagents: [{ id, label?, state: 'working'|'done' }], updatedAt }
 ```
-- **row order = STATE PRIORITY, not recency** (`hudRowRank`): `needsYou` → unread `done` →
-  `working` → `idle`, the sessions sidebar's own section order (`STATUS_GROUP_ORDER`,
-  renderer/lib/sessionList.ts) — the owner asked the notch to follow the sidebar's model. Ties
-  inside a tier break on **first appearance** (the accum Map's insertion order), a fact no feed
-  event can change. The rows used to sort on `updatedAt` DESC, and `updatedAt` is bumped by every
-  event including the `onNodeNowChange` activity/context ticks, so a busy session climbed to the
-  top every few seconds and — because the panel draws only the first `HUD_ROW_CAP` rows — each
-  climb also evicted the last row and handed it back: the reported "keeps reshuffling, things
-  disappear and come back". `updatedAt` still drives the row's reltime tag and the staleness
-  watchdog; it is simply no longer doing double duty as the row's position.
+- **row order = STATE PRIORITY, then the newest STATE EDGE** (`hudRowRank`, then `stateAt` DESC):
+  `needsYou` → unread `done` → `working` → `idle`, the sessions sidebar's own section order
+  (`STATUS_GROUP_ORDER`, renderer/lib/sessionList.ts), so needs-you stays pinned on top. Inside a
+  tier the session whose state moved most recently comes first — the turn that just finished (the
+  chime you just heard) heads the unread rows (owner: "en son biten en yukarı"). An exact tie falls
+  back to first appearance (the accum Map's insertion order). `stateAt` is set only when the
+  state VALUE changes (a live edge, or a mirror flush that moves the bucket), never by a tick. That
+  split is load-bearing: the rows once sorted on `updatedAt` DESC, and `updatedAt` is bumped by
+  every event including the `onNodeNowChange` activity/context ticks, so a busy session climbed to
+  the top every few seconds and — because the panel draws only the first `HUD_ROW_CAP` rows — each
+  climb also evicted the last row and handed it back ("keeps reshuffling, things disappear and
+  come back"). `updatedAt` still drives the row's reltime tag and the staleness watchdog only.
+- **hover grow**: the collapsed capsule swells `--capsule-hover-grow` (4 px) sideways and down
+  while the pointer is on it (`.hovering`, toggled on pointerenter/leave in main.ts — not `:hover`,
+  the window is click-through until that event). Fused, it grows LEFT only (right edge pinned to the
+  notch). It is the feedback before the hover dwell opens the panel, and the only one when
+  hover-expand is off.
 - **`unread`** is the done latch said out loud (`state === 'done' && !doneSeen`) — the same mark
   the sidebar carries. It was previously readable only as "the row exists at all", which is
   invisible beside five other rows and looks like a glitch when a phone-side read-ack retires the
@@ -143,8 +173,17 @@ Row shape sent to the HUD:
 Reuse `src/renderer/lib/mascot.ts` (`CLAUDE_MASCOT` data-URI + `CODEX_MASCOT` geometry +
 `pet-codex.webp`) and the walk-cycle CSS from AgentMascot/styles.css — plain DOM, no React
 coupling needed (React optional; keep the HUD lean). Animation is CSS-driven, not a JS clock: the
-claude walk cycle is `0.8s steps(1)` (2 frames) and the brand-mark breathe `1.6s ease-in-out`, both
-disabled under `prefers-reduced-motion`.
+claude walk cycle is `0.8s steps(1)` (2 frames) and the brand-mark breathe `1.6s ease-in-out`.
+
+**Reduce Motion.** The panel is its own window with no settings store, so Settings → Appearance →
+Reduce Motion reaches it as `reduceMotion` in the push it already receives. The panel resolves
+System against the OS itself (and follows a live OS change), and writes the result to
+`data-nt-reduce-motion` on its document element, the same attribute the app window uses. With it
+on, nothing in the strip loops: the mascots rest on their first frame, the brand mark, the dots and
+the done blob stay lit, and the hover grow is instant. Colour and shape carry the state, never the
+motion. `hud.css` keys every such rule on `@scope (:root[data-nt-reduce-motion='on'])`, never on a
+raw `prefers-reduced-motion` query; `hud.reduced-motion.test.ts` fails on a repeating animation
+that is not stopped there.
 
 The HUD is **one black rounded-bottom capsule (`.hud-capsule`) that EXTENDS the physical notch** —
 fused, seamless: its TOP edge is at `y=0` sharing the notch's black (top corners SQUARE), only the

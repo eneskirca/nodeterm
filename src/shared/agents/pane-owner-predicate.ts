@@ -43,6 +43,11 @@ export interface PaneOwner {
   /** Native Windows process birth times, paired with pids. Guards PID reuse when the
    * console root outlives a child. POSIX readers retain their existing contract. */
   processBirths?: readonly string[]
+  /**
+   * `#{session_attached}` of the pane's tmux session, counting every client — this desktop's own
+   * included. Read on the REMOTE (SSH) leg only; absent elsewhere and when the read did not parse.
+   */
+  sessionClients?: number
 }
 
 /**
@@ -68,7 +73,11 @@ export const AGENT_BINARIES: Record<string, readonly string[]> = {
   gemini: ['gemini'],
   opencode: ['opencode'],
   grok: ['grok'],
-  antigravity: ['agy'],
+  // `agy-bin` (issue #1373): on Linux `agy` is commonly a shell wrapper that ends in
+  // `exec …/agy-bin "$@"`, so after the exec the foreground group holds `agy-bin` and no `agy` at
+  // all. Reported from the field, not measured here — the name is Antigravity's own and collides
+  // with nothing a plain terminal runs, so admitting it widens the predicate by that one binary.
+  antigravity: ['agy', 'agy-bin'],
   cursor: ['cursor-agent']
 }
 

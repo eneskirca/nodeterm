@@ -100,16 +100,19 @@ describe('alertsHere', () => {
 })
 
 describe('unreadCountHere', () => {
-  it('each window counts only the unread nodes it would alert for, so the shares sum to the total', () => {
+  it('each window counts the unread nodes of the projects it owns, so the shares sum to the total', () => {
     const all = [
       { id: 'a', nodes: [{ id: 'a1' }, { id: 'a2' }] },
       { id: 'b', nodes: [{ id: 'b1' }] }
     ] as never
-    const byId = { a1: { unread: true }, a2: { unread: false }, b1: { unread: true }, orphan: { unread: true } }
-    const main = unreadCountHere(byId, all, (id) => id !== 'b')
-    const popout = unreadCountHere(byId, [{ id: 'b', nodes: [{ id: 'b1' }] }] as never, (id) => id === 'b', { popout: true })
-    expect(main).toBe(2) // a1 + the node no project knows
+    const unread = new Set(['a1', 'b1', 'orphan'])
+    const main = unreadCountHere(all, unread, (id) => id !== 'b')
+    const popout = unreadCountHere([{ id: 'b', nodes: [{ id: 'b1' }] }] as never, unread, (id) => id === 'b')
+    expect(main).toBe(1) // a1: the main window's stale mirror of `b` does not count b1 a second time
     expect(popout).toBe(1) // b1 only
-    expect(main + popout).toBe(3)
+    expect(main + popout).toBe(2) // an entry whose node is in no project counts in no window
+  })
+  it('nothing unread costs no project walk', () => {
+    expect(unreadCountHere([{ id: 'a', nodes: [{ id: 'a1' }] }] as never, new Set(), () => true)).toBe(0)
   })
 })

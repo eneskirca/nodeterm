@@ -1,4 +1,5 @@
 import { subagentReplay } from '../core/subagent-replay'
+import { registerAgentStatusSnapshotIpc } from '../core/agent-status-snapshot'
 import fs from 'fs'
 import { readAgentSessionName } from '../core/agent-session-name'
 import { startSessionNameSweep, displayNodeTitle } from '../core/session-name-sweep'
@@ -10,7 +11,7 @@ import { ServerPlatform } from './platform-server'
 import { Auth } from './auth'
 import { createHttpHandler } from './http'
 import { attachWsServer } from './ws'
-import { describeTrustedNets } from './proxy-trust'
+import { authBootMessages } from './auth-boot-messages'
 import type { ServerConfig } from './config'
 
 import { initPlatform } from '../core/platform'
@@ -81,6 +82,7 @@ import {
   recordAgentEvent,
   ackDone,
   setMirrorSettingsProvider,
+  mirrorClaudeSessionIdFlag,
   setMirrorLiveNodesProvider,
   setMirrorServerProvider,
   onInboxActionable,
@@ -92,7 +94,8 @@ import {
   setNodeHibernated,
   seedNodeIdentities,
   sessionNameSweepEntries,
-  nodeSessionName
+  nodeSessionName,
+  nodesForAgentSession
 } from '../core/agent-status-mirror'
 import { mirrorCustomAgents } from '../core/mirror-custom-agents'
 import { createPushNotify, createLiveUpdatePush } from '../core/push-notify'
@@ -131,17 +134,7 @@ import { launchHeadless } from '../core/headless-launch'
 import { HEADLESS_COLS, HEADLESS_ROWS, localNodePtyOptions } from '../shared/node-pty-options'
 import { assembleResumeCommand } from '../shared/agents/launch'
 import { gatePermissionMode, type AgentId, type BuiltinAgentId } from '../shared/agents/config'
-import {
-  createWatchLinkService,
-  registerWatchLinkIpc,
-  sendToOwners,
-  shutdownWithin,
-  workspaceNodeState,
-  type WatchLinkService
-} from '../core/watch-link/service'
-import { createWatchLinkApi } from '../core/watch-link/api'
-import { WatchLinkStore } from '../core/watch-link/store'
-import { createWatchPty, watchRemoteFor, watchRemoteRecords, type WatchRemote } from '../core/watch-link/pty-seam'
+import { removeRetiredLiveLinkData } from '../core/retired-data-cleanup'
 
 // Same env-override + default as src/core/check.ts / license.ts / src/main/telemetry.ts — each
 // shell derives it locally rather than sharing an import (src/server must not import src/main).
@@ -149,8 +142,6 @@ const API_BASE = process.env.NODETERM_API_BASE || 'https://api.nodeterm.dev'
 // The hosted team relay's wss endpoint. Same env override + default as the desktop's RELAY_URL
 // (src/main/remote/host-service.ts), derived locally for the same reason as API_BASE.
 const RELAY_URL = process.env.NODETERM_RELAY_URL || 'wss://relay.nodeterm.dev'
-/** How long close() waits for the live-link service's last write (the desktop races 1.5 s). */
-const WATCH_LINKS_STOP_MS = 2_000
 
 /**
  * App version fed to ServerPlatform (surfaced to the renderer as the desktop app's
@@ -232,15 +223,13 @@ export async function startServer(
 
   const auth = new Auth(config.dataDir)
   if (config.passwordSeed && !auth.isConfigured()) auth.setPassword(config.passwordSeed)
-  if (config.trustProxy) {
-    // Loud on purpose: this line is the operator's one chance to notice a trust
-    // misconfiguration (wrong header name, or nets wider than the proxy's own subnet).
-    console.log(
-      `⚠️  Proxy header trust ENABLED: requests from [${describeTrustedNets(config.trustProxy.nets)}] ` +
-        `carrying a non-empty "${config.trustProxy.header}" header are authenticated WITHOUT a ` +
-        `password. Ensure ONLY your SSO reverse proxy can reach this server from those networks, ` +
-        `and that it strips/overwrites this header on client requests.`
-    )
+  // Loud on purpose: these lines are the operator's one chance to notice a sign-in
+  // misconfiguration (header trust refused for want of a secret, nets wider than the proxy's own
+  // subnet, a short seeded password). See auth-boot-messages.ts.
+  {
+    const { errors, notices } = authBootMessages(config)
+    for (const line of errors) console.error(line)
+    for (const line of notices) console.log(line)
   }
   if (!config.headless && !auth.isConfigured()) {
     // No password set yet: print the one-time setup URL so the operator can bootstrap.
@@ -377,7 +366,8 @@ export async function startServer(
     getSettings: () => settingsStore.get(),
     onSettingsChange: (cb) => settingsStore.onChange(cb),
     downloadTickets,
-    localProjectCwd: (projectId: string) => workspaceStore.localCwdForProject(projectId)
+    localProjectCwd: (projectId: string) => workspaceStore.sideFilesFolderForProject(projectId),
+    whiteboardLocation: (projectId: string) => workspaceStore.whiteboardLocationForProject(projectId)
   })
   // Project setup/archive runner — same construction as src/main/index.ts, and the SAME
   // `registerProjectSetupHandlers` trust boundary (project-setup-handlers.ts): it derives rootPath/
@@ -445,7 +435,7 @@ export async function startServer(
   // an SSH-ref project answers `{ entries: [], unsupported: true }` (v1: no remote board log here).
   const boardLog = registerBoardLogHandlers(platform, {
     route: (projectId: string): BoardLogRoute => {
-      const cwd = workspaceStore.localCwdForProject(projectId)
+      const cwd = workspaceStore.boardLogRootForProject(projectId)
       return cwd ? { kind: 'local', cwd } : { kind: 'unsupported' }
     }
   })
@@ -529,6 +519,9 @@ export async function startServer(
     return {
       claudePermissionMode: s.claudePermissionMode,
       autoSupported: localClaudeCaps?.autoPermissionMode === true,
+      // A phone starting a Claude session here may then mint `--session-id` and register the node
+      // with it (MirrorSettings.claudeSessionIdFlag). Unprobed / older CLI ⇒ absent ⇒ bare command.
+      ...mirrorClaudeSessionIdFlag(localClaudeCaps?.sessionIdFlag),
       ...(localCodexCaps?.approvalValues
         ? { codexApprovalValues: localCodexCaps.approvalValues }
         : {}), // unprobed ⇒ absent ⇒ the reader uses the baseline vocabulary
@@ -656,6 +649,8 @@ export async function startServer(
   // inbox event(s) + re-sends an 'end' live-update so the paired phone dismisses its lingering DONE
   // Live Activity. Fire-and-forget; no-op with no unresolved done.
   platform.handle(IPC.agentSubagentSnapshot, () => subagentReplay.snapshot())
+  // The host's per-node agent states off the mirror, for a relay tab that joins late (parity with desktop).
+  registerAgentStatusSnapshotIpc(platform)
   platform.handle(IPC.agentAckDone, (nodeId: string) => {
     ackDone(nodeId)
   })
@@ -806,21 +801,15 @@ export async function startServer(
       (project) => platform.broadcast(IPC.workspaceServerChange, project)
     )
   })
-  // Live links (src/core/watch-link/service.ts). Assigned after the hosted-team block below; declared
-  // here because the onPersist closure runs at the boot load just below (a later `const` would be a
-  // TDZ throw inside that load, which it would then report as a failed load).
-  let watchLinks: WatchLinkService | null = null
-  // Every load()/save() is a canvas change as far as links are concerned: a browser drawing a
-  // bridge edge reaches us as the workspace save it triggers. It also refreshes the local-ref
-  // watcher set, so projects added or removed while the server runs get the same hand-edit path.
+  // Every load()/save() refreshes the local-ref watcher set, so projects added or removed while the
+  // server runs get the same hand-edit path.
   workspaceStore.onPersist = () => {
     workspaceWatcher.sync()
     contextLink.refresh()
     refreshNodeTokens()
-    watchLinks?.onWorkspaceChanged()
   }
   // Nothing has read the workspace index yet — the desktop gets its first load from the renderer,
-  // and this shell may never have one. Read it once so links are live before any browser connects.
+  // and this shell may never have one. Read it once, before any browser connects.
   // Read-only: boot must not sideline a conflict-marked project.json (that stays a renderer/probe
   // decision). The onPersist above turns this load into the initial refresh.
   await workspaceStore.load({ sideline: false }).catch((e) => {
@@ -872,9 +861,12 @@ export async function startServer(
 
   // Session budget (docs/SERVER.md): reap long-idle DETACHED nt- tmux sessions under memory
   // pressure (10%-of-RAM watermark) or past a count cap, on BOTH the local socket and the
-  // SSH-remote socket (`nodeterm-rmt`) — a host serving SSH projects accumulates sessions there,
-  // and this standing process is the natural owner of reaping them (field report: 95 sessions /
-  // 34 GB idle claude). Attached sessions are never touched; a reaped node cold-restores on next
+  // legacy SSH-remote socket (`nodeterm-rmt`, where pre-unification builds' SSH projects left
+  // sessions — today an SSH project spawns on `node-terminal` too) — a host that served SSH
+  // projects accumulates sessions there, and this standing process is the one that can reap
+  // them when the host is short of memory (field report: 95 sessions / 34 GB idle claude). The count
+  // cap covers only THIS instance's sessions: a desktop attached over SSH shares the socket.
+  // Attached sessions are never touched; a reaped node cold-restores on next
   // open. Kill switch + tuning via NODETERM_SESSION_* env (core/session-budget.ts).
   // `shadowed` subtracts our own control-mode shadows from tmux's attached flag: a shadow is a real
   // tmux client but NOT a watcher, so a shadowed session must stay exactly as cullable as an idle
@@ -1021,6 +1013,9 @@ export async function startServer(
     // stop a stream the viewer already joined). One map lookup.
     nodeOfSession: (sessionId) => ptyManager.nodeOfSession(sessionId),
     projectCwd: (projectId) => workspaceStore.localCwdForProject(projectId),
+    // A `context:update` names an agent session, not a node: the mirror attributes it, so a
+    // non-editor receives a meter only for a session of a shared project.
+    nodesOfAgentSession: (sessionId) => nodesForAgentSession(sessionId),
     // A share or unshare: the authority adopts what joined and writes + releases what left, then every
     // client hears the new governed set (a client alone on a newly shared canvas must start publishing).
     // RESIDUAL, the share-time window (docs/hosted-team-relay.md): an edit a client made just before
@@ -1090,7 +1085,10 @@ export async function startServer(
                 paneCommand: (k) => ptyManager.paneCommand(k),
                 writeHeadless: (k, d) => ptyManager.writeHeadless(k, d),
                 onOutput: (k, cb) => ptyManager.onOutput(k, cb),
-                releaseHeadless: (k) => ptyManager.releaseHeadless(k)
+                releaseHeadless: (k) => ptyManager.releaseHeadless(k),
+                // This launch RELEASES its client, so its Enter must be the tmux server's (#1498):
+                // without this the launcher falls back to a client-written Enter and a 1 s wait.
+                sendPaneKeys: (k, d) => ptyManager.sendPaneKeys(k, d)
               },
               { ptyOptions: localNodePtyOptions(project, node, { cols: HEADLESS_COLS, rows: HEADLESS_ROWS }), command, release: true, requirePersistent: true }
             )
@@ -1143,45 +1141,9 @@ export async function startServer(
     authority.sharedChanged()
   }
 
-  // Live links (docs/live-links.md): the SAME core service the desktop registers, over the real seams.
-  // This edition has no license layer yet (`initLicense` is desktop-only), so the service is registered
-  // UNSUPPORTED with no entitlement (controller ruling R43): create answers `unsupported` — the browser
-  // shows "Live links need a Pro license on this server — not available in the Server Edition yet",
-  // never an Upgrade button — list answers [], and nothing is loaded, hosted or revoked. A server
-  // license layer (a named follow-up) changes `entitlement` and drops `unsupported`, nothing else.
-  // Headless, no keychain: the links file is a 0600 file in the data dir (spec D8). The workspace
-  // index was read above, so there is no load to wait for.
-  const watchRemote = (nodeId: string): WatchRemote => watchRemoteFor(nodeId, watchRemoteRecords(workspaceStore, () => undefined))
-  watchLinks = createWatchLinkService({
-    api: createWatchLinkApi({ apiBase: API_BASE }),
-    relayUrl: RELAY_URL,
-    store: new WatchLinkStore({ file: path.join(config.dataDir, 'watch-links.json') }),
-    entitlement: () => null,
-    relayAllowed: () => true,
-    nodeState: (nodeId) => workspaceNodeState(workspaceStore, nodeId),
-    clients: {
-      attach: (sink) => platform.attach(sink, { quiet: true, selfPaced: true }),
-      // The per-client drops a departed client is owed (its pty subscriptions), then the sink.
-      detach: (id) => {
-        dropUiClient(id)
-        platform.detach(id)
-      }
-    },
-    // The desktop's rule (core's `watchRemoteFor`), with no SSH-project manager here (no master): a node
-    // in a HOST's tmux — an SSH project's, or a remote-tmux node in a local project — is joinable only
-    // while this core holds its session live (join-only never spawns), and never through the local tmux.
-    pty: createWatchPty(ptyManager, watchRemote),
-    // The same check as the desktop (links stay unsupported here, but the member answers): a node in a
-    // host's tmux would run there, never in this core's Zellij.
-    controlSupport: (nodeId) => (watchRemote(nodeId).requireRemote ? 'ok' : ptyManager.nodeControlSupport(nodeId)),
-    emit: (channel, ...args) => sendToOwners(platform, channel, ...args),
-    unsupported: true
-  })
-  registerWatchLinkIpc(platform, watchLinks)
-  // Two servers on one data dir would host (and revoke) each other's links.
-  if (otherServerHere) {
-    console.error('Live links: NOT started — another nodeterm server owns this data directory.')
-  } else void watchLinks.init()
+  // Live links were retired (2026-11): remove an old store's files from the data dir once per boot
+  // (they almost certainly never existed here). Never throws.
+  void removeRetiredLiveLinkData(config.dataDir)
 
   // Headless notification host: every core service above (incl. the loopback hook server, which
   // is its own listener and MUST run) is booted, but we bind NO public HTTP/WS listener — no
@@ -1199,9 +1161,6 @@ export async function startServer(
         // pty subscriptions) while the pty layer is still up. Same two lines in the serving close().
         await teamAdmin.close()
         hosted.stop()
-        // Stop the live-link hosts while the pty layer is still up (their viewers leave cleanly),
-        // bounded: the links file's last write must not hold the close on a stalled disk.
-        await shutdownWithin(watchLinks, WATCH_LINKS_STOP_MS)
         // Detach PTY clients — tmux sessions keep running (Phase 1 contract).
         sessionReaper.stop()
         pressure.stop()
@@ -1233,6 +1192,7 @@ export async function startServer(
       auth,
       rendererDir: config.rendererDir,
       trustProxy: config.trustProxy,
+      publicOrigin: config.publicOrigin,
       downloadTickets
     })
   )
@@ -1242,7 +1202,8 @@ export async function startServer(
     platform,
     auth,
     onClientGone: dropUiClient,
-    trustProxy: config.trustProxy
+    trustProxy: config.trustProxy,
+    publicOrigin: config.publicOrigin
   })
 
   await new Promise<void>((resolve, reject) => {
@@ -1266,8 +1227,6 @@ export async function startServer(
       // headless close() above).
       await teamAdmin.close()
       hosted.stop()
-      // Stop the live-link hosts while the pty layer is still up (see the headless close() above).
-      await shutdownWithin(watchLinks, WATCH_LINKS_STOP_MS)
       // End the browser WebSockets next, BEFORE the canvas authority stops (N3). Once it has stopped
       // and been detached, a save from a still-attached tab is written un-overlaid, over its final
       // flush. Ending the sockets stops new saves; the `idle()` below lets the ones already queued

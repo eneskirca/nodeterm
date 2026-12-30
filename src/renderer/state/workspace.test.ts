@@ -8,6 +8,7 @@ import {
   createCodexAccountLoginNode,
   createAgentNode,
   createDinoNode,
+  createWhiteboardNode,
   duplicateNode,
   createSystemLoginNode,
   isAccountLoginNode,
@@ -23,6 +24,7 @@ import {
   selectedRootIds,
   ungroupNodes
 } from './workspace'
+import { useSettings } from './settings'
 import type { CanvasNode } from './workspace'
 import type { Project } from '@shared/types'
 
@@ -839,9 +841,21 @@ describe('accountId on Claude node factories', () => {
     const node = createAgentNode('claude', 0, undefined, undefined, undefined, undefined, 'a1')
     expect(node.data.accountId).toBe('a1')
   })
-  it('stamps accountId onto a Codex agent node (S6 per-node account picker)', () => {
+  it('stamps a CODEX accountId onto a Codex agent node (S6 per-node account picker)', () => {
+    // The id must be one the Codex list owns: the two account lists share an id alphabet, and a
+    // Claude account id on a Codex node is refused at spawn (issue #1423).
+    const before = useSettings.getState().settings
+    useSettings.setState({ settings: { ...before, codexAccounts: [{ id: 'a1', label: 'a1' }] } })
+    try {
+      const node = createAgentNode('codex', 0, undefined, undefined, undefined, undefined, 'a1')
+      expect(node.data.accountId).toBe('a1')
+    } finally {
+      useSettings.setState({ settings: before })
+    }
+  })
+  it('does not stamp an id the Codex list does not own onto a Codex agent node (#1423)', () => {
     const node = createAgentNode('codex', 0, undefined, undefined, undefined, undefined, 'a1')
-    expect(node.data.accountId).toBe('a1')
+    expect(node.data.accountId).toBeUndefined()
   })
   it('does not stamp accountId onto a non-account agent node', () => {
     // Accounts bind to the Claude/Codex builtins only — another agent never carries one.
@@ -1084,6 +1098,47 @@ describe('createSystemLoginNode (issue #420)', () => {
     // trust prompt stood between the click and the OAuth flow.
     expect(createSystemLoginNode(0, undefined, '/work/repo').data.cwd).toBe('/work/repo')
     expect(createSystemLoginNode(0).data.cwd).toBeUndefined()
+  })
+})
+
+describe('whiteboard node serialization', () => {
+  const board = (data: Record<string, unknown> = {}): CanvasNode =>
+    ({
+      id: 'whiteboard-1',
+      type: 'whiteboard',
+      position: { x: 10, y: 20 },
+      width: 900,
+      height: 600,
+      data: { title: 'Board', color: '#64d2ff', group: null, ...data }
+    }) as unknown as CanvasNode
+
+  it('round-trips whiteboardSource and boardRev through both serializers', () => {
+    const states = flowToNodeStates([board({ whiteboardSource: 'whiteboard-orig', boardRev: 1729000000000 })])
+    expect(states[0]).toMatchObject({ kind: 'whiteboard', whiteboardSource: 'whiteboard-orig', boardRev: 1729000000000 })
+    const back = nodeStatesToFlow(states)
+    expect(back[0].type).toBe('whiteboard')
+    expect(back[0].data).toMatchObject({ whiteboardSource: 'whiteboard-orig', boardRev: 1729000000000 })
+  })
+
+  it('drops a whiteboardSource from project.json that is not a plain node id (the core reads files by it)', () => {
+    const states = flowToNodeStates([board()])
+    for (const bad of ['../../etc/passwd', 'a/b', '..', 42]) {
+      const back = nodeStatesToFlow([{ ...states[0], whiteboardSource: bad as string }])
+      expect(back[0].data.whiteboardSource).toBeUndefined()
+    }
+  })
+
+  it('never saves autoEdit — it only opens a board the moment it is created', () => {
+    expect(createWhiteboardNode(0).data.autoEdit).toBe(true)
+    expect(flowToNodeStates([board({ autoEdit: true })])[0]).not.toHaveProperty('autoEdit')
+  })
+
+  it('a duplicate reads the original board by id and gets a whiteboard id, not a terminal one', () => {
+    const copy = duplicateNode(board())
+    expect(copy.id).toMatch(/^whiteboard-/)
+    expect(copy.data.whiteboardSource).toBe('whiteboard-1')
+    // A copy of a copy still points at the board that actually has the drawing.
+    expect(duplicateNode(board({ whiteboardSource: 'whiteboard-orig' })).data.whiteboardSource).toBe('whiteboard-orig')
   })
 })
 

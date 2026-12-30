@@ -72,7 +72,9 @@ export interface AgentNodeStatus {
    * `saveClocks`) — never inside the main table, whose write cadence stays exactly what it was.
    * Bounded: `LAST_SEEN_MAX` newest, `LAST_SEEN_MAX_AGE_MS` old at most, dropped with the node by
    * `remove` (a deletion path that bypasses `remove` leaves a clock that ages out; it can never make
-   * a row, since rows come from canvas nodes).
+   * a row, since rows come from canvas nodes). The age-out is also the boot sweep's grace: an entry
+   * whose node is in no project is dropped once its clock is gone (`orphanStatusIds`,
+   * lib/unreadBadge.ts).
    *
    * It is a record of the PAST, restored as nothing else:
    *  - NOT as `state`: after a relaunch nothing has reported, a turn may have started or ended while
@@ -88,7 +90,10 @@ export interface AgentNodeStatus {
    *    with no hook event in this run, deliberately — see `hibernation-policy.ts` ("A restored clock
    *    is not an idle proof").
    * Its readers are the sessions sidebar's order and age label (`sessionList.ts`), which use it only
-   * while `lastEventAt` is unset, and the bulk-pause gate above. `lastSeen.restored` (set on load, never written) is what says the
+   * while `lastEventAt` is unset, the sidebar's "Last known: Done" hint on a row with no live state
+   * (the row stays under Unknown; display only, issue #1523 — it reads the
+   * separate `lastSeen.known`, see `LastSeen`), and the bulk-pause gate above, which reads
+   * `lastSeen.state` only. `lastSeen.restored` (set on load, never written) is what says the
    * clock is from BEFORE the restart; any hook event in this run replaces the object without it.
    *
    * Written on EVERY hook event, same-state ones included (in place, no re-render — the fast path's
@@ -421,6 +426,9 @@ export interface AgentStatusStore {
   /** Record a /loop iteration (count++ and append its summary). No-op if not looping. */
   bumpLoop(id: string, message?: string): void
   remove(id: string): void
+  /** Drop several entries with ONE write of each key (the boot sweep of orphaned entries —
+   *  `orphanStatusIds` in lib/unreadBadge.ts decides which). Ids not in the table are ignored. */
+  removeMany(ids: readonly string[]): void
 }
 
 /** The persisted "last seen" clock (see `AgentNodeStatus.lastSeen`). */
@@ -428,11 +436,36 @@ export interface LastSeen {
   /** Epoch ms of the last hook event this machine received for the node. */
   at: number
   /** The state that event asserted; undefined = the event left the state unknown (a SessionStart
-   *  or SessionEnd). */
+   *  or SessionEnd). Read by the bulk-pause gate (`idleForPause`), so it keeps exactly this
+   *  meaning. */
   state?: AgentState
+  /** DISPLAY ONLY (issue #1523): the state the last event asserted, or a `done` remembered across
+   *  the stateless events since. A stateless event moves `at` and clears `state` but keeps a `done`
+   *  here (`nextLastSeen`), and only a `done`; an explicit SessionEnd clears it
+   *  (`setSessionEnded`), since a shell owns that pane now. Read by the sessions sidebar's
+   *  label, hint and tooltip only, as `known ?? state` (a clock saved before this field has only
+   *  `state`). Never read by a gate. Persisted only when it differs from `state`. */
+  known?: AgentState
   /** TRANSIENT, set on load only: this clock came off disk, from before the app restarted. Never
    *  written back — every hook event in this run builds a fresh object without it. */
   restored?: true
+}
+
+/**
+ * The clock a hook event leaves behind: `at` always moves and `state` is exactly the event's (a
+ * stateless SessionStart / SessionEnd clears it, as before — bulk pause reads it). `known` is the
+ * event's state, or when it has none a previous `done` (issue #1523), for the sidebar only. Only
+ * `done` is carried: a SessionStart is a CLI back at its prompt, so a question, an approval or a turn
+ * from before it is over, and a remembered `waiting` would be counted as "was waiting before the
+ * restart" by the needs-you notice (`waitingBeforeRestart`), which reads the same row field.
+ * Fresh object, never `restored`.
+ */
+export function nextLastSeen(prev: LastSeen | undefined, at: number, state: AgentState | undefined): LastSeen {
+  const known = state ?? ((prev?.known ?? prev?.state) === 'done' ? 'done' : undefined)
+  const out: LastSeen = { at }
+  if (state) out.state = state
+  if (known) out.known = known
+  return out
 }
 
 /** At most this many persisted clocks (newest kept): a canvas that has churned through thousands of
@@ -463,13 +496,15 @@ const AGENT_STATES: ReadonlySet<string> = new Set<AgentState>(['working', 'waiti
  */
 export function readLastSeen(v: unknown, nowMs: number): LastSeen | undefined {
   if (!v || typeof v !== 'object') return undefined
-  const { at, state } = v as { at?: unknown; state?: unknown }
+  const { at, state, known } = v as { at?: unknown; state?: unknown; known?: unknown }
   if (typeof at !== 'number' || !Number.isFinite(at) || at <= 0) return undefined
   if (at > nowMs + LAST_SEEN_FUTURE_SLACK_MS) return undefined
   if (nowMs - at > LAST_SEEN_MAX_AGE_MS) return undefined
-  return typeof state === 'string' && AGENT_STATES.has(state)
-    ? { at, state: state as AgentState }
-    : { at }
+  const out: LastSeen = { at }
+  if (typeof state === 'string' && AGENT_STATES.has(state)) out.state = state as AgentState
+  // The display-only hint (see `LastSeen.known`), checked the same way. It never fills in `state`.
+  if (typeof known === 'string' && AGENT_STATES.has(known)) out.known = known as AgentState
+  return out
 }
 
 /** The ids whose `lastSeen` may be written: the `LAST_SEEN_MAX` newest. Pure, for the bound test. */
@@ -537,10 +572,16 @@ export interface AgentStatusSession {
  * instance hydrates from and saves to; `undefined` = in-memory only (load returns nothing,
  * save is a no-op — the instance never touches localStorage). See the module docblock for
  * why only the default instance has a key today.
+ *
+ * The two callbacks are this store's only reports OUT, and both are injected so that only the
+ * store that describes this machine's own core has them: `ackDone` (a read of a finished session,
+ * see `clearUnread`) and `reportHibernated` (the SLEEPING flag, see `setHibernated`). Absent = the
+ * fact stays in this store. A relay tab's store gets neither (`agentStatusForApi`).
  */
 export function createAgentStatusSession(
   persistKey?: string,
-  ackDone?: (nodeId: string) => void
+  ackDone?: (nodeId: string) => void,
+  reportHibernated?: (nodeId: string, on: boolean) => void
 ): AgentStatusSession {
   if (persistKey === KEY) migrateLegacyKey()
 
@@ -690,11 +731,15 @@ export function createAgentStatusSession(
     cancelClockSave()
     if (!persistKey) return
     try {
-      const out: Record<string, { at: number; state?: AgentState }> = {}
-      // A fresh object of exactly the two fields: `restored` and anything else never ride out.
+      const out: Record<string, { at: number; state?: AgentState; known?: AgentState }> = {}
+      // A fresh object of these fields only: `restored` and anything else never ride out. `known`
+      // only when it says something `state` does not (it is read as `known ?? state`).
       for (const id of lastSeenKeep(byId)) {
         const c = byId[id].lastSeen!
-        out[id] = c.state ? { at: c.at, state: c.state } : { at: c.at }
+        const rec: { at: number; state?: AgentState; known?: AgentState } = { at: c.at }
+        if (c.state) rec.state = c.state
+        if (c.known && c.known !== c.state) rec.known = c.known
+        out[id] = rec
       }
       localStorage.setItem(lastSeenKey(persistKey), JSON.stringify(out))
     } catch {
@@ -805,7 +850,14 @@ export function createAgentStatusSession(
         ) {
           // Same-state event: refresh freshness in place — stateAt is never rendered, and a
           // new object here would re-render every node header on each tool event.
-          if (s.byId[id]?.lastSeen?.restored) {
+          // OWN entries only: for an id with no entry of its own, a plain lookup of a name
+          // `Object.prototype` owns (`__proto__`, `constructor`, …) answers the prototype's value,
+          // and the in-place writes below would then land on `Object.prototype` (or `Object`) for
+          // the whole renderer. A relay host's ids are refused before they get here
+          // (`isHostNodeId`); this is the store's own guard, and for every real id it is the same
+          // lookup as before.
+          const own = Object.hasOwn(s.byId, id) ? s.byId[id] : undefined
+          if (own?.lastSeen?.restored) {
             // The FIRST event after a restart for a node whose state is still unknown (a
             // SessionStart from a cold-restore resume, say) is same-state by construction. Not in
             // place: the row must lose its "restored" label and re-sort NOW, not whenever another
@@ -815,27 +867,38 @@ export function createAgentStatusSession(
             return {
               byId: {
                 ...s.byId,
-                [id]: { ...s.byId[id], stateAt: now, stateVerified: verified === true, lastSeen: { at: now, state } }
+                [id]: {
+                  ...own,
+                  stateAt: now,
+                  stateVerified: verified === true,
+                  lastSeen: nextLastSeen(own.lastSeen, now, state)
+                }
               }
             }
           }
-          if (s.byId[id]) {
-            s.byId[id].stateAt = now
+          if (own) {
+            own.stateAt = now
             // "Last seen" is the last hook EVENT, so a same-state one moves it too — in place, like
             // `stateAt`, and saved on the trailing debounce rather than once per tool event.
-            s.byId[id].lastSeen = { at: now, state }
+            own.lastSeen = nextLastSeen(own.lastSeen, now, state)
             scheduleClockSave()
             // The evidence rides along, in place and for the same reason: a re-assert of the SAME
             // state by a legacy POST must not leave an earlier `true` standing, or this copy would
             // disagree with the mirror the gate actually reads.
-            s.byId[id].stateVerified = verified === true
+            own.stateVerified = verified === true
           }
           return s
         }
         // The ONE place a state transition is recorded, so it is also the one place the idle
         // clock is stamped (the same-state fast path above deliberately does not touch it —
         // see `lastEventAt`).
-        const next = { ...prev, state, stateAt: now, lastEventAt: now, lastSeen: { at: now, state } }
+        const next = {
+          ...prev,
+          state,
+          stateAt: now,
+          lastEventAt: now,
+          lastSeen: nextLastSeen(prev.lastSeen, now, state)
+        }
         // Written on the same edge the state is — the evidence describes THIS transition, and an
         // absent argument is not evidence.
         next.stateVerified = verified === true
@@ -991,10 +1054,14 @@ export function createAgentStatusSession(
         const prev = s.byId[id] ?? EMPTY
         if (!!prev.hibernated === on) return s
         // The renderer owns this flag; the core only mirrors it (agent-status mirror → SLEEPING on
-        // the phone). Reported on the same edge the store changes, guarded because tests (and any
-        // non-preload context) run this store without a bridge.
+        // the phone). Reported on the same edge the store changes, through the injected callback:
+        // only the default store has one, because only its node ids are this desktop's own. A relay
+        // tab's pause reported here put the HOST's node id into THIS desktop's mirror, where a
+        // hibernated entry never expires and survives a restart, and nothing ever reported it
+        // false. Guarded because tests (and any non-preload context) run this store without a
+        // bridge.
         try {
-          window.nodeTerminal?.reportHibernated?.(id, on)
+          reportHibernated?.(id, on)
         } catch {
           /* the mirror is a side-channel; a failed report must never break the store */
         }
@@ -1096,9 +1163,20 @@ export function createAgentStatusSession(
     setSessionEnded: (id, on) =>
       set((s) => {
         const prev = s.byId[id] ?? EMPTY
-        if (!!prev.sessionEnded === on) return s
-        // Transient, no `save()`: see the field comment.
-        return { byId: { ...s.byId, [id]: { ...prev, sessionEnded: on ? true : undefined } } }
+        // An explicit SessionEnd also drops the sidebar's last-known hint (`LastSeen.known`), and
+        // persistently: `sessionEnded` itself is transient, so without this a reload would show a
+        // shell-only pane as "Last known: Done" (issue #1523). `state` is already unset by the
+        // SessionEnd's own `setState`.
+        const seen = prev.lastSeen
+        const dropHint = on && seen !== undefined && (seen.known !== undefined || seen.state !== undefined)
+        if (!!prev.sessionEnded === on && !dropHint) return s
+        const next: AgentNodeStatus = { ...prev, sessionEnded: on ? true : undefined }
+        if (dropHint) {
+          next.lastSeen = { at: seen.at, ...(seen.restored ? { restored: true as const } : {}) }
+          scheduleClockSave()
+        }
+        // Otherwise transient, no `save()`: see the field comment.
+        return { byId: { ...s.byId, [id]: next } }
       }),
 
     markBackgroundTask: (id) =>
@@ -1201,6 +1279,21 @@ export function createAgentStatusSession(
         // Now, not on the debounce: the deleted node's clock must not outlive it on disk.
         if (s.byId[id].lastSeen) saveClocks(byId)
         return { byId }
+      }),
+
+    removeMany: (ids) =>
+      set((s) => {
+        const present = ids.filter((id) => id in s.byId)
+        if (present.length === 0) return s
+        const byId = { ...s.byId }
+        let clocks = false
+        for (const id of present) {
+          if (byId[id].lastSeen) clocks = true
+          delete byId[id]
+        }
+        save(byId)
+        if (clocks) saveClocks(byId)
+        return { byId }
       })
   }))
 
@@ -1242,10 +1335,14 @@ const instanceByApi = new WeakMap<NodeTerminalApi, AgentStatusSession>()
 export function agentStatusForApi(api: NodeTerminalApi): AgentStatusSession {
   const existing = api ? instanceByApi.get(api) : undefined
   if (existing) return existing
-  // Keyless — remote status is never persisted (4a) — but the done-read ack routes to THAT core's
-  // api (a remote/relay core acks on its own host), so reading a finished remote session dismisses
-  // its phone activity too. A nullish api (node-env tests) gets no ack.
-  const session = createAgentStatusSession(undefined, api ? (id) => api.ackDone(id) : undefined)
+  // Keyless — remote status is never persisted (4a) — and with NO done-read ack: reading a remote
+  // session's finish clears unread on this desktop only (product decision 1). Nothing is sent back
+  // to that core (no `ackDone`, no `agent:ack-done`), so the host's own read state — its notch,
+  // its paired phone's Live Activity — stays as it was. And with NO hibernated report: a pause
+  // made on a team tab is this desktop's own view of the host's node. It is not the host's fact
+  // (v1 never tells the host), and it is not this desktop's either — its mirror (and the phone
+  // that reads it) describes this machine's nodes, and the host's node id has no place there.
+  const session = createAgentStatusSession(undefined, undefined, undefined)
   if (api) instanceByApi.set(api, session)
   return session
 }
@@ -1261,9 +1358,18 @@ export function agentStatusForApi(api: NodeTerminalApi): AgentStatusSession {
  */
 // The default (local core) acks the finished-session read to `window.nodeTerminal.ackDone` — guarded
 // for node-environment tests where no preload exists (the callback is invoked later, at clear time).
-const defaultAgentStatus = createAgentStatusSession(KEY, (id) => {
-  if (typeof window !== 'undefined') window.nodeTerminal?.ackDone?.(id)
-})
+const defaultAgentStatus = createAgentStatusSession(
+  KEY,
+  (id) => {
+    if (typeof window !== 'undefined') window.nodeTerminal?.ackDone?.(id)
+  },
+  // The SLEEPING flag, to this desktop's own mirror. Read at report time, like the ack: `window`
+  // has no bridge in node-environment tests, and the store's own try/catch keeps a throwing one
+  // from breaking the write.
+  (id, on) => {
+    if (typeof window !== 'undefined') window.nodeTerminal?.reportHibernated?.(id, on)
+  }
+)
 export { defaultAgentStatus }
 if (typeof window !== 'undefined' && window.nodeTerminal) {
   instanceByApi.set(window.nodeTerminal as NodeTerminalApi, defaultAgentStatus)

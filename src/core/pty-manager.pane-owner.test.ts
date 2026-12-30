@@ -221,7 +221,8 @@ describe('PtyManager.paneOwner', () => {
     expect(calls).toHaveLength(2)
     expect(calls[0]).toEqual({
       file: '/usr/bin/tmux',
-      args: ['-L', TMUX_SOCKET, 'display-message', '-p', '-t', TARGET, PANE_OWNER_FMT]
+      // Exact (`=name:`): a bare target prefix-matches a longer session on a miss.
+      args: ['-L', TMUX_SOCKET, 'display-message', '-p', '-t', `=${TARGET}:`, PANE_OWNER_FMT]
     })
     expect(calls[1]).toEqual({
       file: 'ps',
@@ -252,9 +253,9 @@ describe('PtyManager.paneOwner', () => {
     expect(calls[0].file).toBe('/usr/bin/ssh')
     expect(calls[0].args.includes('ControlPath=/tmp/cm-abc')).toBe(true)
     const script = calls[0].args.at(-1) as string
-    // The REMOTE socket, never the local one — a local `nt-<id>` would be another machine's session.
-    expect(script).toContain(`tmux -L ${RMT_TMUX_SOCKET} display-message`)
-    expect(script).not.toContain(`-L ${TMUX_SOCKET} `)
+    // The HOST's socket, reached over ssh (the one exec above is the ssh client — no local tmux ran,
+    // so a local `nt-<id>`, which would be another machine's session, was never asked).
+    expect(script).toContain(`tmux -L "$_nts" display-message`)
     // Both halves of the read live in the one script: the fenced identity, then the ps rows.
     expect(script).toContain("printf '%s\\n'")
     expect(script).toContain('ps -ww -o pid= -o pgid= -o stat= -o args= -t "$tty"')
@@ -285,7 +286,7 @@ describe('PtyManager.paneOwner', () => {
     }
     const mgr = await manager()
     expect(await mgr.paneOwner('some-other-node')).toBeNull()
-    expect(calls[0].args).toContain(sessionName('some-other-node'))
+    expect(calls[0].args).toContain(`=${sessionName('some-other-node')}:`)
   })
 
   it('answers null — not a partial owner — when tmux is unavailable', async () => {

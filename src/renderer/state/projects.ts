@@ -34,6 +34,7 @@ import { markWorkspaceDirty } from './workspaceDirty'
 import { rootPositionWith } from '@shared/root-position'
 import { folderName } from '../lib/projectOpen'
 import { ownsProjectHere, popoutProjectId } from './windows'
+import { useSettings } from './settings'
 // One order-independent key for an edge's endpoints — the SAME rule `hiddenLinkIds` uses, so a
 // rope and the bridge it covers are recognized as one relationship here too.
 import { pairKey as bridgePairKey } from '../lib/noteLink'
@@ -97,6 +98,9 @@ interface ProjectsState {
    *  on `Project.icon` and git-shared via project.json like name/color. No-op for an unknown id. */
   setProjectIcon(id: string, icon: ProjectIcon | undefined): void
   setProjectCwd(id: string, cwd: string): void
+  /** Issue #1145: where this folder project's canvas is stored. Only the flag — the move itself
+   *  (save, then the core step) is `lib/projectStorageMove`. */
+  setProjectStoreInAppData(id: string, on: boolean): void
   /** Grey (or un-grey) a project tab as "unavailable" WITHOUT dropping it — runtime-only, never
    *  persisted (see the toWorkspace tripwire). Set true when a relay tab's socket drops (Stage 4
    *  Task 7) so it stays reconnectable; cleared when it reconnects. */
@@ -324,6 +328,16 @@ interface ProjectsState {
   toWorkspace(): Workspace
 }
 
+/**
+ * A local folder project CREATED from now on (never one adopted from an existing project.json)
+ * keeps its canvas where Settings → Behavior says (issue #1145).
+ */
+function withNewProjectStorage(project: Project): Project {
+  return project.cwd && !project.ssh && useSettings.getState().settings.newProjectStorage === 'appData'
+    ? { ...project, storeInAppData: true }
+    : project
+}
+
 /** A persisted node's position in ROOT space: its own plus every ancestor frame's origin. */
 function rootStatePosition(
   node: CanvasNodeState,
@@ -479,6 +493,13 @@ export function sameSshEndpoint(a: NonNullable<Project['ssh']>, b: NonNullable<P
   )
 }
 
+/** The cwd `registerProject` dedupes by: trailing slashes stripped, so `/a/b/` and `/a/b` cannot
+ *  mint two tabs for one directory. Root stays '/': stripping it to '' would match every cwd-less
+ *  project. Exported so anything predicting registerProject's match uses this rule, not a copy. */
+export function registeredCwd(resolvedCwd: string): string {
+  return resolvedCwd.length > 1 ? resolvedCwd.replace(/\/+$/, '') : resolvedCwd
+}
+
 /**
  * Every mutator that names ONE project by id as its first argument, with what it answers when this
  * window does not own that project (docs/popout-windows.md): a project popped out into its own
@@ -497,6 +518,7 @@ export const OWNERSHIP_GUARDED: Readonly<Record<string, Refusal>> = {
   setProjectColor: { value: undefined },
   setProjectIcon: { value: undefined },
   setProjectCwd: { value: undefined },
+  setProjectStoreInAppData: { value: undefined },
   setProjectDefaultAccount: { value: undefined },
   setProjectDefaultPermissionMode: { value: undefined },
   setProjectCapability: { value: undefined },
@@ -596,7 +618,7 @@ export const useProjects = create<ProjectsState>((set, get) => guardProjectOwner
     // Every new project's name — a folder's own name, an SSH label, a relay host's project
     // name — gets the same cap as a rename (issue #940). A blank one keeps createProject's default.
     const clean = name === undefined ? undefined : clampProjectName(name) || undefined
-    const project = createProject(get().projects.length, clean, cwd, ssh)
+    const project = withNewProjectStorage(createProject(get().projects.length, clean, cwd, ssh))
     set((s) => ({ projects: [...s.projects, project] }))
     return project
   },
@@ -676,6 +698,17 @@ export const useProjects = create<ProjectsState>((set, get) => guardProjectOwner
   setProjectCwd(id, cwd) {
     set((s) => ({
       projects: s.projects.map((p) => (p.id === id ? { ...p, cwd } : p))
+    }))
+  },
+
+  setProjectStoreInAppData(id, on) {
+    set((s) => ({
+      projects: s.projects.map((p) => {
+        if (p.id !== id) return p
+        if (on) return { ...p, storeInAppData: true }
+        const { storeInAppData: _drop, ...rest } = p
+        return rest
+      })
     }))
   },
 
@@ -1175,9 +1208,8 @@ export const useProjects = create<ProjectsState>((set, get) => guardProjectOwner
 
   registerProject({ resolvedCwd, name, color, probed }) {
     // The same exact-match rule as `openFolderProject` (a folder maps to one project), with the
-    // trailing slash stripped so `/a/b/` and `/a/b` cannot mint two tabs for one directory.
-    // Root stays '/': stripping it to '' would match every cwd-less project.
-    const cwd = resolvedCwd.length > 1 ? resolvedCwd.replace(/\/+$/, '') : resolvedCwd
+    // trailing slash stripped (`registeredCwd`).
+    const cwd = registeredCwd(resolvedCwd)
     const existing = get().projects.find((p) => p.cwd === cwd)
     if (existing) {
       if (existing.closed) {
@@ -1208,7 +1240,7 @@ export const useProjects = create<ProjectsState>((set, get) => guardProjectOwner
     const fallbackName = clampProjectName(folderName(cwd)) || 'Project'
     // `name` is the agent's `--name`, free text like a rename: same cap (issue #940).
     const project = {
-      ...createProject(get().projects.length, clampProjectName(name ?? '') || fallbackName, cwd),
+      ...withNewProjectStorage(createProject(get().projects.length, clampProjectName(name ?? '') || fallbackName, cwd)),
       ...(color ? { color } : {})
     }
     set((s) => ({ projects: [...s.projects, project] }))

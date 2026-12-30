@@ -1,6 +1,6 @@
-import React from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App'
+import { useSettings } from './state/settings'
 import { ensureClaudeCliCaps, ensureCursorCliCaps, ensureGrokCliCaps } from './state/permissionMode'
 import { ensureCodexIdentityCaps } from './state/codexIdentity'
 import { ensureCodexCliCaps } from './state/codexCli'
@@ -8,6 +8,8 @@ import { initAgentResolver } from './state/agent-resolver'
 import { refreshAgentEnv } from './lib/agentEnv'
 import { applyWindowChrome } from './lib/windowChrome'
 import { installMarkdownLinkGuard, LOCAL_LINK_MESSAGE, openExternalQuietly } from './lib/markdownLinks'
+import { removeRetiredStorageKeys } from './lib/retiredStorage'
+import { removeLocal } from './lib/localStore'
 import './styles.css'
 import './tailwind.css'
 
@@ -31,6 +33,10 @@ installMarkdownLinkGuard(document, {
       new CustomEvent('nodeterm:toast', { detail: { kind: 'error', message: LOCAL_LINK_MESSAGE } })
     )
 })
+
+// Live links were retired: drop the localStorage keys they kept. Through lib/localStore, so a
+// storage that is missing, method-less or throws never stops the boot.
+removeRetiredStorageKeys({ removeItem: removeLocal })
 
 // Register the custom-agent → baseAgent resolver so the capability predicates (hasHooks, canResume,
 // canControlCanvas, …) resolve a custom agent's inherited harness. Reads the live settings store.
@@ -64,6 +70,10 @@ void ensureCodexCliCaps()
 // of a `${env:…}`-referencing custom agent refuses via missingEnv rather than blocking boot.
 void refreshAgentEnv()
 
-// Note: StrictMode is intentionally not used — its double mount in dev would open
-// two PTY sessions per terminal node.
-ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(<App />)
+function renderApp(): void {
+  // StrictMode's extra dev mount would open two PTY sessions per terminal node.
+  ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(<App />)
+}
+
+// Use the saved palette for the first content paint, including an upgrade with no local cache.
+void useSettings.getState().hydrate().then(renderApp, renderApp)

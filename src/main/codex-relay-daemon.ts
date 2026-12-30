@@ -64,6 +64,7 @@ import {
   isSafeAccountId,
   planCodexRolloutExposure
 } from '../core/codex-accounts-core'
+import { readCodexLoginOnDisk } from '../core/codex-login-on-disk'
 import { parseEndpointEnv } from '../core/agents/hook-endpoint-parse'
 
 // Protocol v6 adds a node-scoped capability to every Electron identity request. It also merges
@@ -1096,6 +1097,14 @@ async function readAccountAt(
   })
 }
 
+/** The login of the home this socket belongs to: on disk first, because a running app-server keeps
+ *  naming the login it started with (`readCodexLoginOnDisk`). Only the email leaves the host. */
+async function readAccountIdentity(socketPath: string): Promise<{ email: string | null }> {
+  if (!path.isAbsolute(socketPath)) throw new Error('Invalid Codex socket')
+  const home = path.dirname(path.dirname(socketPath))
+  return (await readCodexLoginOnDisk(home)) ?? readAccountAt(socketPath)
+}
+
 /** Resolve a direct `resume <id>` that did not pass through the merged picker. The selected
  * account wins when it already knows the id. Otherwise exactly one foreign account must expose a
  * valid rollout path; duplicate ids across foreign accounts deliberately remain unresolved. */
@@ -1667,7 +1676,7 @@ else if (process.argv[2] === 'register')
     process.exit(69)
   })
 else if (process.argv[2] === 'account-read')
-  void readAccountAt(process.argv[3] ?? '')
+  void readAccountIdentity(process.argv[3] ?? '')
     .then((account) => {
       process.stdout.write(`${JSON.stringify(account)}\n`)
     })

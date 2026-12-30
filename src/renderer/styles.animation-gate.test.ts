@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 
@@ -104,6 +105,44 @@ describe('idle-window animation gate', () => {
     ).toEqual([])
   })
 
+  it("gates React Flow's own infinite animations (dashdraw), which the scan above cannot see", () => {
+    // styles.css @imports xyflow's sheet, whose `dashdraw 0.5s linear infinite` on animated edges
+    // never read the variable, so both gates missed it — MEASURED: one working edge under Liquid
+    // Glass held 79 % GPU + 36 % renderer and +340 MB GPU footprint on an idle window; the
+    // play-state rule took it back to the 0.5 % / 3.3 % baseline. Every infinite rule in the vendor
+    // sheet needs a rule here with the SAME selector (same specificity, later by order, so it wins)
+    // that sets the play-state — an upgrade that adds one fails here instead of silently costing.
+    const vendor = fs
+      .readFileSync(createRequire(__filename).resolve('@xyflow/react/dist/style.css'), 'utf8')
+      .replace(/\r\n/g, '\n')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+    const vendorSelectors = [...vendor.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+      .filter((m) => /animation:[^;]*\binfinite\b/.test(m[2]))
+      .flatMap((m) => m[1].split(',').map((s) => s.trim().replace(/\s+/g, ' ')))
+    // Non-vacuous: the edge rule is the one that was measured.
+    expect(vendorSelectors).toContain('.react-flow__edge.animated path')
+
+    // Offsets below are all taken on the same comment-stripped text.
+    const stripped = css.replace(/\/\*[\s\S]*?\*\//g, '')
+    const ours = [...stripped.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+      .filter((m) => m[2].includes(PLAY_STATE))
+      .map((m) => ({
+        index: m.index ?? 0,
+        selectors: m[1].split(',').map((s) => s.trim().replace(/\s+/g, ' '))
+      }))
+    const importAt = stripped.indexOf("@import '@xyflow/react/dist/style.css'")
+    expect(importAt, 'styles.css no longer imports the xyflow sheet').toBeGreaterThanOrEqual(0)
+
+    const ungated = vendorSelectors.filter(
+      (sel) => !ours.some((r) => r.index > importAt && r.selectors.includes(sel))
+    )
+    expect(
+      ungated,
+      "These @xyflow/react rules run an infinite animation that ignores --nt-anim-state. Add the\n" +
+        `exact selector to the rule in styles.css that sets "${PLAY_STATE};" for React Flow.\n`
+    ).toEqual([])
+  })
+
   it('backs every static-when-idle entry with a real idle rule', () => {
     for (const [keyframe, reason] of Object.entries(STATIC_WHEN_IDLE)) {
       // The keyframe still has to exist, or the entry is stale and is silently excusing nothing.
@@ -149,6 +188,61 @@ describe('idle-window animation gate', () => {
       expect(r).not.toMatch(/infinite/)
       expect(keyframesBody(css, kf)).toMatch(/0%,\s*100%\s*\{\s*stroke-opacity:\s*1\b/)
     }
+  })
+
+  it('the board card RUNNING chip is bounded and rests at full opacity', () => {
+    // Infinite, one chip held the compositor at display rate for as long as its agent worked,
+    // and under Liquid Glass every column's backdrop-filter ran again each frame. MEASURED (Server
+    // Edition, headless Chrome, 20 RUNNING cards, glass on, 15 s): GPU 50 % -> 17.5 % with the
+    // chips still. The covered-canvas gate cannot reach it: the board is what covers the canvas.
+    const rule = ruleBody(css, '.kanban-badge--running')
+    expect(rule).toMatch(/animation:\s*nt-pulse\s+1\.1s\s+ease-in-out\s+4\b/)
+    expect(rule).not.toMatch(/infinite/)
+    // Ends where it started, at the chip's own (unanimated) look: no snap when the fourth cycle ends.
+    expect(keyframesBody(css, 'nt-pulse')).toMatch(/0%,\s*100%\s*\{\s*opacity:\s*1;\s*transform:\s*scale\(1\)/)
+  })
+
+  it('the subagent and loop card dots and the sidebar unread check are bounded (issue #1454)', () => {
+    // A FOCUSED window has no gate. Issue #1454 measured a canvas whose only running animations
+    // were these, the sessions sidebar's unread checks and four working-subagent edges: renderer
+    // 108 % and GPU 38 % with the window focused, 64 % / 3 % with them stopped. The cards still
+    // say "working" in text with a running timer; the sidebar row keeps its check. Four pulses mark
+    // the change, like every other status indicator. (The needs-you bell keeps pulsing on purpose:
+    // needs-you is the one state that must keep pulling the eye.)
+    for (const sel of [
+      '.subagent-node.working .subagent-node__dot',
+      '.loop-node.working .loop-node__dot',
+      '.ss-check--unread'
+    ]) {
+      const rule = ruleBody(css, sel)
+      expect(rule, sel).toMatch(/animation:\s*nt-pulse\s+1\.1s\s+ease-in-out\s+4\b/)
+      expect(rule, sel).not.toMatch(/infinite/)
+    }
+  })
+
+  it('working edges flow for a few seconds, then hold the dash (issue #1454)', () => {
+    // React Flow's `dashdraw` (0.5 s, infinite in its own sheet) ran for as long as a subagent or
+    // loop worked, and held a focused window's frame loop open by itself. The edge keeps its dash
+    // (xyflow's `stroke-dasharray`, untouched), so "dashed = working, solid = done" still reads;
+    // only the flow stops. Same specificity as xyflow's rule and later, so the longhand wins.
+    const stripped = css.replace(/\/\*[\s\S]*?\*\//g, '')
+    const importAt = stripped.indexOf("@import '@xyflow/react/dist/style.css'")
+    const bounded = [...stripped.matchAll(/([^{}]+)\{([^{}]*)\}/g)].find(
+      (m) =>
+        (m.index ?? 0) > importAt &&
+        m[1].split(',').map((s) => s.trim()).includes('.react-flow__edge.animated path') &&
+        /animation-iteration-count:/.test(m[2])
+    )
+    expect(bounded, 'no rule bounds .react-flow__edge.animated path').toBeDefined()
+    const count = Number(bounded![2].match(/animation-iteration-count:\s*(\d+)/)?.[1])
+    const vendor = fs
+      .readFileSync(createRequire(__filename).resolve('@xyflow/react/dist/style.css'), 'utf8')
+      .replace(/\r\n/g, '\n')
+    const seconds = Number(vendor.match(/\.react-flow__edge\.animated path\s*\{[^}]*animation:\s*dashdraw\s+([\d.]+)s/)?.[1])
+    expect(seconds).toBeGreaterThan(0)
+    expect(count * seconds).toBeGreaterThanOrEqual(2)
+    expect(count * seconds).toBeLessThanOrEqual(5)
+    expect(bounded![2]).not.toMatch(/stroke-dasharray/)
   })
 
   it('never pauses the notch HUD, whose window is never focused', () => {

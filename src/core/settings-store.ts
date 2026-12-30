@@ -2,8 +2,10 @@ import { readFileSync } from "fs";
 import path from "path";
 import { writeFileAtomic } from "./fs-atomic";
 import { IPC } from "../shared/ipc";
+import { isNewProjectStorage } from "../shared/project-storage";
 import { platform } from "./platform";
 import { DEFAULT_SETTINGS, type Settings } from "../shared/types";
+import { normalizeSystemPreference } from "../shared/system-preference";
 
 /**
  * Merge a possibly-partial/legacy `Settings` object over `DEFAULT_SETTINGS`. A plain
@@ -91,6 +93,9 @@ function mergeSettings(saved: Partial<Settings> | null | undefined): Settings {
   }
   // Keep the mirror in lockstep with the resolved mode so an older build still honors the choice.
   merged.vanillaLaunchDefault = merged.agentLaunchMode === "subscription";
+  // Same rule for where new folder projects keep their canvas (issue #1145).
+  if (!isNewProjectStorage(merged.newProjectStorage as unknown))
+    merged.newProjectStorage = DEFAULT_SETTINGS.newProjectStorage;
   // Background mode is hand-editable too: anything but the three known values is the default.
   const bg = merged.runInBackgroundOnClose as unknown;
   if (bg !== "auto" && bg !== "on" && bg !== "off")
@@ -100,6 +105,10 @@ function mergeSettings(saved: Partial<Settings> | null | undefined): Settings {
   const legacyGlass = (saved as { glassTerminals?: unknown } | null | undefined)?.glassTerminals;
   if (legacyGlass === true && merged.appTheme === "auto") merged.appTheme = "liquid-glass";
   delete (merged as { glassTerminals?: unknown }).glassTerminals;
+  // Carry forward an explicit Light or Dark choice when upgrading from the four-option theme row.
+  const legacyDarkMode = saved?.appTheme === "dark" ? "on" : saved?.appTheme === "light" ? "off" : "system";
+  merged.appDarkMode = normalizeSystemPreference(saved?.appDarkMode ?? legacyDarkMode);
+  merged.reduceMotion = normalizeSystemPreference(merged.reduceMotion);
   return merged;
 }
 

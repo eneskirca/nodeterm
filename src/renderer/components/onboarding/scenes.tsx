@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { useReducedMotion } from '../../lib/useReducedMotion'
 import type { AgentId } from '@shared/agents/config'
 import { AgentIcon } from '../../lib/agentIcons'
 import { IconTerminal, IconNote, IconEditor } from '../icons'
@@ -7,7 +8,7 @@ import { AgentMascot } from '../../nodes/AgentMascot'
 /**
  * Animated scenes for the first-run setup tour (OnboardingFlow). All motion is CSS-only
  * (keyframes in styles.css, `.onb-*`) so there are no new dependencies; every scene loops
- * and respects `prefers-reduced-motion` (styles.css freezes them to their final frame).
+ * and follows the app’s Reduce Motion setting.
  * Where a scene depicts real UI (context menu, terminal node, kanban columns) it reuses
  * the app's OWN classes (`ctx-menu`/`ctx-item`, `term-node__status`, kanban column look)
  * so the tour never drifts from what the user actually gets.
@@ -179,18 +180,16 @@ const KANBAN_CARDS = [
  *  on a timer (transition-driven, so a JS toggle is enough — no per-card keyframes). The
  *  stage is centered in the scene and the columns mirror the real board's column panels. */
 export function SceneKanban({ pulseKey }: { pulseKey?: number }) {
-  const [board, setBoard] = useState(false)
-  const reduced = useRef(
-    typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches
-  )
+  const reduced = useReducedMotion()
+  const [board, setBoard] = useState(reduced)
   useEffect(() => {
-    if (reduced.current) {
+    if (reduced) {
       setBoard(true) // static: show the board form
       return
     }
     const t = setInterval(() => setBoard((b) => !b), 2600)
     return () => clearInterval(t)
-  }, [])
+  }, [reduced])
   // an external pulse (the user pressing ⌘⇧B for real) flips the scene too — the animation
   // answers their keystroke, which is the whole point of the try-it interaction
   const lastPulse = useRef(pulseKey)
@@ -223,6 +222,94 @@ export function SceneKanban({ pulseKey }: { pulseKey?: number }) {
             <span className="onb-mini__bar" />
           </div>
         ))}
+      </div>
+    </div>
+  )
+}
+
+/** ⌘M on an agent node: the SAME node flips between its terminal face (prompt + output) and
+ *  the chat view (the session's prompts and replies as a thread, composer at the bottom), on a
+ *  timer — and on the user's real keystroke (`pulseKey`), exactly like the kanban scene. The
+ *  node is the agents scene's `.onb-node` (held on screen via static inline overrides, as the
+ *  keep-awake scene does) and the chat face mirrors the real `.term-chat__msg--user/--assistant`
+ *  bubble look, so the tour never drifts from what ⌘M actually shows. */
+export function SceneChatView({
+  agentId,
+  label,
+  color,
+  keys,
+  pulseKey
+}: {
+  agentId: AgentId
+  label: string
+  color: string
+  keys: string[]
+  pulseKey?: number
+}) {
+  const reduced = useReducedMotion()
+  const [chat, setChat] = useState(reduced)
+  useEffect(() => {
+    if (reduced) {
+      setChat(true) // static: show the chat face — the thing this step introduces
+      return
+    }
+    const t = setInterval(() => setChat((c) => !c), 2800)
+    return () => clearInterval(t)
+  }, [reduced])
+  // the user pressing the real chord flips the scene too — the animation answers their keystroke
+  const lastPulse = useRef(pulseKey)
+  useEffect(() => {
+    if (pulseKey !== undefined && pulseKey !== lastPulse.current) {
+      lastPulse.current = pulseKey
+      setChat((c) => !c)
+    }
+  }, [pulseKey])
+
+  return (
+    <div className="onb-scene-canvas onb-scene--chat" aria-hidden="true">
+      {keys.length > 0 && (
+        <div className={`onb-kbd-row onb-cview__keys ${chat ? 'is-chat' : ''}`}>
+          {keys.map((k, i) => (
+            <kbd key={i} className="onb-kbd onb-cview__key">
+              {k}
+            </kbd>
+          ))}
+        </div>
+      )}
+      <div
+        className={`onb-node onb-cview ${chat ? 'is-chat' : ''}`}
+        style={{ position: 'relative', left: 'auto', top: 'auto', opacity: 1, animation: 'none', width: 236, borderTopColor: color }}
+      >
+        <div className="onb-node__head">
+          <span className="onb-node__color" style={{ background: color }} />
+          <AgentIcon agentId={agentId} size={13} />
+          <span className="onb-node__title">{label}</span>
+          <span className="onb-cview__mode">{chat ? 'chat' : 'terminal'}</span>
+        </div>
+        <div className="onb-cview__body">
+          {/* terminal face: a prompt line + output skeleton */}
+          <div className="onb-cview__face onb-cview__term">
+            <div className="onb-cview__prompt">
+              <span className="onb-term-prompt">❯</span>
+              <span>fix the failing test</span>
+            </div>
+            <div className="onb-line onb-line--w70" />
+            <div className="onb-line onb-line--w50" />
+            <div className="onb-line onb-line--w60" />
+            <div className="onb-line onb-line--w50" />
+          </div>
+          {/* chat face: the same session as a thread, composer underneath */}
+          <div className="onb-cview__face onb-cview__chat">
+            <div className="onb-cview__msg onb-cview__msg--user">fix the failing test</div>
+            <div className="onb-cview__msg onb-cview__msg--assistant">
+              <span className="onb-line onb-line--w70" />
+              <span className="onb-line onb-line--w50" />
+            </div>
+            <div className="onb-cview__compose">
+              <span className="onb-caret" />
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   )

@@ -28,10 +28,11 @@ import { LicenseSection } from './sections/LicenseSection'
 import { PresenceIdentitySection } from './sections/PresenceIdentitySection'
 import { RemoteSection } from './sections/RemoteSection'
 import { TeamAccessSection } from './sections/TeamAccessSection'
-import { LiveLinksSection } from './sections/LiveLinksSection'
 import { SshSection } from './sections/SshSection'
 import { UpdatesSection } from './sections/UpdatesSection'
 import { PrivacySection } from './sections/PrivacySection'
+import { SignInSection } from './sections/SignInSection'
+import { isBrowserRuntime } from '@renderer/bridge/runtime'
 import { DebugSection } from './sections/DebugSection'
 import { GitHubIssuesSection } from './sections/GitHubIssuesSection'
 import { ModelGatewaySection } from './sections/ModelGatewaySection'
@@ -172,9 +173,6 @@ export function SettingsPage({
             <SettingsSectionBoundary title="Team seats" visible={active === 'team-access'}>
               <TeamAccessSection isActive={active === 'team-access'} onClose={onClose} />
             </SettingsSectionBoundary>
-            <SettingsSectionBoundary title="Live links" visible={active === 'live-links'}>
-              <LiveLinksSection isActive={active === 'live-links'} />
-            </SettingsSectionBoundary>
             <SettingsSectionBoundary title="Remote (SSH)" visible={active === 'ssh'}>
               <SshSection isActive={active === 'ssh'} />
             </SettingsSectionBoundary>
@@ -184,6 +182,11 @@ export function SettingsPage({
             <SettingsSectionBoundary title="Privacy" visible={active === 'privacy'}>
               <PrivacySection isActive={active === 'privacy'} />
             </SettingsSectionBoundary>
+            {isBrowserRuntime() && (
+              <SettingsSectionBoundary title="Sign-in" visible={active === 'sign-in'}>
+                <SignInSection isActive={active === 'sign-in'} />
+              </SettingsSectionBoundary>
+            )}
             <SettingsSectionBoundary title="Debug" visible={active === 'debug'}>
               <DebugSection isActive={active === 'debug'} />
             </SettingsSectionBoundary>

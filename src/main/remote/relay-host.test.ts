@@ -93,6 +93,7 @@ import { IPC } from '../../shared/ipc'
 import { join } from 'node:path'
 import { testTmpDir } from '../../core/test-tmp'
 import type { ScopedGuestDeps } from '../../core/relay/scoped-guest-policy'
+import { wholeWorkspacePeers } from '../../core/relay/whole-workspace-peers'
 import { decodePtyData, E_UNAUTHORIZED } from '../../shared/rpc'
 
 const decoder = new TextDecoder()
@@ -577,7 +578,7 @@ describe('relay host — nothing is served before mutual approval', () => {
     })
     const s = openHostAgainstFakeRelay() // E2EE is up, approval is NOT given
     expect(s.pending).toHaveLength(1) // the SAS is known: ask the human
-    expect(s.session.sas()).toMatch(/^\d{3} \d{3}$/)
+    expect(s.session.sas()).toMatch(/^\d{3} \d{3} \d{4}$/)
 
     s.peerSendsTunnelText(
       JSON.stringify({ t: 'req', id: 1, method: 'pty:create', args: [{ cols: 80, rows: 24 }] })
@@ -723,5 +724,40 @@ describe('relay host — a project-scoped session is a boundary (scoped-guest-po
     await vi.waitFor(() =>
       expect(s.textFrames.map((f) => JSON.parse(f)).find((m) => m.id === 404)).toMatchObject({ ok: true, result: 'contents' })
     )
+  })
+})
+
+// Issue #1507: a seat's tabs follow the host's tab bar. Core decides who is told
+// (core/relay/whole-workspace-peers.ts) and when (core/relay/host-tabs-follow.ts); this pins that the
+// DESKTOP's wiring puts a Team seats peer on that list and a project-scoped guest off it, with the
+// real platform, peer registry and scoped policy in between.
+describe('relay host — the tab-bar nudge reaches a seat and never a project-scoped guest', () => {
+  const nudges = (frames: string[]): unknown[] =>
+    frames.map((j) => JSON.parse(j)).filter((m) => m.channel === IPC.relaySeatTabsChanged)
+
+  it('a Team seats peer is addressed, and receives the bare event over the tunnel', async () => {
+    const s = openHostAgainstFakeRelay()
+    await s.openMutually()
+    const id = s.session.clientId()!
+    expect(wholeWorkspacePeers.ids()).toContain(id)
+
+    platform.sendTo(id, IPC.relaySeatTabsChanged)
+    expect(nudges(s.textFrames)).toEqual([{ t: 'ev', channel: IPC.relaySeatTabsChanged, args: [] }])
+
+    s.session.close()
+    expect(wholeWorkspacePeers.ids()).not.toContain(id)
+  })
+
+  it('a project-scoped guest is not on the list, and would not receive the event even if it were sent', async () => {
+    const s = openHostAgainstFakeRelay({ sharedProjectId: 'proj-1' })
+    await s.openMutually()
+    const id = s.session.clientId()!
+    expect(wholeWorkspacePeers.ids()).not.toContain(id)
+
+    // Neither an addressed send nor a broadcast gets past its outbound filter.
+    platform.sendTo(id, IPC.relaySeatTabsChanged)
+    platform.broadcast(IPC.relaySeatTabsChanged)
+    expect(nudges(s.textFrames)).toEqual([])
+    s.session.close()
   })
 })

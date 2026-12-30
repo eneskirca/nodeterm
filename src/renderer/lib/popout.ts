@@ -7,6 +7,7 @@
  * is", and "was that drag a tear-off or a reorder" lives here, so TabBar and Canvas only wire.
  */
 import type { Project } from '@shared/types'
+import { countUnreadInProjects } from './unreadBadge'
 
 export type PopoutRefusal =
   | 'browser' // Server Edition / a browser tab: no app windows to spawn
@@ -111,8 +112,7 @@ export function isTabTearOff(drag: TabDragEnd): boolean {
  * A node on this window's live canvas is this window's. A node no project in this window's store
  * knows is the main window's: there it is a node spawned since the last commit, but a pop-out's
  * store holds ONE project, so in a pop-out every other project's node is unknown — reading those
- * as "mine" made a pop-out chime and mark unread every finish in the main window too. The same
- * rule decides which window's badge share counts a node (`unreadCountHere`).
+ * as "mine" made a pop-out chime and mark unread every finish in the main window too.
  */
 export function alertsHere(
   projects: readonly Pick<Project, 'id' | 'nodes'>[],
@@ -126,14 +126,17 @@ export function alertsHere(
   return !opts.popout
 }
 
-/** How many unread nodes THIS window's badge share counts: those it would alert for. */
+/**
+ * How many unread nodes THIS window's badge share counts: the unread nodes held by the projects it
+ * owns. Counted over the projects' nodes, never over the status table alone (lib/unreadBadge.ts):
+ * an entry whose node is in no project counts in no window. A project is owned by exactly one
+ * window, so the windows' shares sum to the app-wide count.
+ */
 export function unreadCountHere(
-  byId: Readonly<Record<string, { unread?: boolean } | undefined>>,
   projects: readonly Pick<Project, 'id' | 'nodes'>[],
-  ownsHere: (projectId: string) => boolean,
-  opts: { popout?: boolean; live?: (nodeId: string) => boolean } = {}
+  unread: ReadonlySet<string>,
+  ownsHere: (projectId: string) => boolean
 ): number {
-  let count = 0
-  for (const [id, st] of Object.entries(byId)) if (st?.unread && alertsHere(projects, id, ownsHere, opts)) count++
-  return count
+  if (unread.size === 0) return 0
+  return countUnreadInProjects(projects.filter((p) => ownsHere(p.id)), unread)
 }

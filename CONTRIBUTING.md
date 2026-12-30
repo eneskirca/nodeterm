@@ -6,9 +6,15 @@ its invariants — lives in `CLAUDE.md` at the repo root, which is also loaded a
 work with an AI coding agent.
 
 nodeterm is licensed **BUSL-1.1** (converts to MIT after four years — see `LICENSE`). Contributions
-are accepted under that license.
+are accepted under that license. Its Additional Use Grant does not cover production use of a build
+whose license or usage-limit checks were removed or bypassed; changing that code in a PR here is
+ordinary work.
 
 ## Getting set up
+
+You need Node.js 20+ (22 for the Server Edition) on Linux or **macOS 12 Monterey or newer** —
+the macOS floor is Electron's and esbuild's, and the README's *Build from source* section says
+what fails on an older Mac.
 
 ```bash
 npm install        # also patches + rebuilds node-pty against Electron's ABI (postinstall)
@@ -33,6 +39,8 @@ patches surviving upgrades.
 The same goes for `src/core/speech/smart-whisper-patch.test.ts`: `scripts/patch-smart-whisper.mjs`
 adds an AVX2 build of whisper.cpp beside the baseline on Linux x64 (issue #1267, ~10× faster
 dictation), and `npm run rebuild` applies it.
+On GCC 14+ a fresh install needs `CFLAGS=-D_GNU_SOURCE npm install` (smart-whisper compiles itself
+before our patches run); later installs and `npm run rebuild` do not, because the patch adds the define.
 After the rebuild, `scripts/stage-conpty-dll.mjs` copies node-pty's bundled `conpty.dll` +
 `OpenConsole.exe` back beside `build/Release/conpty.node` on Windows (the rebuild deletes them);
 without them Windows terminals fall back to the inbox ConPTY, where a fullscreen TUI cannot scroll.
@@ -225,7 +233,11 @@ A card chip that reads agent state subscribes to a **primitive signature** of th
 (`teamProgressSig`, `issueRunChipSig`), never to the whole `agentStatus.byId` map — that map changes
 on every hook event of every node. A field of `agentStatus` that is persisted across a restart is restored
 as a record of the past, never as live state: `lastSeen` orders and ages sidebar rows but never
-becomes `state` or Eco's idle clock (`lastEventAt`). Before a card shows a fact, check that its place on the board
+becomes `state` or Eco's idle clock (`lastEventAt`). Eco exits an SSH node only over a `connected`
+master with a verified hook tunnel, with idle evidence newer than the connection's last return to
+ready, and never while the remote session has a client besides the node's painter; relay tabs never.
+Plan and exit ask the same predicates (`terminal/hibernation-policy.ts`), so change both or neither.
+Before a card shows a fact, check that its place on the board
 does not already say it (`lib/cardRedundancy.ts`); the card modal keeps every fact the card drops.
 `project.ropes` / `bridges` are hostile input like the board: they are admitted through
 `sanitizeLinks` on every load and save seam, and a reader still tolerates anything. A wait rope
@@ -283,6 +295,29 @@ anything else. Board-level fields survive every transform — `pullLinks` is one
   `remoteNodeOwner` or is refused (`not-connected`); `paneCommand` / `paneOwner` resolve unmounted
   nodes only with the explicit `{ resolveUnmounted: true }` option. See Bulk pause in `CLAUDE.md`.
 
+- **A node id never reaches tmux as a bare `-t`.** Use `exactPaneTarget` (`=nt-<id>:`) or
+  `exactSessionTarget` (`=nt-<id>`) from `core/tmux-naming.ts`, and single-quote it on a remote
+  command line (zsh expands a leading `=`). tmux prefix-matches a bare target on a miss, so `nt-x-1`
+  reaches a live `nt-x-12`: a relay peer naming a prefix typed into, read and killed another
+  project's terminal (security audit F1/F2). `pty-exact-target.realtmux.test.ts` drives a real
+  `PtyManager` to prove it; see "Exact tmux targets" in `CLAUDE.md`.
+
+- **A relay peer's node ids, presence and shared folder are judged host-side.** A scoped guest's
+  newly introduced node unlocks only its own `newOnly` spawn, presence reaches a non-editor only for
+  peers on its shared projects, and a project rooted at `/`, `$HOME` or an ancestor of either is
+  never shared (`core/relay/share-root.ts`). A UI that hides an option is convenience; the policy in
+  `core/relay/` is the gate. See "Remote access" and "Hosted team relay" in `CLAUDE.md`.
+
+- **An event about the host's OTHER projects is addressed, never broadcast.** `broadcast` reaches
+  every relay peer, and the outbound filters are not a net under it: a hosted Editor's filter passes
+  every event (`filterOutboundEvent`). Send to `wholeWorkspacePeers.ids()`
+  (`core/relay/whole-workspace-peers.ts` — open, bound to no project, under no per-session policy)
+  with `sendTo`, and keep the payload empty when the peer can re-ask through a request that is
+  already scoped: the tab-bar nudge (`relay:seat:tabs-changed`) carries nothing and the seat reloads
+  the workspace. A new channel named in a relay api builder must be classified in BOTH
+  `access-policy.ts` and `scoped-guest-policy.ts`; add the builder to the guards' `BUILDERS` lists
+  or they never see it. See "Following the host's tab bar" in `docs/remote-sessions.md`.
+
 - **Branch labels describe a checkout on one core.** Share existing status reads through
   `renderer/state/gitBranches.ts`; do not cache a branch forever by project id or copy a project
   branch onto worktree nodes. Source, Sessions and worktree headers consume the same observations,
@@ -315,6 +350,12 @@ anything else. Board-level fields survive every transform — `pullLinks` is one
   permission dialog. Emptiness is read off the screen (`readClaudeComposer`), so an agent without a
   measured composer reader gets no note — and a skipped note is named in a notice, never silent.
 
+- **A quote into an agent goes through `addQuoteToNode`** (`renderer/lib/addQuoteToNode.ts`),
+  never a `sendText` or a draft write of its own. The funnel picks the draft or the pane by what the
+  person can see, never presses Enter, refuses a pane that shows a prompt, a dialog or no CLI
+  (typed text would answer it), and never moves a refused quote into the hidden draft. See "Quote
+  to chat" in `CLAUDE.md`.
+
 - **A GitHub issue reaches a pane only as a validated reference.** Issue titles and bodies are
   written by strangers on public repositories, and a launch line is typed into a shell. Anything
   that starts or instructs an agent about an issue goes through `@shared/github-issue-ref`:
@@ -346,6 +387,12 @@ anything else. Board-level fields survive every transform — `pullLinks` is one
   flag and tty, and only the pane's foreground claude speaks for the node. Do not add a listener
   that runs before that gate, and do not "fix" a stuck node by loosening it: missing facts already
   fail open. Both shells call `wireClaudePaneOrigin` (pinned by `hook-verified-parity.test.ts`).
+  The same holds across agents (#1525): a `codex exec` started by a Claude node's claude posts to
+  `/hook/codex` under the Claude node. Non-claude scripts send the pane's `NODETERM_AGENT_ID` as
+  `nodeterm_agent_id`, and `core/agents/nested-agent-origin.ts` drops an event whose route agent and
+  node agent are both built-in and differ, unless that agent is in the foreground of the node's own
+  pane (typed by hand). Custom-agent labels, claude events and a missing label
+  are never judged by it.
 
 - **Never call the user's machine a Mac in user-visible copy.** Use `thisMachine()` /
   `thisMachineCap()` / `machineNoun()` from `src/renderer/lib/machineName.ts` — "this Mac" on
@@ -392,6 +439,10 @@ anything else. Board-level fields survive every transform — `pullLinks` is one
   not `useProjects.setState`: the mutators refuse a project another window owns (a test fails on
   a new mutator you did not classify), and anything with a side effect outside the store — ending
   a session, typing into a pane — must ask `refuseForeignProject` first.
+
+- **A node body that scrolls (`nowheel`) goes inside a `ContentGuardHost`** (`nodes/useContentGuard.tsx`,
+  issue #1390), or a canvas pan stops dead at its edge. `useContentGuard.test.tsx` fails on a node
+  kind that has the one without the other.
 
 - **The node colour palette is ONE list, and it is also the control boundary.**
   `src/shared/node-colors.ts` is what every picker draws and what `nodeterm color --color C`
@@ -656,6 +707,13 @@ anything else. Board-level fields survive every transform — `pullLinks` is one
   SSH node became a local shell in this machine's `$HOME`. CLAUDE.md, "A remote node is NEVER
   spawned locally".
 
+- **Relay backpressure is undone by a drain sweep, never by the next chunk of output.** A paused
+  pty produces no next chunk, so a resume that waits for one never comes: that froze the phone's
+  terminal for good after a single >8 MB burst. `host-service.ts` arms a 250 ms sweep while a stream
+  is paused, then repaints with a snapshot before it resumes — the same drain-sweep pattern as
+  `core/ui-sink-registry.ts`. A new paused path needs the same
+  trigger. CLAUDE.md, "Remote access".
+
 - **An SSH project's node runs on the project's host — ask the project, not the node.** Node
   fields like `sshRemoteTmux` arrive through a shared `project.json` that the host's own desktop and
   teammates also write, so a node without them must still never become a local shell (issue #1186).
@@ -691,6 +749,12 @@ anything else. Board-level fields survive every transform — `pullLinks` is one
     `held-elsewhere` as a refusal that is NOT a lost connection (no reconnect, no drop report).
   Do not "fix" this by re-stamping `sshRemoteTmux` onto those nodes: the host would then refuse its
   own sessions. CLAUDE.md, "Projects (tabs)".
+
+- **Read agent status through the node's session — `useSessionStores()` / `agentStatusForProject` —
+  never `useAgentStatus` directly, in any surface that can show a team tab's node.** A team tab
+  keeps its host's status in its own session store and shares node ids with the SSH project it was
+  handed off from, so the default store answers for the wrong project. CLAUDE.md, "A relay session
+  owns its agent status".
 
 - **Phone keys and store links are platform-neutral.** New paired keys are stamped
   `nodeterm-mobile-<id>`, but revoke must keep matching the legacy `nodeterm-ios-<id>` stamp every
@@ -731,18 +795,6 @@ anything else. Board-level fields survive every transform — `pullLinks` is one
   credentials, license or pairing belongs in `src/shared/host-control.ts` instead — refused to every
   relay peer.
 
-- **Live links: a new broadcast channel needs nothing, a new per-session pty channel needs a
-  decision.** Live-link viewers are quiet clients, so no broadcast ever reaches them. A per-session pty
-  event reaches a viewer only once it is added to `watcherEventAllowed`
-  (`src/core/watch-link/watcher-policy.ts`) on purpose — and only if its payload is the visible screen,
-  never history (why `pty:resync` is refused). Never add link state to a node, a board or a canvas op:
-  canvas sync and the canvas authority would publish it. `src/shared/watch-link/` is copied byte for
-  byte into the viewer page's repo: import only siblings and `tweetnacl`, write type imports as
-  `import type` (`isomorphism.guard.test.ts` fails otherwise), and expect a change there to need a
-  re-vendor. A new viewer CAST is refused until `watcherAccess` admits it on purpose, and a Control
-  link's typed bytes reach only the node's pane through `PtyManager.controlInput` — never written into a
-  tmux client's pty (the prefix would reach tmux) and never on a command line. `docs/live-links.md`.
-
 - **A change to canvas content that does not travel as a `canvas:mut` op is lost on a hosted core —
   route new content edits through the op vocabulary (`src/shared/canvas-content.ts`).** On a Server
   Edition hosting a team, the canvas authority writes a shared project's nodes, edges and board
@@ -760,6 +812,15 @@ anything else. Board-level fields survive every transform — `pullLinks` is one
   management calls prove the same key through their own protocol (`src/core/push-webhook.ts`) — do
   not fold one into the other. Change the relay protocol and `relay-pop-vector.json` must change in
   both repos. Deep version: CLAUDE.md § Hosted team relay.
+
+- **A peer's X25519 key goes through `src/core/relay/e2ee.ts`, never straight into
+  `nacl.box.before`.** `deriveSharedKey` refuses a low-order key (raw X25519 output all zero: the
+  shared secret would be a public constant, the SAS a fixed value) and `publicKeyFromB64` refuses
+  non-canonical base64; a new intake of a key someone will PIN (an offer, a code, a QR field, a pin
+  store) validates with `peerPublicKeyFromB64` / `isUsablePeerKeyB64` and gets a
+  `low-order-keys.test-support.ts` test. A new surface that SHOWS the SAS shows `SAS_COMPARE_HINT`
+  (`src/shared/remote/sas.ts`) under it, and nothing compares SAS strings across builds (a v1 peer
+  shows the first six of the ten digits). Deep version: CLAUDE.md § Remote access.
 
 - **Normalize BOTH sides of a path comparison, through one function.** A marker normalized where
   it is built and matched raw where it is used is a no-op on the machine you wrote it on and a
@@ -807,7 +868,8 @@ anything else. Board-level fields survive every transform — `pullLinks` is one
 
 - **Never write `chmod <mode> -- <file>` into a remote command.** macOS (BSD) chmod stops parsing
   options at the mode, so the `--` becomes a file operand and the command fails there while passing
-  on Linux. To test it on Linux, put a `POSIXLY_CORRECT=1` wrapper around GNU chmod first on PATH.
+  on Linux. To test it on Linux, put `installBsdChmod` (`src/main/bsd-chmod.test-stand-in.ts`)
+  first on PATH; a `POSIXLY_CORRECT=1` wrapper does nothing on Ubuntu 26.04.
 
 - **A write ack is a claim about a WRITE, never about what the remote now holds.** Do not retire
   state that records "the server still needs to be told X" just because the write returned true.
@@ -898,7 +960,38 @@ not only for reads. `catch {}` around a remote kill folded "tmux says there is n
 ANSWER) into "the ControlMaster is down" (a NON-answer, session still running). Classify the failure
 — and when the work genuinely cannot be done now, either refuse the action with a reason or write
 the debt down and settle it later (`core/pending-remote-kills.ts`). Silently dropping it is the one
-option that is never available.
+option that is never available. A debt names a tmux session, not a node, so it must not outlive a respawn of
+that name: a remote spawn pays or voids its own entry first (`claimPendingRemoteKill`), and a new
+payer goes through the same in-flight guard. Write the debt before the kill is sent, not after it
+failed (`requestRemoteKill`): a late write lands after a respawn already settled the name. Pay a debt with its age, never with a bare
+kill (`remoteTmuxKillOwedArgs`): the host ends only a session older than the request and not entered
+since, because another computer may have started or opened the same name. Name the machine a debt is owed to with
+`remoteKillHost(conn)`, never with `sshHostKey` alone: the port is part of it. And an exit code is an answer only when the process
+produced one: a child killed by a timeout has none (`sshRunExitCode`), so never default it to `1`.
+Any new one-shot ssh child that can go out once per node belongs in the shared `sshChildGate`
+(`core/remote-ssh/ssh-child-gate.ts`), with its timeout inside the gated call: a stock host refuses
+the surplus of a burst.
+
+**A full ControlMaster turns every remote command into a login, so four things are now rules**
+(CLAUDE.md → *A big SSH project at the host's session limit*; measured on an 86-terminal project
+where a new agent's launch line was typed 30 s late). (1) A periodic remote read is **background**
+work: tag it where it is issued, the way `RemoteFile.runPoll` does, so the gate serves what a person
+is waiting for first. Do not tag a user action background, and do not add a second queue. (2) Poll
+many remote files with ONE command and read only the ones that changed (`transcriptSizesCommand`);
+one exec per file per tick is what saturated the gate. (3) A save's SSH leg that has not started
+stands aside for a waiting local-only save (`WorkspaceStore.localSaveWaiting`) and is owed instead.
+If you add a network leg to the save chain, ask the same question before starting it, and never
+abandon one that is already on the wire. (4) The runner may send an exec child over a second
+control path when the master is full (`core/remote-ssh/overflow-master.ts`). Build remote commands
+with `childArgs` so they stay eligible, and do not match on the control path in a command's argv to
+decide which connection it used.
+
+**Server Edition sign-in rules are load-bearing** (security audit 2026-10; see CLAUDE.md →
+Server Edition sign-in). A login attempt reserves its rate-limit slot before its body is read and
+verifies with the async scrypt behind a 2-slot gate — never `scryptSync`, which stalls every
+terminal. A new auth POST lives under `/auth/` so the shared same-origin check (`src/server/origin.ts`)
+covers it. Header trust from a loopback peer needs `NODETERM_TRUST_PROXY_SECRET`, which is read from
+the environment only and never logged.
 
 **A Server Edition agent owns only nodes it freshly opened in this server run.** The
 creator ledger is process-local and must never be rebuilt from `.nodeterm/project.json`, titles,
@@ -908,6 +1001,17 @@ mutations and message delivery validate every target before writing anything; mi
 named refusal. Validate Server upgrades against a disposable data directory and port. Restarting a
 shared live service is
 an explicit operator action, never a test or an automatic repair step.
+
+**A canvas-control verb you add in `Canvas.tsx` does not exist on the Server Edition.** The verbs
+run in the DESKTOP renderer's dispatch; the browser bridge never subscribes to `onAgentControl`, and
+the Server Edition answers `/control/*` itself (`src/server/control-unsupported.ts`), serving only
+`SERVER_V1_VERBS` through the headless node factory. Everything else — `list`, `arrange`, `move`,
+`resize`, `place` included — gets the named permanent `control-unsupported-on-this-edition` refusal.
+So "it is in the renderer, so both shells have it" is false here; either add a headless action or
+leave the refusal, and pin which in `control-unsupported.test.ts`. A new verb's flag gate goes in
+`src/shared` and is called from desktop main's control handler too (it never runs
+`parseControlRequest`), and a new verb should refuse a flag it does not read by name (#539) rather
+than ignore it.
 
 **A plain terminal is not a Claude node.** It may carry the generic node/endpoint wiring needed for
 a hand-launched agent to report hooks, but it gets no `NODETERM_AGENT_ID` and no
@@ -926,10 +1030,10 @@ empty line because `#` starts a comment.
 **Share with team's remote commands are generated shell, and so is their test.** The probe, the
 installer wrapper, the `team` invocations and the kill-verify are built in
 `src/core/remote-ssh/share-team-remote.ts` and run under a real `/bin/sh` against a fake host in its
-test; a change to one of them lands with a run there. The handover kill stays on the `nodeterm-rmt`
-socket only, with exact `=nt-<id>` targets: the every-socket kill used elsewhere would also stop the
-server core's `node-terminal` sessions, which are the ones the handover is starting. See CLAUDE.md
-"Share with team".
+test; a change to one of them lands with a run there. The handover kill targets exact `=nt-<id>`
+names on the host's `node-terminal` socket only — never the every-socket fan-out used elsewhere —
+and it runs BEFORE the server core resumes on that same socket, so one conversation never has two
+processes. See CLAUDE.md "Share with team".
 
 **Remote context polling must bound bytes before SSH transports them.** Bootstrap from the
 file's measured end, keep offsets in raw bytes, and distinguish an idle read from failure so
@@ -974,6 +1078,12 @@ installation-qualified endpoint only after bearer verification. A wrong bearer a
 any handler runs; only that explicit wrong-owner response (or transport failure) permits endpoint
 failover. A node-identity 403 stays final. Test with disposable sockets, never a running user's tunnel.
 
+**A hook-server client sends no `Origin` and a loopback `Host`.** The server refuses both before
+the bearer (a browser page, DNS rebinding included, is the caller this keeps out). curl, Node's
+`http` and fetch, and Bun's fetch all comply as they are used today; a new client that sets an
+`Origin`, or names the server by anything but `127.0.0.1` / `localhost` / `[::1]`, gets a 403.
+`hook-server.browser-guard.test.ts` drives the real transports — add yours there.
+
 **Both raw listeners change together** — `src/main/index.ts` and `src/server/agent-status.ts`. A new
 field on a hook event that reaches only the desktop leaves the Server Edition quietly without the
 feature, and the boundary tests can only tell you an import is wrong, never that a field is missing.
@@ -988,6 +1098,14 @@ wire sent.
 Put the rule in one predicate under `src/shared` and have every mint site ask it, and derive the
 things that follow from it (a node's color, say) from that same call rather than re-deriving the
 condition per caller.
+
+**A node field the canvas sets must be asked about on the phone leg too.** The same two mint sites
+again: `createAgentNode` gave every Claude node a persisted session id (`data.agentSessionId`,
+launched with `--session-id`), and nothing asked what a phone-registered node should carry — so it
+carried none, and depended on a hook event reaching the desktop for its chat view, its title and
+its cold restore. When you add a field to the node a factory builds, decide in the same change what
+`appendProjectNode` / `RemoteNodeInput` does for it, and whether the phone needs a host fact to
+produce it (`MirrorSettings` is where those travel — see `claudeSessionIdFlag`).
 
 **A feature that creates links owes an ownership rule, and it must be a property of the plan.**
 "Share `~/.claude/skills` with this account" (issue #643) links each system skill into a managed
@@ -1017,6 +1135,13 @@ shipped: managed-account `CLAUDE_CONFIG_DIR` leaked into system-account sessions
 env either joins `ACCOUNT_SCOPE_UPDATE_ENV` / the gateway list, or rides `-e` — and gets a
 real-tmux test (`account-env.realtmux.test.ts` is the pattern).
 
+**A synchronous tmux call on main always has a timeout.** Use `PtyManager.runTmuxSync` (2 s,
+`TMUX_BOOT_CMD_TIMEOUT_MS`), never a bare `execFileSync` on the tmux socket: one runs before the
+first window exists, and a wedged server held an unbounded call for as long as it stayed wedged
+(4.05 s in a repro). Warn on a timeout and fail open; keep "no server yet" silent.
+A call that runs on every spawn also needs a cooldown after a timeout
+(`TMUX_UPDATE_ENV_COOLDOWN_MS`), or each spawn waits out the same wedge again.
+
 **The same goes for the CWD: a tmux client never runs in the node's directory.** The server keeps
 the cwd of the client that started it, and from tmux 3.7 a new pane's `-c` is silently dropped once
 that directory is deleted — every new terminal then opens in the deleted dir (issue #1131, measured
@@ -1040,6 +1165,10 @@ make it show up; a command with no effective binding is omitted rather than list
 `ShortcutsPanel.test.tsx` is the watchdog and reds if a command fails to surface. The panel it
 replaced hand-listed 24 ids against a 45-command registry and had drifted four live chords behind
 — if you find yourself typing a command id into that file, that is the bug reappearing.
+
+**`keybindings-handler-parity.test.ts` checks only the ids in its `checkedIds`.** Add a new
+ships-unbound command there, or nothing catches a missing `'<id>':` handler entry in Canvas.tsx
+(the handlers map is `Partial`).
 
 **Comments explain WHY, and name the failure they prevent.** The codebase is deliberately dense with
 reasoning. A comment that restates the code is noise; one that says "do not simplify this back,
@@ -1091,6 +1220,13 @@ to kill the process. The stack it carries was captured at the write, so the cras
 happened synchronously at your `console.log`, and wrapping that call in `try/catch` changes nothing
 (measured on node 22). If you write to a stream that can go away, attach an `'error'` listener and
 latch the writer off — `installLogSink` (`src/core/log-sink.ts`) is the worked example. Issue #382.
+
+**A dead or hung process is logged, never acted on.** `child-process-gone`, window
+`unresponsive`/`responsive` and external WebGL context losses each write one tagged line to the
+debug log ring (`main/process-health-log.ts`, `[webgl]` in `terminal/webgl-budget.ts`) and nothing
+else. Chromium respawns its own GPU process; a reload or relaunch on top of that turns a GPU reset
+into a lost session. If you add a loss path, report it through `handle.contextLost(kind)` so the
+external counts stay apart from our own `loseWebglContexts` releases.
 
 **A retry budget must measure the thing it is waiting for, and running out must be VISIBLE.** The
 armed-launch loop (canvas-control `--after`, and the cold open a `--project` node gets) delivered its
@@ -1168,7 +1304,35 @@ account, breadcrumbs, closed-session history, per-node `shell` and held `pending
 And **`workspace.json` is one file with last-writer-wins semantics, so it may not be the only home
 of any content**: that is precisely what let a second app instance erase a cwd-less canvas. Between
 two instances the arbiter is the file's `rev` — a lower rev never overwrites a higher one — and
-there is no merge; if you add a fourth kind, give it a file and say which rev wins.
+there is no merge; if you add a fourth kind, give it a file and say which rev wins. The fourth is the
+folder-data-ref (issue #1145: a folder project whose canvas lives in app data): its file is the
+inline one, `writeDataFile`'s rule decides between instances, and the rev continues across a move
+between the folder and app data. Anything that reads or writes `<cwd>/.nodeterm/` must ask
+`folderFileCwd(e)` (or the side-file accessors), never `e.cwd` alone — a project can have a cwd and
+nothing in its folder. Such a project's side files keyed by node id (whiteboards) go under its own
+app-data root, never into a folder every project shares: two folders holding one committed canvas
+share node ids. And `lastWritten` is a record, not evidence that a file is on disk: a file
+can leave a folder behind the store's back (`git rm`, a checkout), so nothing may be deleted
+because the store remembers writing its replacement. The data-file sweep asks what THIS save wrote.
+
+**A renderer's save may delete only the projects that renderer held** (issue #1468). `workspace:save`
+carries the client's WHOLE workspace, so a missing id reads as "deleted" — and several browser tabs
+share one Server Edition store, so a tab that had not loaded yet, whose load failed, or that never saw
+a project another tab created would drop what it never had. The store records what each client was
+handed (`knownBySender`) and keeps every other entry (`withUnspokenProjects`); a renderer sends no save
+before its boot load hydrated (`canSendWorkspaceSave`). Three traps in the keep path: it reads on a
+SCRATCH store, never through this store's own load — a load refreshes `lastWritten`/`revs`, which
+`isSelfWrite` and the folder leg's "unchanged" skip answer from, and refreshing them hid an unprocessed
+`git pull` from the watcher — and a kept project's folder file is never written. And the index on
+disk can stop naming a project behind the store's back (deleted, unparsable, an older copy restored by
+hand), and that re-read then answers fewer projects WITHOUT failing. Those are kept from the store's own
+index; only a read that fails refuses the save (`E_SAVE_UNSPOKEN`). Never "leave out what could not be
+re-read": the partial-delete sweep then deletes its data file, the only copy of a folder-less canvas.
+Code inside the core is under the same rule. A plain `store.save()` deletes every indexed project its
+workspace omits, so a caller that edits a copy it loaded EARLIER and saves the whole copy passes
+`{ keepOmitted: true }` (canvas control's verbs, `castAndSave`): a tab may have created a project in
+between. The store's own read-modify-write steps (`adoptFolder`, the SSH refresh) need nothing, because
+they load and save inside ONE `saveChain` step.
 
 **A project with no folder is a real project — degrade explicitly, never silently.** "New project"
 creates a cwd-less canvas, so every folder-shaped feature meets one. Keep the affordance and
@@ -1176,6 +1340,8 @@ disable it with its reason (`NEW_FILE_NO_CWD_HINT`,
 `WORKTREE_NO_CWD_HINT`, the Explorer/Source Control notes); a row that simply vanishes teaches
 nothing, and a message that names the wrong cause ("not a git repository" for a project that has no
 folder to be one) sends the user hunting a problem that does not exist.
+
+**Opening a project goes through `gateProjectOpen` (`src/renderer/lib/projectLimitGate.ts`); a new way to open one must call it — see `docs/project-limit.md`.**
 
 **Agent features attach to base harness capabilities, not frontend allowlists.** A custom agent can
 inherit a builtin harness, so add the capability and its one shared leaf (`src/shared/agents`) and
@@ -1248,6 +1414,17 @@ the kind union, so a new kind is a **compile error** until you route it. The kan
 "+ New session" is deliberately not a consumer — it can only offer kinds that become a card — and
 `addMenuSpec.surfaces.test.ts` pins that split so "make them all consistent" stays a decision
 rather than a reflex.
+
+**A surface that takes the whole keyboard marks itself `data-nt-keyboard-owner`.** The canvas
+decides "is the user typing" from the focused element (`isTypingTarget` and friends), and a canvas-
+or div-based editor — the whiteboard's Excalidraw — is not a text field to that check, so Space,
+Delete and ⌘Z reached canvas commands over it. The attribute is honoured by every typing-aware key
+site through `isKeyboardOwnerTarget` (`lib/keyContext.ts`); add new sites to it, not a class list.
+
+**Files a node owns are addressed by id, never by a path from node data.** `project.json` is
+git-shared and hand-editable, so a path in it is attacker-controlled: a whiteboard's side file is
+derived by the core from (project, node id) (`core/whiteboards.ts`), and the id must be a string
+passing `isSafeNodeId`. A copy refers to its original by id (`whiteboardSource`), not by path.
 
 **A new node kind also gets a default size the user can change.** Add it to `SizableNodeKind` /
 `SIZABLE_NODE_KINDS` (`shared/default-node-size.ts`) and `BUILTIN_NODE_SIZES`, and place it with
@@ -1404,6 +1581,29 @@ bite most often:
 - `handleNodesChange` must not call `onNodesChange` with an empty batch (it re-renders the canvas
   every frame through React Flow's ResizeObserver).
 - Work done per terminal on a project switch must be coalesced and on-screen-first.
+- Don't put a `backdrop-filter` on a surface whose content changes often. Chromium re-runs it
+  every time the surface is drawn, and the damage spreads to the glass next to it. Liquid Glass
+  terminals frost a static wallpaper copy instead (`.term-node__frost`, `lib/glassFrost.ts`): six
+  streaming terminals went from 92% to 42% GPU. The SVG refraction filter (`url(#nt-refract)`)
+  runs only left of the Readable tick, for the same reason.
+- macOS memory pressure comes from the kernel's level (`onKernelPressure` in
+  `core/memory-pressure.ts`), fired on escalations only, and at the same severity at most once per
+  `KERNEL_LEVER_GAP_MS` (a level flapping normal/warn re-arms it every fall). Never re-fire it on a
+  held level, and never route it through `hostMemReader`/`MemInfo`: the session reaper shares that reader.
+- A terminal under the kanban board must not draw. CSS can't stop xterm; its render pause is
+  `terminal/board-render-pause.ts`. Every "is the board up" check includes the Omni board
+  (`isGlobalKanbanOpen()`), and the board never feeds the visibility verdict that drives
+  hibernation and the WebGL budget.
+- Search big in-memory text with one escaped `RegExp(q, 'iu')` per query, never `toLowerCase()`
+  per entry (transcript index: 20-52 ms + 7-15 MB garbage → 2-13 ms + 0 MB per search).
+- Dispose every Monaco model your node creates when it unmounts. The TS/JS worker (a whole
+  compiler isolate) is only stopped once no TS/JS model is left (`renderer/editor/tsWorkerReaper.ts`).
+
+**`ssh2` and `electron-updater` load on first use, never at main's module scope**, which runs
+before Chromium's `ready` (together ~50–70 ms warm on every launch). Use `import
+type` for their types; values come from `ssh2()` in `native-mux.ts` and `initUpdater`'s
+`loadUpdater`. `src/main/lazy-deps.source.test.ts` goes red on a value import. A `require()` is
+not reached by `vi.mock`, so a test injects its double (see the updater tests).
 
 **SSH projects on Windows** run over an in-process transport (`src/core/remote-ssh/native/`),
 not the ssh binary. If you add an ssh call site, route it through `useNativeSsh()` like the
@@ -1418,6 +1618,10 @@ there, and esbuild fails on a `.node` require it cannot resolve (or, where the a
 on a file it has no loader for). No CI job builds the server bundle, but
 `src/server/server-build.test.ts` builds it in both views and goes red. The server runs from a
 `node_modules` tree, so an external is resolved at runtime.
+
+**Never fill `swapTotalMb`/`swapFreeMb` on darwin.** The reaper's swap term reads them, and a Mac
+can keep most of its swap in use for hours, so it would fire all day; the RAM pill's swap figure
+lives in `MemInfo.display`, which nothing else reads. CLAUDE.md, Session memory.
 
 ## Testing
 
@@ -1481,8 +1685,17 @@ tokens missing that were all present. Normalize at the read
 (`readFileSync(f, 'utf8').replace(/\r\n/g, '\n')`); `src/shared/line-endings.guard.test.ts` fails on
 a read that slices a `\n`-bearing literal without it.
 
+**An SSH project spawns on the host's `node-terminal` socket — the same one a nodeterm running on
+that host uses.** That is what lets the same folder, opened locally on the server and over SSH from a
+laptop, attach the same `nt-<id>` sessions. `nodeterm-rmt` is the legacy socket: never spawn on it,
+but a session an older build left there is **adopted in place** — so a remote tmux command about ONE
+session must go through `sessionTmuxCmd` and name the socket as `SESSION_SOCKET_REF`
+(`control-master.ts`), not `RMT_TMUX_SOCKET`; a bare constant silently misses every adopted session
+and the node respawns beside its own live agent. Never give the SSH path a socket of its own again
+(`src/core/remote-ssh/unified-socket.test.ts` pins the equality; CLAUDE.md "One tmux socket per host").
+
 **A test never touches a live tmux server.** You will most likely run `npm test` from inside a
-nodeterm terminal, where `-L node-terminal` and `-L nodeterm-rmt` are the servers holding every
+nodeterm terminal, where `-L node-terminal` (and a legacy `-L nodeterm-rmt`) are the servers holding every
 node you have open — one stray `kill-server` there ends your whole canvas, not your test. Every run
 therefore gets a private `TMUX_TMPDIR` (`test/setup/tmux-sandbox.ts`), which re-points every socket
 name at once. Write real-tmux suites the normal way — pick your own socket name, and use
@@ -1536,8 +1749,31 @@ the step is at the FIRST animation, not the twentieth. Two consequences when you
 `animation-play-state: var(--nt-anim-state);` right after the shorthand so it joins the idle-window
 gate (`src/renderer/styles.animation-gate.test.ts` fails if you forget, because one ungated
 animation takes the whole win back), and prefer a static state to a pulse wherever the pulse is not
-carrying information the user needs at a glance. The full measurement table and the reasoning are
-in CLAUDE.md § Idle energy.
+carrying information the user needs at a glance. A dependency's stylesheet counts too: React Flow's
+`dashdraw` on animated edges is gated by a rule in `styles.css` that repeats xyflow's selectors, and
+the same test scans `@xyflow/react/dist/style.css` so an upgrade that adds an infinite animation
+fails there. The full measurement table and the reasoning are in CLAUDE.md § Idle energy.
+
+The gate only helps a window nobody is looking at; a FOCUSED window pays for every loop the whole
+time it runs (issue #1454: four working-subagent edges and a few dots held one at 120 frames/s). So a
+status indicator pulses a few times and settles (`ease-in-out 4`), and keeps looping only if it must
+keep pulling the eye (needs-you). A mark repeated per row of a list (the sidebar's subagent rows,
+the board's subagent chip) is static, never a spinner: a fan-out is dozens of rows
+(`SubagentRows.test.tsx` fails on an animation there). And every repeating animation must stop under
+`@scope (:root[data-nt-reduce-motion='on'])`: `src/renderer/styles.reduced-motion.test.ts` fails on
+one that is neither stopped there nor listed in its `EXEMPT` map with a reason. Use that scope, never
+a raw `prefers-reduced-motion` query: Settings → Appearance → Reduce Motion can override the OS, and
+JS reads the resolved value through `useReducedMotion`. The notch panel (`hud.css`) follows the same
+rule in its own window: the setting arrives in its push, and `hud.reduced-motion.test.ts` is its scan.
+
+**The kanban board hides things it does not unmount.** The canvas and a pinned sessions sidebar
+stay mounted under the opaque board, and so do their terminals. An animation on something under
+the board needs the covered override (`:root[data-nt-canvas='covered'] …`, pinned in
+`src/renderer/lib/canvasCovered.test.ts`), and a status animation ON a board card must be bounded
+to a few cycles, because no gate pauses what is on screen while an agent works for an hour. A
+terminal under the board keeps parsing; `terminal/board-render-pause.ts` stops it drawing and also
+holds xterm's textarea, scroll-area and selection paths, which ignore the render pause. If you add
+another per-output xterm call that touches the DOM, hold it there too.
 
 ## Pull requests
 

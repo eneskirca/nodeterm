@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { tailFromOffsetArgs, tailFromOffsetCappedArgs, tailLastBytesArgs, RemoteFile, ContextReadError } from './remote-file'
+import { tailFromOffsetArgs, tailFromOffsetCappedArgs, tailLastBytesArgs, RemoteFile, ContextReadError, remoteFileOver } from './remote-file'
 
 const conn = { host: 'h', user: 'u' }
 const ref = { conn, controlPath: '/s.sock', path: '/home/u/.claude/projects/p/x.jsonl' }
@@ -141,5 +141,64 @@ describe('RemoteFile.readTranscriptPage', () => {
     ]) {
       await expect(new RemoteFile(run).readTranscriptPage(ref, 10, 65536)).rejects.toThrow()
     }
+  })
+})
+
+// Which line of the per-master exec queue a read stands in (ssh-child-gate.ts). The context tail
+// polls every live session once a second; a person waits for none of those reads.
+describe('remoteFileOver: polls are background, reads a person asked for are not', () => {
+  const host = (stdout: string) => ({
+    sshRun: vi.fn(async (_args: string[], _stdin?: string, _opts?: { timeoutMs?: number; background?: boolean }) =>
+      ({ code: 0, stdout }))
+  })
+
+  it('the context poller\'s two reads reach the runner as background', async () => {
+    const window = host('NODETERM_ABSENT\n')
+    await remoteFileOver(() => window).readContextWindow(ref, null, 1024)
+    expect(window.sshRun).toHaveBeenCalledExactlyOnceWith(expect.any(Array), undefined, { background: true })
+
+    const sizes = host('12\n-\nNODETERM_SIZES_END\n')
+    expect(await remoteFileOver(() => sizes).readSizes(conn, '/s.sock', ['/a.jsonl', '/b.jsonl'])).toEqual([12, 'absent'])
+    expect(sizes.sshRun).toHaveBeenCalledExactlyOnceWith(expect.any(Array), undefined, { background: true })
+    // Over the connection it was given, as one command for both paths.
+    const args = sizes.sshRun.mock.calls[0][0]
+    expect(args).toContain('ControlPath=/s.sock')
+    expect(args.at(-1)).toContain("'/a.jsonl' '/b.jsonl'")
+  })
+
+  it('every other read reaches the runner exactly as it always did', async () => {
+    const h = host('')
+    const rf = remoteFileOver(() => h)
+    await rf.readTail(ref, 10)
+    await rf.readFrom(ref, 0)
+    await rf.readFromCapped(ref, 0, 10)
+    await rf.readTranscriptPage(ref, null, 1024).catch(() => undefined) // an empty reply does not parse
+    expect(h.sshRun).toHaveBeenCalledTimes(4)
+    for (const call of h.sshRun.mock.calls) expect(call).toEqual([expect.any(Array)])
+  })
+
+  it('fails open before the manager exists, and picks it up once it does', async () => {
+    let manager: ReturnType<typeof host> | null = null
+    const rf = remoteFileOver(() => manager)
+    expect(await rf.readTail(ref, 10)).toBe('')
+    await expect(rf.readContextWindow(ref, null, 1024)).rejects.toMatchObject({ reason: 'exit 1' })
+    manager = host('later')
+    expect(await rf.readTail(ref, 10)).toBe('later')
+  })
+})
+
+describe('RemoteFile.readSizes', () => {
+  it.each([
+    ['a failed command', { code: 255, stdout: '' }, 'exit 255'],
+    ['a reply cut short', { code: 0, stdout: '12\n' }, 'malformed reply'],
+    ['a reply with the wrong number of answers', { code: 0, stdout: '12\nNODETERM_SIZES_END\n' }, 'malformed reply']
+  ])('throws on %s, so the poller never takes it for "nothing changed"', async (_name, reply, reason) => {
+    const rf = new RemoteFile(async () => reply)
+    await expect(rf.readSizes(conn, '/s.sock', ['/a.jsonl', '/b.jsonl'])).rejects.toMatchObject({ reason })
+    await expect(rf.readSizes(conn, '/s.sock', ['/a.jsonl', '/b.jsonl'])).rejects.toBeInstanceOf(ContextReadError)
+  })
+  it('names a runner that threw without repeating what it said', async () => {
+    const rf = new RemoteFile(async () => { throw new Error('SECRET') })
+    await expect(rf.readSizes(conn, '/s.sock', ['/a.jsonl'])).rejects.toMatchObject({ reason: 'runner error' })
   })
 })

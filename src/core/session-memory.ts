@@ -12,9 +12,19 @@ import fs from 'fs'
 import os from 'os'
 import { execFile, execFileSync } from 'child_process'
 import { promisify } from 'util'
-import type { MemInfo, SessionHostOverhead, SessionMemoryRow, SessionMemoryReport } from '../shared/types'
+import type {
+  AppProcessKind,
+  AppSelfGroup,
+  AppSelfMemory,
+  MemDisplay,
+  MemInfo,
+  SessionHostOverhead,
+  SessionMemoryMetric,
+  SessionMemoryRow,
+  SessionMemoryReport
+} from '../shared/types'
 import { TMUX_SOCKET } from './tmux-naming'
-import { RMT_TMUX_SOCKET } from './remote-ssh/control-master'
+import { LEGACY_RMT_TMUX_SOCKET } from './remote-ssh/control-master'
 import type { SessionHostListing } from './session-host-client'
 import { cimRows, powershellArgs, powershellExe } from './win32-powershell'
 
@@ -28,8 +38,13 @@ export interface ProcEntry {
   pid: number
   ppid: number
   rssKb: number
-  /** Image name, when the reader has one (the Windows CIM table). Only `hostOverhead` reads it. */
+  /** Raw process name, when the reader has one. `hostOverhead` matches Windows image names on it;
+   *  `rollupTree` shows it, through `processLabel`. */
   name?: string
+  /** darwin: `rssKb` is `top`'s phys_footprint, not `ps` rss. Only `appSelfMemory` reads it — a
+   *  pid `top` missed keeps its rss, which is fine for a session row but is exactly the blind number
+   *  the "nodeterm itself" group exists to replace (GPU: rss 96-153 MB vs footprint 1557-1845 MB). */
+  footprint?: true
 }
 
 /** Reads the whole process table at once; null when it could not run. */
@@ -67,9 +82,20 @@ export function rollupTree(
   table: ReadonlyMap<number, ProcEntry>,
   kids: ReadonlyMap<number, number[]>,
   root: number
-): { selfMb: number; childrenMb: number; childCount: number; totalMb: number } {
+): {
+  selfMb: number
+  childrenMb: number
+  childCount: number
+  totalMb: number
+  largestMb: number
+  largestName?: string
+} {
   const self = table.get(root)
-  if (!self) return { selfMb: 0, childrenMb: 0, childCount: 0, totalMb: 0 }
+  if (!self) return { selfMb: 0, childrenMb: 0, childCount: 0, totalMb: 0, largestMb: 0 }
+  // The largest process, not "the agent": a pane's tree has no marker for which process that is, and
+  // a guess fails on `cmd → node` shims on Windows. The largest one is true of any tree, and it names
+  // what a reader is looking for when a total looks high, which is not always the agent.
+  let largest = self
   let childrenKb = 0
   let childCount = 0
   const seen = new Set<number>([root])
@@ -82,14 +108,50 @@ export function rollupTree(
     if (!e) continue
     childrenKb += e.rssKb
     childCount++
+    if (e.rssKb > largest.rssKb) largest = e
     for (const k of kids.get(pid) ?? []) stack.push(k)
   }
   const selfMb = kbToMb(self.rssKb)
   const childrenMb = kbToMb(childrenKb)
-  return { selfMb, childrenMb, childCount, totalMb: selfMb + childrenMb }
+  const largestName = processLabel(largest.name)
+  return {
+    selfMb,
+    childrenMb,
+    childCount,
+    totalMb: selfMb + childrenMb,
+    largestMb: kbToMb(largest.rssKb),
+    ...(largestName ? { largestName } : {})
+  }
 }
 
-/** Parse `ps -eo pid,ppid,rss` output. Tolerant: header and malformed lines are skipped. */
+const PROCESS_LABEL_MAX = 40
+
+/**
+ * A process name as the panel prints it. It is untrusted text (a process can retitle itself, and on
+ * an SSH host it may be another user's), so control and format characters go and the length is
+ * capped. Only an ABSOLUTE path is cut to its file name: macOS `ps` prints a retitled process
+ * verbatim, and `npm exec @playwright/mcp@latest` is a title with a slash in it, not a path.
+ */
+export function processLabel(raw: string | undefined): string | undefined {
+  if (!raw) return undefined
+  const clean = raw.replace(/[\p{Cc}\p{Cf}]/gu, '').trim()
+  const base = clean.startsWith('/') ? clean.slice(clean.lastIndexOf('/') + 1) : clean
+  // A login shell is `-zsh`.
+  const points = Array.from(base.replace(/^-/, ''))
+  if (points.length === 0) return undefined
+  return points.length > PROCESS_LABEL_MAX
+    ? `${points.slice(0, PROCESS_LABEL_MAX - 1).join('')}…`
+    : points.join('')
+}
+
+/** The measure a table's numbers are in. `top` having covered any pid is what makes it footprint. */
+function tableMetric(table: readonly ProcEntry[], platformName: NodeJS.Platform): SessionMemoryMetric {
+  if (table.some((e) => e.footprint)) return 'footprint'
+  return platformName === 'win32' ? 'working-set' : 'rss'
+}
+
+/** Parse `ps -eo pid,ppid,rss,comm` output. Tolerant: header and malformed lines are skipped, and
+ *  the name column is optional. A name may hold spaces, so it is everything after the third field. */
 export function parseProcessTable(stdout: string): ProcEntry[] {
   const out: ProcEntry[] = []
   for (const line of stdout.split('\n')) {
@@ -99,7 +161,8 @@ export function parseProcessTable(stdout: string): ProcEntry[] {
     const ppid = Number(parts[1])
     const rssKb = Number(parts[2])
     if (!Number.isFinite(pid) || !Number.isFinite(ppid) || !Number.isFinite(rssKb)) continue
-    out.push({ pid, ppid, rssKb })
+    const name = parts.slice(3).join(' ')
+    out.push({ pid, ppid, rssKb, ...(name ? { name } : {}) })
   }
   return out
 }
@@ -174,11 +237,102 @@ export function parseTopFootprint(stdout: string): Map<number, number> {
  * degrade correctly on null: `planReap` treats it as "no pressure" (absence of evidence never
  * triggers a kill) and the pill pulses instead of printing a number it has not earned.
  */
-export function darwinMemInfo(runVmStat: () => string, totalBytes: number): MemInfo | null {
+/** The oids `darwinMemInfo` reads, in ONE `sysctl` run. Without `-n`, so each answer carries its
+ *  own `name:` prefix and is matched by name rather than by line position. */
+export const DARWIN_DISPLAY_SYSCTLS = ['vm.swapusage', 'kern.memorystatus_vm_pressure_level'] as const
+
+export function darwinMemInfo(
+  runVmStat: () => string,
+  totalBytes: number,
+  runSysctl?: (names: string[]) => string
+): MemInfo | null {
+  let base: MemInfo | null
   try {
-    return parseVmStat(runVmStat(), totalBytes)
+    base = parseVmStat(runVmStat(), totalBytes)
   } catch {
     return null
+  }
+  if (!base || !runSysctl) return base
+  // The pill's display extras. Both oids come from ONE `sysctl` run, and each field is still
+  // optional on its own, the same shape as PSI on Linux: an oid with no line (or a line that does
+  // not parse) omits its one field, and a run that fails outright costs the vm_stat reading
+  // nothing. Never `swapTotalMb`/`swapFreeMb` — see MemInfo.display for why darwin must not fill
+  // those.
+  const display: MemDisplay = {}
+  let out = ''
+  try {
+    out = runSysctl([...DARWIN_DISPLAY_SYSCTLS])
+  } catch {
+    // no swap figure, no pressure tint
+  }
+  for (const line of out.split('\n')) {
+    if (line.startsWith('vm.swapusage:')) Object.assign(display, parseSwapUsage(line))
+    else if (line.startsWith('kern.memorystatus_vm_pressure_level:')) {
+      const level = parsePressureLevel(line)
+      if (level) display.pressureLevel = level
+    }
+  }
+  return Object.keys(display).length > 0 ? { ...base, display } : base
+}
+
+/**
+ * One bounded `sysctl` run for `darwinMemInfo`, by absolute path (a GUI app's PATH is not the
+ * shell's). An oid the kernel does not know makes sysctl exit non-zero while still printing the
+ * others, so a failure hands over whatever stdout it has: each field stays optional on its own.
+ * stderr is discarded rather than inherited into main's.
+ */
+function runDarwinSysctl(names: string[]): string {
+  try {
+    return execFileSync('/usr/sbin/sysctl', names, {
+      encoding: 'utf8',
+      timeout: 5_000,
+      stdio: ['ignore', 'pipe', 'ignore']
+    })
+  } catch (e) {
+    const partial = (e as { stdout?: unknown } | null)?.stdout
+    if (typeof partial === 'string' && partial) return partial
+    throw e
+  }
+}
+
+/**
+ * Parse `sysctl vm.swapusage` (with or without the `vm.swapusage:` prefix). Live shape on a
+ * measured Mac (2026-10-19):
+ *   vm.swapusage: total = 9216.00M  used = 7853.62M  free = 1362.38M  (encrypted)
+ * `K`/`M`/`G` are accepted; an unknown suffix or a missing half yields NOTHING rather than a guessed
+ * scale. `total = 0.00M` is a real answer (no swap file yet) and passes through as 0.
+ */
+export function parseSwapUsage(text: string): Pick<MemDisplay, 'swapUsedMb' | 'swapTotalMb'> {
+  const UNIT: Record<string, number> = { K: 1 / 1024, M: 1, G: 1024 }
+  const mb = (label: string): number | undefined => {
+    const m = new RegExp(`\\b${label}\\s*=\\s*(\\d+(?:\\.\\d+)?)([A-Za-z])`).exec(text)
+    if (!m) return undefined
+    const factor = UNIT[m[2].toUpperCase()]
+    if (factor === undefined) return undefined
+    const n = Number(m[1]) * factor
+    return Number.isFinite(n) ? Math.round(n) : undefined
+  }
+  const total = mb('total')
+  const used = mb('used')
+  // Both or neither, like the Linux swap pair: "used" without a size cannot be read as a fraction.
+  if (total === undefined || used === undefined) return {}
+  return { swapUsedMb: used, swapTotalMb: total }
+}
+
+/** `kern.memorystatus_vm_pressure_level`: 1 NORMAL, 2 WARN, 4 CRITICAL (xnu's
+ *  kVMPressureNormal/Warning/Critical; 2 observed live while a measured Mac had 7.5-8.7 GB
+ *  swapped). Anything else is undefined — never mapped to "normal". */
+export function parsePressureLevel(text: string): MemDisplay['pressureLevel'] {
+  const m = /(?:^|:\s*)(\d+)\s*$/.exec(text.trim())
+  switch (m?.[1]) {
+    case '1':
+      return 'normal'
+    case '2':
+      return 'warn'
+    case '4':
+      return 'critical'
+    default:
+      return undefined
   }
 }
 
@@ -255,6 +409,12 @@ export function parseMemInfoText(text: string): MemInfo | null {
   if (swapTotal !== null && swapFree !== null) {
     out.swapTotalMb = Math.round(swapTotal / 1024)
     out.swapFreeMb = Math.round(swapFree / 1024)
+    // The pill's copy, from the same instant. The reaper keeps reading the pair above; the pill
+    // reads only `display`, so darwin and Linux reach it through one shape.
+    out.display = {
+      swapUsedMb: Math.max(0, out.swapTotalMb - out.swapFreeMb),
+      swapTotalMb: out.swapTotalMb
+    }
   }
   return out
 }
@@ -310,9 +470,13 @@ export function readMemInfo(): MemInfo | null {
   // (the 30 s pill poll and the reaper's 10 min sweep) are far apart, and keeping ONE signature
   // means the reaper's watermark is fixed by the same change.
   if (process.platform === 'darwin') {
+    // The display extras cost one more synchronous process per call (both oids in one `sysctl`),
+    // a fork/exec on main beside `vm_stat`. Their caller is the 30 s pill read: on darwin the
+    // reaper's `hostMemReader` is null, so it never reaches this.
     return darwinMemInfo(
       () => execFileSync('vm_stat', { encoding: 'utf8', timeout: 5_000 }),
-      os.totalmem()
+      os.totalmem(),
+      runDarwinSysctl
     )
   }
   try {
@@ -382,6 +546,8 @@ export interface SessionMemoryDeps {
   exec?: (bin: string, args: string[]) => Promise<string>
   readTable?: ProcessTableReader
   readMem?: () => MemInfo | null
+  /** nodeterm's own processes (desktop only). Absent → the report carries no `app` at all. */
+  appProcesses?: AppProcessReader
 }
 
 /**
@@ -406,7 +572,8 @@ export function defaultProcessTableReader(): ProcEntry[] | null {
           const rssKb = Number(/^VmRSS:\s+(\d+)/m.exec(status)?.[1])
           // Kernel threads have no VmRSS and are dropped here — they are never pane descendants.
           if (!Number.isFinite(ppid) || !Number.isFinite(rssKb)) continue
-          out.push({ pid: Number(name), ppid, rssKb })
+          const comm = /^Name:\s+(.+)$/m.exec(status)?.[1]
+          out.push({ pid: Number(name), ppid, rssKb, ...(comm ? { name: comm } : {}) })
         } catch {
           // The process exited between readdir and read — skip it, never fail the sweep.
         }
@@ -456,12 +623,15 @@ async function psProcessTable(
   platformName: NodeJS.Platform
 ): Promise<ProcEntry[] | null> {
   try {
-    const rows = parseProcessTable(await exec('ps', ['-eo', 'pid,ppid,rss']))
+    const rows = parseProcessTable(await exec('ps', ['-eo', 'pid,ppid,rss,comm']))
     if (platformName !== 'darwin') return rows
     const fp = parseTopFootprint(await exec('top', ['-l', '1', '-stats', 'pid,mem']))
     // A pid `top` did not list keeps its `rss`. The two snapshots are a moment apart, so a miss is
     // a process that came or went between them — not a reason to report nothing.
-    return rows.map((e) => ({ ...e, rssKb: fp.get(e.pid) ?? e.rssKb }))
+    return rows.map((e) => {
+      const f = fp.get(e.pid)
+      return f === undefined ? e : { ...e, rssKb: f, footprint: true as const }
+    })
   } catch {
     return null
   }
@@ -557,6 +727,96 @@ export function hostOverhead(
   return { pid: hostPid, selfMb, consoleMb, consoleCount, totalMb: selfMb + consoleMb }
 }
 
+/**
+ * One of nodeterm's own processes, as the shell enumerates them. The desktop shell maps
+ * `app.getAppMetrics()` onto this and nothing else reads Electron: `src/core` stays Electron-free.
+ *
+ * Memory is DELIBERATELY not taken from `getAppMetrics()`. On macOS neither field tracks
+ * phys_footprint: `memory.workingSetSize` is resident size, as blind to IOSurfaces as `ps` rss
+ * (the GPU helper's 1557-1845 MB footprint shows as 96-153 MB there), and
+ * `memory.privateBytes` is Windows-only. The pid is looked up in the panel sweep's own process
+ * table instead, so the group uses exactly the accounting the session rows use, with no extra
+ * `top` (~0.5 s per call, measured).
+ */
+export interface AppProcessSample {
+  pid: number
+  /** Electron `ProcessMetric.type`: 'Browser' | 'Tab' | 'GPU' | 'Utility' | … */
+  type: string
+  /** Electron `cpu.cumulativeCPUUsage` — seconds since the process started; optional there too. */
+  cpuSeconds?: number
+}
+
+/** Enumerates this app's processes; null (or a throw) = could not. */
+export type AppProcessReader = () => AppProcessSample[] | null
+
+export function appProcessKind(type: string): AppProcessKind {
+  if (type === 'Browser') return 'main'
+  if (type === 'Tab') return 'renderer'
+  if (type === 'GPU') return 'gpu'
+  return 'helper'
+}
+
+const APP_KIND_ORDER: readonly AppProcessKind[] = ['gpu', 'renderer', 'main', 'helper']
+
+/**
+ * Build the "nodeterm itself" group from the sweep's table. Rules:
+ *  - a null process list or table → `ok:false`, never an empty-but-ok group;
+ *  - darwin: a pid counts as measured only if `top` gave its footprint (`ProcEntry.footprint`).
+ *    The rss fallback the session rows tolerate is the very number this group exists to replace;
+ *  - a group with ANY unmeasured pid has no `mb` (a partial sum understates), and the total exists
+ *    only when every group has one;
+ *  - not one pid measured → `ok:false`.
+ */
+export function appSelfMemory(
+  samples: readonly AppProcessSample[] | null,
+  table: readonly ProcEntry[] | null,
+  platformName: NodeJS.Platform
+): AppSelfMemory {
+  if (!samples || samples.length === 0 || !table) return { ok: false, groups: [] }
+  const byPid = new Map(table.map((e) => [e.pid, e]))
+  /** `whole` / `cpuWhole`: every pid of the group contributed — false means no figure, not a sum. */
+  type Acc = { count: number; kb: number; whole: boolean; cpu: number; cpuWhole: boolean }
+  const acc = new Map<AppProcessKind, Acc>()
+  let anyMeasured = false
+  for (const s of samples) {
+    const kind = appProcessKind(s.type)
+    const g = acc.get(kind) ?? { count: 0, kb: 0, whole: true, cpu: 0, cpuWhole: true }
+    g.count++
+    const e = byPid.get(s.pid)
+    if (e && (platformName !== 'darwin' || e.footprint)) {
+      g.kb += e.rssKb
+      anyMeasured = true
+    } else {
+      g.whole = false
+    }
+    if (typeof s.cpuSeconds === 'number' && Number.isFinite(s.cpuSeconds)) g.cpu += s.cpuSeconds
+    else g.cpuWhole = false
+    acc.set(kind, g)
+  }
+  if (!anyMeasured) return { ok: false, groups: [] }
+  const groups: AppSelfGroup[] = APP_KIND_ORDER.filter((k) => acc.has(k)).map((kind) => {
+    const g = acc.get(kind) as Acc
+    return {
+      kind,
+      count: g.count,
+      ...(g.whole ? { mb: kbToMb(g.kb) } : {}),
+      ...(g.cpuWhole ? { cpuSeconds: Math.round(g.cpu) } : {})
+    }
+  })
+  const out: AppSelfMemory = { ok: true, groups }
+  if (groups.every((g) => g.mb !== undefined)) out.totalMb = groups.reduce((n, g) => n + (g.mb as number), 0)
+  return out
+}
+
+/** Read the shell's process list without letting a throw escape into the sweep. */
+function sampleApp(read: AppProcessReader): AppProcessSample[] | null {
+  try {
+    return read()
+  } catch {
+    return null
+  }
+}
+
 export interface SessionHostMemoryDeps {
   /** The host's listing (`PtyManager.sessionHostListing()`); null = the read failed. */
   list: () => Promise<SessionHostListing | null>
@@ -565,6 +825,8 @@ export interface SessionHostMemoryDeps {
   readMem?: () => MemInfo | null
   exec?: (bin: string, args: string[]) => Promise<string>
   platformName?: NodeJS.Platform
+  /** nodeterm's own processes (desktop only). Absent → the report carries no `app` at all. */
+  appProcesses?: AppProcessReader
 }
 
 /**
@@ -580,6 +842,13 @@ export interface SessionHostMemoryDeps {
  */
 export async function collectSessionHostMemory(deps: SessionHostMemoryDeps): Promise<SessionMemoryReport> {
   const mem = (deps.readMem ?? readMemInfo)()
+  const platformName = deps.platformName ?? process.platform
+  // The "nodeterm itself" group rides on whatever table this sweep read. A path that reads none
+  // reports it NOT MEASURED (ok:false) rather than leaving it out — absent means "not available".
+  const withApp = (report: SessionMemoryReport, table: ProcEntry[] | null): SessionMemoryReport =>
+    deps.appProcesses
+      ? { ...report, app: appSelfMemory(sampleApp(deps.appProcesses), table, platformName) }
+      : report
   let listing: SessionHostListing | null
   try {
     listing = await deps.list()
@@ -587,7 +856,7 @@ export async function collectSessionHostMemory(deps: SessionHostMemoryDeps): Pro
     listing = null
   }
   if (!listing) return { ok: false, rows: [], mem }
-  if (!listing.running) return { ok: true, rows: [], mem }
+  if (!listing.running) return withApp({ ok: true, rows: [], mem }, null)
   const ours = listing.names.filter((n) => n.startsWith('nt-'))
   const described = new Map((listing.sessions ?? []).map((row) => [row.name, row]))
   const panes: PaneRef[] = []
@@ -603,9 +872,9 @@ export async function collectSessionHostMemory(deps: SessionHostMemoryDeps): Pro
   // table — but only when there is a host pid to measure. Without one there is nothing to look up,
   // and "no sessions" stays the no-table answer it always was.
   const hostPid = listing.hostPid
-  if (panes.length === 0 && hostPid === undefined) return withUnmeasured({ ok: true, rows: [], mem })
+  if (panes.length === 0 && hostPid === undefined)
+    return withApp(withUnmeasured({ ok: true, rows: [], mem }), null)
 
-  const platformName = deps.platformName ?? process.platform
   const exec =
     deps.exec ??
     (async (b: string, args: string[]): Promise<string> => {
@@ -631,10 +900,13 @@ export async function collectSessionHostMemory(deps: SessionHostMemoryDeps): Pro
   if (table === null) {
     // No pane to describe: the table was read only for the host's own cost, and failing to read it
     // says nothing about sessions — the answer stays "none", with the host simply unmeasured.
-    if (panes.length === 0) return withUnmeasured({ ok: true, rows: [], mem })
+    if (panes.length === 0) return withApp(withUnmeasured({ ok: true, rows: [], mem }), null)
     return { ok: false, rows: [], mem }
   }
-  const report = withUnmeasured(buildReport(panes, table, mem))
+  const report = withApp(
+    withUnmeasured({ ...buildReport(panes, table, mem), metric: tableMetric(table, platformName) }),
+    table
+  )
   // A session the host named but did not describe has a shell among the host's children that no
   // row excludes, so its memory would be booked as host overhead. Report nothing rather than that.
   // The same holds for a session outside the `nt-` namespace (the host accepts any name, and the
@@ -678,7 +950,7 @@ export async function collectSessionMemory(
   if (table === null && !deps.readTable) table = await psProcessTable(exec, process.platform)
   if (table === null) return { ok: false, rows: [], mem }
 
-  const sockets = deps.sockets ?? [TMUX_SOCKET, RMT_TMUX_SOCKET]
+  const sockets = deps.sockets ?? [TMUX_SOCKET, LEGACY_RMT_TMUX_SOCKET]
   const bySession = new Map<string, PaneRef>()
   let answered = 0
   for (const s of sockets) {
@@ -697,5 +969,12 @@ export async function collectSessionMemory(
   // Nobody answered: broken tmux, an unreadable socket dir, a timeout against a hung server. We did
   // not look, so we cannot claim there is nothing — that would print "no sessions" over 20 live ones.
   if (answered === 0) return { ok: false, rows: [], mem }
-  return buildReport([...bySession.values()], table, mem)
+  const report = {
+    ...buildReport([...bySession.values()], table, mem),
+    metric: tableMetric(table, process.platform)
+  }
+  // Same table, no second read: on darwin it already carries `top`'s footprint for EVERY pid,
+  // Electron's included (reuse the sweep; the pill never polls `top`).
+  if (!deps.appProcesses) return report
+  return { ...report, app: appSelfMemory(sampleApp(deps.appProcesses), table, process.platform) }
 }

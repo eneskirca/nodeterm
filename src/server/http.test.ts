@@ -12,7 +12,8 @@ import {
   _resetStaticCacheForTest,
   SESSION_COOKIE
 } from './http'
-import { parseTrustedNets } from './proxy-trust'
+import { parseTrustedNets, PROXY_SECRET_HEADER } from './proxy-trust'
+import { MAX_FAILURES } from './auth'
 
 let dir: string, rendererDir: string, server: http.Server, base: string, auth: Auth
 
@@ -98,7 +99,9 @@ describe('http layer', () => {
   it('serves static with CSP rewrite on index.html and blocks traversal', async () => {
     const cookie = await setupAndLogin()
     const html = await (await fetch(`${base}/`, { headers: { cookie } })).text()
-    expect(html).toContain(`connect-src 'self' ws: wss:`)
+    // S6: same-origin only — a same-origin ws:/wss: URL is covered by 'self' (CSP3).
+    expect(html).toContain(`connect-src 'self';`)
+    expect(html).not.toContain('ws: wss:')
     const js = await fetch(`${base}/app.js`, { headers: { cookie } })
     expect(js.headers.get('content-type')).toContain('javascript')
     const evil = await fetch(`${base}/..%2f..%2fauth.json`, { headers: { cookie } })
@@ -232,7 +235,7 @@ describe('http layer', () => {
       )
       const res = await rawGet('/', { cookie, 'accept-encoding': 'gzip' })
       expect(res.headers['content-encoding']).toBe('gzip')
-      expect(zlib.gunzipSync(res.body).toString('utf8')).toContain(`connect-src 'self' ws: wss:`)
+      expect(zlib.gunzipSync(res.body).toString('utf8')).toContain(`connect-src 'self';`)
     })
 
     it('re-compresses after the file changes on disk (a rebuild must not serve stale bytes)', async () => {
@@ -257,15 +260,100 @@ describe('http layer', () => {
   })
 })
 
+// A browser's form post says `Accept: text/html`; a script's does not. The same refusal has to
+// read as a page in the first and stay machine-readable in the second.
+describe('setup: a refused submit explains itself to a browser', () => {
+  const FORM = { 'content-type': 'application/x-www-form-urlencoded' }
+  const BROWSER = { ...FORM, accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' }
+  const postSetup = (headers: Record<string, string>, body: string): Promise<Response> =>
+    fetch(`${base}/auth/setup`, { method: 'POST', headers, body, redirect: 'manual' })
+
+  it('too short a password returns the setup form with the reason, and the token is still good', async () => {
+    const tok = auth.setupToken()
+    const res = await postSetup(BROWSER, `token=${tok}&password=`)
+    expect(res.status).toBe(403)
+    expect(res.headers.get('content-type')).toContain('text/html')
+    const html = await res.text()
+    expect(html).toContain('at least 8 characters')
+    // The form came back ready to resubmit: same action, same token.
+    expect(html).toContain('action="/auth/setup"')
+    expect(html).toContain(`name="token" value="${tok}"`)
+    expect(auth.isConfigured()).toBe(false)
+    const retry = await postSetup(BROWSER, `token=${tok}&password=hunter22-secret`)
+    expect(retry.status).toBe(303)
+    expect(auth.isConfigured()).toBe(true)
+  })
+
+  it('a stale token returns a page that points at the server console, and never the live token', async () => {
+    const live = auth.setupToken()
+    const res = await postSetup(BROWSER, `token=${'0'.repeat(32)}&password=hunter22-secret`)
+    expect(res.status).toBe(403)
+    expect(res.headers.get('content-type')).toContain('text/html')
+    const html = await res.text()
+    expect(html).toContain('server console')
+    expect(html).not.toContain(live)
+    // Nothing to resubmit: a form carrying a dead token could only fail again.
+    expect(html).not.toContain('<form')
+    expect(auth.isConfigured()).toBe(false)
+  })
+
+  it('a stale token wins over a short password: no form is offered for a token that cannot work', async () => {
+    auth.setupToken()
+    const html = await (await postSetup(BROWSER, `token=${'0'.repeat(32)}&password=`)).text()
+    expect(html).toContain('server console')
+    expect(html).not.toContain('<form')
+  })
+
+  it('an already configured server returns a page with a way to sign in', async () => {
+    await setupAndLogin()
+    const res = await postSetup(BROWSER, `token=whatever&password=hunter22-secret`)
+    expect(res.status).toBe(403)
+    expect(res.headers.get('content-type')).toContain('text/html')
+    expect(await res.text()).toContain('href="/login"')
+  })
+
+  it('a caller that did not ask for html keeps the JSON answers', async () => {
+    const tok = auth.setupToken()
+    const short = await postSetup(FORM, `token=${tok}&password=short`)
+    expect(short.status).toBe(403)
+    expect(await short.json()).toEqual({ error: 'invalid_setup' })
+    const stale = await postSetup(FORM, `token=${'0'.repeat(32)}&password=hunter22-secret`)
+    expect(stale.status).toBe(403)
+    expect(await stale.json()).toEqual({ error: 'invalid_setup' })
+    await setupAndLogin()
+    const again = await postSetup(FORM, `token=whatever&password=hunter22-secret`)
+    expect(again.status).toBe(403)
+    expect(await again.json()).toEqual({ error: 'already_configured' })
+  })
+
+  it('GET /setup on a configured server shows a readable page with a way to sign in', async () => {
+    await setupAndLogin()
+    const res = await fetch(`${base}/setup`, { headers: { accept: 'text/html' } })
+    expect(res.status).toBe(403)
+    const html = await res.text()
+    expect(html).toContain('href="/login"')
+    // The old body was white text on the browser's default white page: nothing to read.
+    expect(html).toContain('background:#0b0d10')
+  })
+
+  it('the setup form refuses an empty password before it is sent', async () => {
+    const tok = auth.setupToken()
+    const html = await (await fetch(`${base}/setup?token=${tok}`)).text()
+    expect(html).toMatch(/<input[^>]*name="password"[^>]*\srequired[\s>]/)
+  })
+})
+
 describe('http layer with proxy header trust', () => {
   const HDR = 'Cf-Access-Authenticated-User-Email'
+  const SECRET = 'q'.repeat(48)
+  const SEC = { [PROXY_SECRET_HEADER]: SECRET }
 
-  function trustedServer(netsSpec: string): Promise<{ srv: http.Server; url: string }> {
+  function trustedServer(netsSpec: string, secret: string | undefined = SECRET): Promise<{ srv: http.Server; url: string }> {
     const srv = http.createServer(
       createHttpHandler({
         auth,
         rendererDir,
-        trustProxy: { header: HDR, nets: parseTrustedNets(netsSpec) }
+        trustProxy: { header: HDR, nets: parseTrustedNets(netsSpec), ...(secret ? { secret } : {}) }
       })
     )
     return new Promise((r) =>
@@ -275,19 +363,19 @@ describe('http layer with proxy header trust', () => {
     )
   }
 
-  it('trusted peer + header: serves the app with no cookie; /login and /setup redirect home', async () => {
+  it('trusted peer + header + secret: serves the app with no cookie; /login and /setup redirect home', async () => {
     const { srv, url } = await trustedServer('127.0.0.0/8')
     try {
-      const home = await fetch(`${url}/`, { headers: { [HDR]: 'dev@corp.com' } })
+      const home = await fetch(`${url}/`, { headers: { ...SEC, [HDR]: 'dev@corp.com' } })
       expect(home.status).toBe(200)
       const login = await fetch(`${url}/login`, {
-        headers: { [HDR]: 'dev@corp.com' },
+        headers: { ...SEC, [HDR]: 'dev@corp.com' },
         redirect: 'manual'
       })
       expect(login.status).toBe(302)
       expect(login.headers.get('location')).toBe('/')
       const setup = await fetch(`${url}/setup`, {
-        headers: { [HDR]: 'dev@corp.com' },
+        headers: { ...SEC, [HDR]: 'dev@corp.com' },
         redirect: 'manual'
       })
       expect(setup.status).toBe(302)
@@ -297,17 +385,40 @@ describe('http layer with proxy header trust', () => {
     }
   })
 
+  it('S2: from loopback, the header WITHOUT the secret is not an identity (any local process could send it)', async () => {
+    const { srv, url } = await trustedServer('127.0.0.0/8')
+    const { srv: srvNoSecret, url: urlNoSecret } = await trustedServer('127.0.0.0/8', undefined)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      // The audit's repro: no cookie, just the header from a local process → was 200.
+      expect((await fetch(`${url}/x.json`, { headers: { [HDR]: 'anyone' }, redirect: 'manual' })).status).toBe(401)
+      expect(
+        (await fetch(`${url}/x.json`, { headers: { [HDR]: 'anyone', [PROXY_SECRET_HEADER]: 'guess' }, redirect: 'manual' }))
+          .status
+      ).toBe(401)
+      // A config with loopback nets and no secret at all trusts no loopback peer.
+      expect((await fetch(`${urlNoSecret}/x.json`, { headers: { [HDR]: 'anyone' }, redirect: 'manual' })).status).toBe(401)
+      // The refusal is logged, without the value of any header.
+      expect(warn.mock.calls.flat().join(' ')).not.toContain('anyone')
+      expect(warn.mock.calls.flat().join(' ')).not.toContain('guess')
+    } finally {
+      warn.mockRestore()
+      await new Promise((r) => srv.close(r))
+      await new Promise((r) => srvNoSecret.close(r))
+    }
+  })
+
   it('missing/empty header, or a peer outside the nets, falls through to normal auth', async () => {
     const { srv, url } = await trustedServer('127.0.0.0/8')
     const { srv: srvFar, url: urlFar } = await trustedServer('10.0.0.0/8')
     try {
-      expect((await fetch(`${url}/x.json`, { redirect: 'manual' })).status).toBe(401)
+      expect((await fetch(`${url}/x.json`, { headers: SEC, redirect: 'manual' })).status).toBe(401)
       expect(
-        (await fetch(`${url}/x.json`, { headers: { [HDR]: '  ' }, redirect: 'manual' })).status
+        (await fetch(`${url}/x.json`, { headers: { ...SEC, [HDR]: '  ' }, redirect: 'manual' })).status
       ).toBe(401)
       // Loopback peer, but the trusted nets exclude loopback → the header means nothing.
       expect(
-        (await fetch(`${urlFar}/x.json`, { headers: { [HDR]: 'dev@corp.com' }, redirect: 'manual' }))
+        (await fetch(`${urlFar}/x.json`, { headers: { ...SEC, [HDR]: 'dev@corp.com' }, redirect: 'manual' }))
           .status
       ).toBe(401)
       // Password/cookie auth still works beside proxy trust.

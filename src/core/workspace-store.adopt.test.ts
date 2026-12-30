@@ -189,9 +189,9 @@ describe('WorkspaceStore.adoptFolder', () => {
   })
 
   describe('a renderer that loaded before the adoption', () => {
+    const save = (ws: Workspace, sender = 1): Promise<unknown> => Promise.resolve(fake.handlers[IPC.workspaceSave](sender, ws))
     // Load and save take the caller's client id first (both are registered with their sender).
     const OWNER = 1
-    const save = (ws: Workspace): Promise<unknown> => Promise.resolve(fake.handlers[IPC.workspaceSave](OWNER, ws))
     const load = (sender = OWNER): Promise<Workspace> =>
       Promise.resolve(fake.handlers[IPC.workspaceLoad](sender) as Workspace)
 

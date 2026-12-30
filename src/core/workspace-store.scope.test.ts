@@ -194,8 +194,9 @@ describe('scoped saves (pop-out windows)', () => {
     store.registerIpc()
     const save = fake.handlers[IPC.workspaceSave] as (sender: number, w: Workspace) => Promise<void>
     await save(MAIN, ws([project('a'), project('b')]))
-    await save(99, ws([project('b', { name: 'B2' })], 'b'))
-    // No scope: the second save is the whole truth, exactly as it always was.
+    await save(MAIN, ws([project('b', { name: 'B2' })], 'b'))
+    // No scope: the second save is the whole truth for the renderer that held both projects,
+    // exactly as it always was (a renderer that never held `a` could not drop it: `knownBySender`).
     expect((await indexOf()).entries.map((e) => e.name)).toEqual(['B2'])
     expect(store.lastSavedProject('b')?.name).toBe('B2')
   })

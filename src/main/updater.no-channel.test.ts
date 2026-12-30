@@ -40,8 +40,7 @@ vi.mock('electron', () => ({
   autoUpdater: { on: () => {} }
 }))
 
-// `vi.mock` factories are hoisted above every const, so the double the factory returns has to be
-// hoisted with them.
+// The electron-updater double, handed to `initUpdater` through its loader seam (below).
 const { updaterEvents, autoUpdater } = vi.hoisted(() => {
   const events: Record<string, (...a: unknown[]) => void> = {}
   return {
@@ -58,14 +57,18 @@ const { updaterEvents, autoUpdater } = vi.hoisted(() => {
     }
   }
 })
-vi.mock('electron-updater', () => ({ autoUpdater }))
 vi.mock('./main-window', () => ({
   getMainWindow: () => null,
   sendToMain: (channel: string, payload?: unknown) => sent.push({ channel, payload })
 }))
 vi.mock('./notifications', () => ({ retainUntilDismissed: () => {} }))
 
-import { describeCheckFailure, initUpdater, lastUpdateCheck } from './updater'
+import { describeCheckFailure, initUpdater as initUpdaterReal, lastUpdateCheck, type UpdaterHooks } from './updater'
+
+// electron-updater is loaded lazily with `require`, which `vi.mock` does not reach, so
+// the double goes in through the loader seam instead of a module mock.
+const initUpdater = (hooks?: UpdaterHooks) =>
+  initUpdaterReal(hooks, { loadUpdater: () => autoUpdater as unknown as import('electron-updater').AppUpdater })
 
 const realReadFileSync = fs.readFileSync
 
@@ -332,6 +335,65 @@ describe('restart-to-update elsewhere', () => {
   })
 })
 
+/**
+ * electron-updater is no longer required at main's module scope
+ * (32–47 ms warm, before Chromium's `ready`, on every launch). It is loaded only on a path that uses
+ * it, and the IPC handlers stay registered first whatever the build: the renderer invokes them on
+ * mount, and an invoke with no handler rejects.
+ */
+describe('electron-updater is loaded lazily, after the IPC handlers', () => {
+  const EAGER = [IPC.appGetVersion, IPC.appGetStagedUpdate, IPC.appRestartToUpdate, IPC.appCheckForUpdates]
+  const registered = (): string[] => [...Object.keys(ipcHandle), ...Object.keys(ipcOn)]
+
+  it('a dev build never loads it at init, and still answers every eager handler', () => {
+    appMock.isPackaged = false
+    packageWith(undefined)
+    const loadUpdater = vi.fn(() => autoUpdater as unknown as import('electron-updater').AppUpdater)
+    initUpdaterReal({}, { loadUpdater })
+    expect(loadUpdater).not.toHaveBeenCalled()
+    expect(registered()).toEqual(expect.arrayContaining(EAGER))
+  })
+
+  it('a no-channel build never loads it, not even on a check or a restart click', () => {
+    setPlatform('win32')
+    packageWith('disabled')
+    const loadUpdater = vi.fn(() => autoUpdater as unknown as import('electron-updater').AppUpdater)
+    initUpdaterReal({}, { loadUpdater })
+    check()
+    restart()
+    expect(loadUpdater).not.toHaveBeenCalled()
+    expect(registered()).toEqual(expect.arrayContaining(EAGER))
+  })
+
+  it('dev loads it only when restart-to-update is clicked (the historical no-op quitAndInstall)', () => {
+    appMock.isPackaged = false
+    packageWith(undefined)
+    const loadUpdater = vi.fn(() => autoUpdater as unknown as import('electron-updater').AppUpdater)
+    initUpdaterReal({}, { loadUpdater })
+    restart()
+    restart()
+    expect(loadUpdater).toHaveBeenCalledTimes(1)
+    expect(autoUpdater.quitAndInstall).toHaveBeenCalledTimes(2)
+  })
+
+  it('a release with a feed loads it once at init — after the version/staged/restart handlers exist', () => {
+    setPlatform('darwin')
+    packageWith(undefined)
+    let registeredAtLoad: string[] = []
+    const loadUpdater = vi.fn(() => {
+      registeredAtLoad = registered()
+      return autoUpdater as unknown as import('electron-updater').AppUpdater
+    })
+    initUpdaterReal({}, { loadUpdater })
+    expect(loadUpdater).toHaveBeenCalledTimes(1)
+    expect(registeredAtLoad).toEqual(expect.arrayContaining([IPC.appGetVersion, IPC.appGetStagedUpdate, IPC.appRestartToUpdate]))
+    // The manual-check handler is registered once the module is in hand, still synchronously
+    // inside initUpdater, so it exists before the renderer can send anything.
+    expect(registered()).toEqual(expect.arrayContaining(EAGER))
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('describeCheckFailure', () => {
   it('names a 404 on a latest*.yml as a missing feed file', () => {
     expect(describeCheckFailure('HttpError: 404 Not Found ... latest.yml')).toMatch(/feed is missing/)
@@ -342,5 +404,72 @@ describe('describeCheckFailure', () => {
       'update check failed: net::ERR_INTERNET_DISCONNECTED'
     )
     expect(describeCheckFailure('HttpError: 500 latest.yml')).toMatch(/^update check failed/)
+  })
+})
+
+describe('Settings → "Download and install updates automatically" off (issue #898)', () => {
+  it('Windows / AppImage with the setting off: nothing is installed on quit either', () => {
+    setPlatform('win32')
+    packageWith(undefined)
+    initUpdater({ autoInstallUpdates: false })
+    expect(autoUpdater.autoDownload).toBe(false)
+    expect(autoUpdater.autoInstallOnAppQuit).toBe(false)
+  })
+
+  it('macOS release with the setting off: checks, but does not download', () => {
+    setPlatform('darwin')
+    packageWith(undefined)
+    initUpdater({ autoInstallUpdates: false })
+    expect(autoUpdater.autoDownload).toBe(false)
+    // Stays on: on macOS it is the Squirrel.Mac hand-off of a FINISHED download (updater.ts
+    // applyPolicy), and with the setting off none is started.
+    expect(autoUpdater.autoInstallOnAppQuit).toBe(true)
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1) // it still looks
+    updaterEvents['update-available']?.({ version: '9.9.9' })
+    expect(sent.at(-1)).toEqual({
+      channel: IPC.appUpdateAvailable,
+      payload: { version: '9.9.9', notes: '', manual: true } // the Download card
+    })
+  })
+
+  it('switching it off at runtime stops the download of the next update', () => {
+    setPlatform('darwin')
+    packageWith(undefined)
+    const u = initUpdater({ autoInstallUpdates: true })
+    u.setAutoInstallUpdates(false)
+    expect(autoUpdater.autoDownload).toBe(false)
+    updaterEvents['update-available']?.({ version: '9.9.9' })
+    expect(sent.at(-1)?.payload).toEqual({ version: '9.9.9', notes: '', manual: true })
+  })
+
+  it('switching it back on resumes self-install and checks again, so a found update downloads', () => {
+    setPlatform('darwin')
+    packageWith(undefined)
+    const u = initUpdater({ autoInstallUpdates: false })
+    autoUpdater.checkForUpdates.mockClear()
+    u.setAutoInstallUpdates(true)
+    expect(autoUpdater.autoDownload).toBe(true)
+    expect(autoUpdater.autoInstallOnAppQuit).toBe(true)
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1)
+    u.setAutoInstallUpdates(true) // no change → no extra check
+    expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1)
+  })
+
+  it('cannot make a Linux .deb self-install', () => {
+    setPlatform('linux')
+    packageWith(undefined)
+    const u = initUpdater({ autoInstallUpdates: false })
+    u.setAutoInstallUpdates(true)
+    expect(autoUpdater.autoDownload).toBe(false)
+    expect(autoUpdater.autoInstallOnAppQuit).toBe(false)
+  })
+
+  it('does nothing on a build without a channel', () => {
+    setPlatform('win32')
+    packageWith('disabled')
+    const u = initUpdater({ autoInstallUpdates: true })
+    u.setAutoInstallUpdates(false)
+    u.setAutoInstallUpdates(true)
+    expect(autoUpdater.checkForUpdates).not.toHaveBeenCalled()
   })
 })
