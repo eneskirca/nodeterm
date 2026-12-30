@@ -6,6 +6,7 @@ import { withCodexNoDaemon } from '@shared/agents/codex-daemon'
 import { codexApprovalCaps } from '../state/codexCli'
 import { TEXT_NOT_SUBMITTED, WRITE_KEYS_NOT_DELIVERED, WRITE_TEXT_NOT_DELIVERED } from '@shared/text-delivery'
 import { describeControlKeys, parseControlKeys, writeKeyRefusal } from '@shared/control-keys'
+import { claudeTrustGateMessage, claudeTrustGatePlace, claudeTrustGateRefusal } from '../lib/claudeTrustGate'
 import { VisibleMiniMap } from './VisibleMiniMap'
 import { FocusMinimap } from './FocusMinimap'
 import { useFocusModeBody } from './useFocusModeBody'
@@ -13442,14 +13443,37 @@ export function Canvas() {
         openAgentId &&
         capabilityAgentId(openAgentId as AgentId) === 'claude'
       ) {
-        const trustCwd =
-          args.cwd ||
-          (args.group ? worktreeControlRef.current.cwdForNewNodeIn(args.group) : undefined) ||
-          openProjectPre.cwd
+        // The folder and account the open will REALLY use, by the path it will take
+        // (lib/claudeTrustGate): the caller's own folder on the live and cold paths, the target's
+        // root for `--project`. Asking about the project root for all three trusted a folder the
+        // node does not start in.
         const srcStored = nodesRef.current.find((n) => n.id === sourceNodeId)
+        const trustStore = useProjects.getState()
+        const trustPlace = claudeTrustGatePlace({
+          args,
+          viaProjectFlag:
+            args.project !== undefined &&
+            resolveProjectTarget({
+              targetId: args.project,
+              sourceNodeId,
+              liveNodes: nodesRef.current,
+              projects: trustStore.projects,
+              activeProjectId: trustStore.activeProjectId,
+              sshVerbWord: 'opening'
+            }).kind === 'target',
+          project: openProjectPre,
+          sourceNodeId,
+          liveSource: srcStored
+            ? {
+                cwd: srcStored.data.cwd as string | undefined,
+                accountId: srcStored.data.accountId as string | undefined
+              }
+            : undefined,
+          liveGroupCwd: (groupId) => worktreeControlRef.current.cwdForNewNodeIn(groupId)
+        })
+        const trustCwd = trustPlace.cwd
         const trustAccount = resolveNewNodeAccount(
-          (srcStored?.data.accountId as string | undefined) ??
-            (openProjectPre.nodes.find((n) => n.id === sourceNodeId)?.accountId as string | undefined),
+          trustPlace.accountSeed,
           openProjectPre,
           useSettings.getState().settings.claudeAccounts
         )
@@ -13473,11 +13497,7 @@ export function Canvas() {
           const answer = await new Promise<'yes' | 'no' | 'expired'>((resolve) => {
             // No `waiveVerb`: trusting a folder is never waivable, so no radios and nothing to reset.
             setConfirm({
-              message:
-                `Agent "${trustRequester}" wants to open a Claude Code node in:\n\n${trust.folder}\n\n` +
-                'Claude Code does not trust this folder yet, so the node would stop at its trust ' +
-                'question before doing anything. Trust the folder now? This makes one change:\n\n' +
-                trust.diff,
+              message: claudeTrustGateMessage({ requester: trustRequester, folder: trust.folder, diff: trust.diff }),
               confirmLabel: 'Trust folder',
               requestedBy: trustRequester,
               expiresAt: confirmExpiresAt(Date.now()),
@@ -13490,26 +13510,15 @@ export function Canvas() {
             })
           })
           if (answer === 'expired') {
-            reply({ ok: false, error: `${verb}: expired before the user answered whether Claude Code may trust ${trust.folder}` })
+            reply({ ok: false, error: claudeTrustGateRefusal(verb, trust.folder, 'expired') })
             return
           }
           if (answer === 'no') {
-            reply({
-              ok: false,
-              error:
-                `${verb}: refused — Claude Code does not trust ${trust.folder} and the user declined to ` +
-                'trust it, so a Claude node there would stop at its trust question. Do not retry; ' +
-                'ask the user, or open the node in a folder Claude trusts.'
-            })
+            reply({ ok: false, error: claudeTrustGateRefusal(verb, trust.folder, 'declined') })
             return
           }
           if (!(await api.claudeAccounts.trustGrant(trustCwd, trustAccount).catch(() => false))) {
-            reply({
-              ok: false,
-              error:
-                `${verb}: could not record the trust for ${trust.folder} in Claude Code's config ` +
-                '(it may be open in another program right now). Nothing was opened; try again.'
-            })
+            reply({ ok: false, error: claudeTrustGateRefusal(verb, trust.folder, 'not-recorded') })
             return
           }
         }

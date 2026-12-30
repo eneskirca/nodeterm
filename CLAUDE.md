@@ -6807,7 +6807,10 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   `$CLAUDE_CONFIG_DIR/.claude.json` (else `~/.claude.json`); a key is the absolute path with `\`
   turned into `/` on Windows and the drive letter's case kept. Two halves:
   - **Before the open.** `open-claude` / `open-agent` with a Claude-based agent in a LOCAL project
-    run that rule first (one pre-gate beside `issuePre`, so every open path is covered); when Claude
+    run that rule first (one pre-gate beside `issuePre`, so every open path is covered), about the
+    folder and account THAT path will use (`claudeTrustGatePlace`, lib/claudeTrustGate: the
+    caller's own folder on the live and cold paths, the target's root for `--project`; three
+    rules, and asking about the project root for all of them trusted the wrong folder); when Claude
     would ask, the USER is asked in a canvas confirm that shows the exact entry, a yes writes it
     through `updateSettingsFile` (lock, link and mode kept, a file changed meanwhile is not
     overwritten) and a no refuses the open with the folder named. That write IS the user's
