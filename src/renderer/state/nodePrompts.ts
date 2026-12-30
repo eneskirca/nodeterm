@@ -26,7 +26,9 @@ import {
   appendPrompt,
   fitStoreBudget,
   isNodePrompt,
+  isPromptNodeId,
   NODE_PROMPT_STORE_MAX_BYTES,
+  promptsOf,
   prunePromptNodes,
   rememberPrompt,
   removePrompt,
@@ -59,7 +61,9 @@ function parse(raw: string | null): PromptsById {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
     const out: Record<string, readonly NodePrompt[]> = {}
     for (const [nodeId, list] of Object.entries(parsed)) {
-      if (!Array.isArray(list)) continue
+      // A key that names a member of `Object.prototype` is never a node of ours, and assigning
+      // `out['__proto__']` would replace `out`'s prototype instead of adding an entry.
+      if (!isPromptNodeId(nodeId) || !Array.isArray(list)) continue
       const kept = list.filter(isNodePrompt)
       if (kept.length > 0) out[nodeId] = kept
     }
@@ -131,10 +135,12 @@ export const useNodePrompts = create<NodePromptsStore>((set, get) => {
     expanded: {},
 
     record: (nodeId, submitted, now = Date.now()) => {
+      // The node id is the hook event's, i.e. `project.json`'s: see `isPromptNodeId`.
+      if (!isPromptNodeId(nodeId)) return
       const remembered = rememberPrompt(submitted)
       if (!remembered) return
       const byId = current()
-      const list = byId[nodeId] ?? []
+      const list = promptsOf(byId, nodeId) ?? []
       const next = appendPrompt(list, { id: newPromptId(now), at: now, ...remembered })
       if (next !== list) commit(withList(byId, nodeId, next))
       else if (byId !== get().byId) set({ byId })
@@ -142,7 +148,7 @@ export const useNodePrompts = create<NodePromptsStore>((set, get) => {
 
     remove: (nodeId, promptId) => {
       const byId = current()
-      const list = byId[nodeId]
+      const list = promptsOf(byId, nodeId)
       if (!list) return
       const next = removePrompt(list, promptId)
       if (next !== list) commit(withList(byId, nodeId, next))
@@ -150,7 +156,7 @@ export const useNodePrompts = create<NodePromptsStore>((set, get) => {
 
     drop: (nodeId) => {
       const byId = current()
-      if (!byId[nodeId]) return
+      if (!promptsOf(byId, nodeId)) return
       commit(withList(byId, nodeId, []))
     },
 
@@ -164,7 +170,8 @@ export const useNodePrompts = create<NodePromptsStore>((set, get) => {
 
     setExpanded: (nodeId, expanded) => {
       const { expanded: cur } = get()
-      if (!!cur[nodeId] === expanded) return
+      if (!isPromptNodeId(nodeId)) return
+      if ((Object.hasOwn(cur, nodeId) && cur[nodeId] === true) === expanded) return
       if (expanded) return set({ expanded: { ...cur, [nodeId]: true } })
       const { [nodeId]: _gone, ...rest } = cur
       set({ expanded: rest })
@@ -188,5 +195,12 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
  * carry the text — records nothing.
  */
 export function recordSubmittedPrompt(event: { nodeId: string; newTurn?: boolean; task?: string }): void {
-  if (event.newTurn && event.task) useNodePrompts.getState().record(event.nodeId, event.task)
+  if (!event.newTurn || !event.task) return
+  // The listener calls this BEFORE the status reducer, for every hook event: whatever goes wrong in
+  // here (storage, a malformed saved map) must never cost the node the event's status update.
+  try {
+    useNodePrompts.getState().record(event.nodeId, event.task)
+  } catch (err) {
+    console.warn('[prompts] could not record a prompt:', err)
+  }
 }

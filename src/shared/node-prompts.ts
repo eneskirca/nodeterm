@@ -141,6 +141,27 @@ export function isNodePrompt(v: unknown): v is NodePrompt {
 /** Every node's prompts, keyed by node id — the shape the renderer store persists. */
 export type PromptsById = Readonly<Record<string, readonly NodePrompt[]>>
 
+/**
+ * Whether `nodeId` may key the map. Node ids come from `.nodeterm/project.json`, which is
+ * hand-editable and git-shared, and the id charset admits every name `Object.prototype` owns
+ * (`__proto__`, `constructor`, `toString`, …). No id the app mints is one of those, so refusing them
+ * costs a real node nothing.
+ */
+export function isPromptNodeId(nodeId: string): boolean {
+  return nodeId !== '' && !Object.hasOwn(Object.prototype, nodeId)
+}
+
+/**
+ * One node's list, read as an OWN entry only. A bare `byId[nodeId]` answers a member of
+ * `Object.prototype` for an id that names one (`byId.constructor` is a function with a `length`),
+ * and a caller that then treats it as a list throws in the canvas's hook listener or in a render.
+ */
+export function promptsOf(byId: PromptsById, nodeId: string): readonly NodePrompt[] | undefined {
+  if (!isPromptNodeId(nodeId) || !Object.hasOwn(byId, nodeId)) return undefined
+  const list = byId[nodeId]
+  return Array.isArray(list) ? list : undefined
+}
+
 /** What the whole map costs in localStorage: UTF-16, two bytes per code unit. */
 export function storeBytes(byId: PromptsById): number {
   return JSON.stringify(byId).length * 2

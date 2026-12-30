@@ -284,4 +284,53 @@ describe('recordSubmittedPrompt — real hook payloads through the real normaliz
     recordSubmittedPrompt({ nodeId: 'n1', newTurn: true })
     expect(useNodePrompts.getState().byId.n1).toBeUndefined()
   })
+
+  it('never throws into the listener: the status reducer runs right after it, for every hook event', async () => {
+    const { recordSubmittedPrompt, useNodePrompts } = await freshModule()
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    useNodePrompts.setState({
+      record: () => {
+        throw new Error('storage is broken')
+      }
+    })
+    expect(() => recordSubmittedPrompt({ nodeId: 'n1', newTurn: true, task: 'ship it' })).not.toThrow()
+  })
+})
+
+// A node id is `project.json`'s, which is hand-editable and git-shared, and the id charset admits
+// every name Object.prototype owns. A bare `byId[id]` answers the PROTOTYPE's member for those:
+// `byId.constructor` is a function, and spreading it as a list throws inside the hook listener.
+describe('a node id that names a member of Object.prototype', () => {
+  const IDS = ['__proto__', 'constructor', 'toString', 'hasOwnProperty', 'valueOf']
+  beforeEach(() => localStorage.clear())
+  afterEach(() => vi.restoreAllMocks())
+
+  it('is never recorded, removed, dropped or expanded, and nothing is written', async () => {
+    const store = await freshStore()
+    store.getState().record('n1', 'a real prompt')
+    const before = store.getState().byId
+    const setItem = vi.spyOn(Storage.prototype, 'setItem')
+    for (const id of IDS) {
+      expect(() => store.getState().record(id, 'proceed'), id).not.toThrow()
+      expect(() => store.getState().remove(id, 'x'), id).not.toThrow()
+      expect(() => store.getState().drop(id), id).not.toThrow()
+      expect(() => store.getState().setExpanded(id, true), id).not.toThrow()
+    }
+    expect(store.getState().byId).toBe(before)
+    expect(store.getState().expanded).toEqual({})
+    expect(setItem).not.toHaveBeenCalled()
+    expect(Object.getPrototypeOf(store.getState().byId)).toBe(Object.prototype)
+  })
+
+  it('a saved map that carries such keys loads without them, on a plain object', async () => {
+    localStorage.setItem(
+      KEY,
+      '{"__proto__":[{"id":"a","text":"evil","at":1}],"constructor":[{"id":"b","text":"evil","at":2}],"n1":[{"id":"c","text":"kept","at":3}]}'
+    )
+    const store = await freshStore()
+    const byId = store.getState().byId
+    expect(Object.keys(byId)).toEqual(['n1'])
+    expect(Object.getPrototypeOf(byId)).toBe(Object.prototype)
+    expect(texts(store, 'n1')).toEqual(['kept'])
+  })
 })
