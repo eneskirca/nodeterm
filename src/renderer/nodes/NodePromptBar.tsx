@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
-import type { NodePrompt } from '@shared/node-prompts'
+import { promptsOf, type NodePrompt } from '@shared/node-prompts'
+import { chatPaneRefusal } from '../lib/chatPaneGate'
 import { resendPrompt } from '../lib/resendPrompt'
 import { useAgentStatus } from '../state/agentStatus'
 import { useNodePrompts } from '../state/nodePrompts'
+import { useSettings } from '../state/settings'
 
 const NO_PROMPTS: readonly NodePrompt[] = []
 const SENT_FLASH_MS = 1500
@@ -24,17 +26,25 @@ const toastError = (message: string): void => {
  *
  * Each row is one line (the full text is its tooltip). Clicking it sends that prompt to the session
  * again (`resendPrompt` refuses, with a toast saying why, whenever the keystrokes would not reach the
- * agent's input). The × beside it is always shown — a control that only appears on hover does not
+ * agent's input — the chat composer's own gates, not a copy of them). The × beside it is always shown — a control that only appears on hover does not
  * exist on a touch screen — and removing is the point: drop "proceed" and "yes". Nothing is hidden
  * for the person: `rememberPrompt` only keeps out what a CLI or nodeterm injected, never what they
  * wrote.
  *
  * Renders nothing until the node has a prompt, so a plain terminal and a session that predates the
  * feature carry no empty strip.
+ *
+ * LOCAL SESSIONS ONLY, and the caller decides (`relayStatusGates(...).promptBar`): the store is this
+ * machine's and the resend goes to this machine's core. A team tab shows its HOST's nodes, whose ids
+ * are the same as this machine's when both opened the same git-shared project, so a bar there would
+ * list this machine's prompts under the host's node and type a click into the local session.
+ *
+ * `agentId` is the agent the node was created with (the resend's kernel check needs a name to look
+ * for); without it the hook-reported agent is used.
  */
-export function NodePromptBar({ nodeId }: { nodeId: string }): React.JSX.Element | null {
-  const prompts = useNodePrompts((s) => s.byId[nodeId]) ?? NO_PROMPTS
-  const expanded = useNodePrompts((s) => s.expanded[nodeId] === true)
+export function NodePromptBar({ nodeId, agentId }: { nodeId: string; agentId?: string }): React.JSX.Element | null {
+  const prompts = useNodePrompts((s) => promptsOf(s.byId, nodeId)) ?? NO_PROMPTS
+  const expanded = useNodePrompts((s) => Object.hasOwn(s.expanded, nodeId) && s.expanded[nodeId] === true)
   const remove = useNodePrompts((s) => s.remove)
   const setExpanded = useNodePrompts((s) => s.setExpanded)
   const stack = useRef<HTMLOListElement>(null)
@@ -50,11 +60,24 @@ export function NodePromptBar({ nodeId }: { nodeId: string }): React.JSX.Element
     sending.current = true
     try {
       const { pty } = window.nodeTerminal
-      const outcome = await resendPrompt(nodeId, prompt, {
-        agentState: (id) => useAgentStatus.getState().byId[id]?.state,
-        paneCommand: (id) => pty.paneCommand(id),
-        sendText: (id, text) => pty.sendText(id, text)
-      })
+      const outcome = await resendPrompt(
+        nodeId,
+        prompt,
+        {
+          // Read at SEND time: a permission request that landed since the last render must refuse.
+          status: (id) => {
+            const { byId } = useAgentStatus.getState()
+            return Object.hasOwn(byId, id) ? byId[id] : undefined
+          },
+          paneRefusal: (id, agent) =>
+            chatPaneRefusal(agent, id, {
+              paneOwner: (n) => pty.paneOwner(n),
+              customAgents: useSettings.getState().settings.customAgents
+            }),
+          sendPrompt: (id, text, agent) => pty.sendChatPrompt(id, text, agent)
+        },
+        agentId
+      )
       if (!outcome.ok) return toastError(outcome.reason)
       setSentId(prompt.id)
       clearTimeout(flashTimer.current)

@@ -19,8 +19,14 @@ import { NodePromptBar } from './NodePromptBar'
 
 let host: HTMLElement
 let root: Root
-const sendText = vi.fn(async (_id: string, _text: string): Promise<boolean | 'pasted-not-submitted'> => true)
-const paneCommand = vi.fn(async (_id: string): Promise<string | null> => 'node')
+// The bar sends through core's chat-prompt path and asks the kernel who owns the pane first, the
+// same two calls the chat composer makes. `owner` is what a live claude pane answers on this host.
+const claudePane = { panePid: 10, tty: '/dev/pts/3', command: 'node', argv: ['node /usr/local/bin/claude --resume x'] }
+const sendChatPrompt = vi.fn(
+  async (_id: string, _text: string, _agent: string): Promise<boolean | 'pasted-not-submitted' | { blocked: 'screen'; dialog: string | null }> => true
+)
+const paneOwner = vi.fn(async (_id: string): Promise<typeof claudePane | null> => claudePane)
+const sendText = vi.fn(async (): Promise<boolean> => true)
 const toasts: string[] = []
 const onToast = (e: Event): void => {
   toasts.push((e as CustomEvent<{ message: string }>).detail.message)
@@ -30,8 +36,8 @@ const flush = (): Promise<void> => act(async () => {})
 const record = (nodeId: string, ...texts: string[]): void => {
   for (const t of texts) useNodePrompts.getState().record(nodeId, t)
 }
-const mount = (nodeId = 'n1'): void => {
-  act(() => root.render(<NodePromptBar nodeId={nodeId} />))
+const mount = (nodeId = 'n1', agentId: string | undefined = 'claude'): void => {
+  act(() => root.render(<NodePromptBar nodeId={nodeId} agentId={agentId} />))
 }
 const click = (el: Element | null | undefined): void => {
   if (!el) throw new Error('element not found')
@@ -43,11 +49,13 @@ const rows = (): string[] =>
   [...host.querySelectorAll('.prompt-bar__send')].map((n) => n.textContent ?? '')
 
 beforeEach(() => {
-  sendText.mockClear().mockResolvedValue(true)
-  paneCommand.mockReset().mockResolvedValue('node')
+  sendChatPrompt.mockReset().mockResolvedValue(true)
+  paneOwner.mockReset().mockResolvedValue(claudePane)
+  sendText.mockClear()
   toasts.length = 0
   window.addEventListener('nodeterm:toast', onToast)
-  ;(window as unknown as { nodeTerminal: unknown }).nodeTerminal = { pty: { sendText, paneCommand } }
+  // `sendText` is here only to prove the bar never takes the ungated path.
+  ;(window as unknown as { nodeTerminal: unknown }).nodeTerminal = { pty: { sendChatPrompt, paneOwner, sendText } }
   useAgentStatus.setState({ byId: {} })
   localStorage.clear()
   // jsdom has no layout; the stack scrolls itself to the newest prompt on change.
@@ -165,7 +173,8 @@ describe('NodePromptBar', () => {
       click(host.querySelector('.prompt-bar__toggle'))
       click(host.querySelectorAll('.prompt-bar__send')[1])
       await flush()
-      expect(sendText).toHaveBeenCalledWith('n1', 'proceed')
+      expect(sendChatPrompt).toHaveBeenCalledWith('n1', 'proceed', 'claude')
+      expect(sendText).not.toHaveBeenCalled()
       expect(host.querySelector('.prompt-bar__sent')?.textContent).toBe('Sent')
       expect(toasts).toEqual([])
     })
@@ -176,7 +185,7 @@ describe('NodePromptBar', () => {
       expect(rows()).toEqual(['fix the login bug and add a test'])
       click(host.querySelector('.prompt-bar__send'))
       await flush()
-      expect(sendText).toHaveBeenCalledWith('n1', 'fix the login bug\nand add a test')
+      expect(sendChatPrompt).toHaveBeenCalledWith('n1', 'fix the login bug\nand add a test', 'claude')
     })
 
     it('does not remove the prompt', async () => {
@@ -187,25 +196,61 @@ describe('NodePromptBar', () => {
       expect(rows()).toEqual(['proceed'])
     })
 
-    it('types nothing and says why when a shell owns the pane', async () => {
-      paneCommand.mockResolvedValue('zsh')
+    // A quit agent leaves a shell — or whatever the person started next (an editor, a REPL, an ssh
+    // session). Only the agent's own process is a place to type a prompt.
+    it.each([
+      ['a shell', { ...claudePane, command: 'zsh', argv: ['-zsh'] }],
+      ['another program', { ...claudePane, command: 'ssh', argv: ['ssh prod-db'] }],
+      ['a different agent', { ...claudePane, command: 'node', argv: ['node /usr/local/bin/codex'] }]
+    ])('types nothing and says why when %s owns the pane', async (_what, owner) => {
+      paneOwner.mockResolvedValue(owner)
       record('n1', 'proceed')
       mount()
       click(host.querySelector('.prompt-bar__send'))
       await flush()
-      expect(sendText).not.toHaveBeenCalled()
-      expect(toasts[0]).toMatch(/shell/)
+      expect(sendChatPrompt).not.toHaveBeenCalled()
+      expect(toasts[0]).toMatch(/not running/)
       expect(host.querySelector('.prompt-bar__sent')).toBeNull()
     })
 
-    it('types nothing and says why while a permission prompt is up', async () => {
-      useAgentStatus.setState({ byId: { n1: { state: 'blocked', unread: false } } as never })
+    it('types nothing when the pane cannot be read', async () => {
+      paneOwner.mockResolvedValue(null)
       record('n1', 'proceed')
       mount()
       click(host.querySelector('.prompt-bar__send'))
       await flush()
-      expect(sendText).not.toHaveBeenCalled()
-      expect(toasts[0]).toMatch(/permission/)
+      expect(sendChatPrompt).not.toHaveBeenCalled()
+      expect(toasts[0]).toMatch(/Could not confirm/)
+    })
+
+    it.each(['blocked', 'waiting'] as const)('types nothing and says why while the agent is %s', async (state) => {
+      useAgentStatus.setState({ byId: { n1: { state, unread: false } } as never })
+      record('n1', 'proceed')
+      mount()
+      click(host.querySelector('.prompt-bar__send'))
+      await flush()
+      expect(paneOwner).not.toHaveBeenCalled()
+      expect(sendChatPrompt).not.toHaveBeenCalled()
+      expect(toasts[0]).toMatch(/waiting for an answer/)
+    })
+
+    it('says so when core finds a dialog on the screen that no hook reported', async () => {
+      sendChatPrompt.mockResolvedValue({ blocked: 'screen', dialog: 'Do you trust the files in this folder?' })
+      record('n1', 'proceed')
+      mount()
+      click(host.querySelector('.prompt-bar__send'))
+      await flush()
+      expect(host.querySelector('.prompt-bar__sent')).toBeNull()
+      expect(toasts[0]).toMatch(/dialog/)
+    })
+
+    it('uses the agent the hooks reported when the node carries none', async () => {
+      useAgentStatus.setState({ byId: { n1: { state: 'done', agentId: 'claude', unread: false } } as never })
+      record('n1', 'proceed')
+      mount('n1', '')
+      click(host.querySelector('.prompt-bar__send'))
+      await flush()
+      expect(sendChatPrompt).toHaveBeenCalledWith('n1', 'proceed', 'claude')
     })
 
     it('refuses a prompt too long to have been kept, with a reason', async () => {
@@ -213,12 +258,12 @@ describe('NodePromptBar', () => {
       mount()
       click(host.querySelector('.prompt-bar__send'))
       await flush()
-      expect(sendText).not.toHaveBeenCalled()
+      expect(sendChatPrompt).not.toHaveBeenCalled()
       expect(toasts[0]).toMatch(/too long/)
     })
 
     it('does not say Sent when the text may be pasted but unconfirmed', async () => {
-      sendText.mockResolvedValue('pasted-not-submitted')
+      sendChatPrompt.mockResolvedValue('pasted-not-submitted')
       record('n1', 'proceed')
       mount()
       click(host.querySelector('.prompt-bar__send'))
@@ -229,12 +274,25 @@ describe('NodePromptBar', () => {
     })
 
     it('reports a failure to reach the node instead of throwing', async () => {
-      paneCommand.mockRejectedValue(new Error('ipc down'))
+      sendChatPrompt.mockRejectedValue(new Error('ipc down'))
       record('n1', 'proceed')
       mount()
       click(host.querySelector('.prompt-bar__send'))
       await flush()
       expect(toasts[0]).toMatch(/Could not send/)
+    })
+  })
+
+  // Node ids come from project.json, which is hand-editable and git-shared, and the id charset
+  // admits these names. A bare `byId[id]` answers a member of Object.prototype for each of them.
+  describe('a node id that names a member of Object.prototype', () => {
+    it.each(['constructor', '__proto__', 'toString', 'hasOwnProperty'])('%s renders nothing and records nothing', (id) => {
+      expect(() => mount(id)).not.toThrow()
+      expect(host.querySelector('.prompt-bar')).toBeNull()
+      expect(() => act(() => record(id, 'proceed'))).not.toThrow()
+      expect(host.querySelector('.prompt-bar')).toBeNull()
+      expect(Object.keys(useNodePrompts.getState().byId)).toEqual([])
+      expect(localStorage.getItem('nodeterm.nodePrompts')).toBeNull()
     })
   })
 })

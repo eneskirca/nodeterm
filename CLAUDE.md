@@ -5127,10 +5127,26 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   - **Display copy ≠ resend copy.** `text` is one clipped line; `full` is the original (≤ 2000 chars,
     kept only when it differs). A longer prompt is `partial` and is **never resent** — a truncated
     prompt is a different request. Do not resend `text`.
-  - **Resend refuses where the keystrokes would not reach the agent's input** (`resendPrompt`): a
-    `blocked` node (typed text would ANSWER the permission prompt), a shell-owned pane (the prompt
-    would run as a shell command), or an unreadable pane (unknown is not safe). Each refusal is a
-    `nodeterm:toast`, never silent. There is no confirm: one click sends.
+  - **Resend asks the chat composer's own gates, never a copy of them** (`resendPrompt`): the
+    STATE (`chatSendRefusal` — `waiting` AND `blocked` both mean a dialog is up and text + Enter
+    ANSWERS it: `waiting` is Claude's question picker and Codex's permission prompt; `working` is
+    allowed only where `chatSendMode` says `queue` and `canQueue(text)`; a `held` request refuses),
+    then the KERNEL (`chatPaneRefusal`: the agent's own process must own the pane — a shell, an
+    editor or an ssh session a quit agent left behind is refused, and so is an unreadable pane), then
+    the SCREEN (`pty.sendChatPrompt`, which refuses before writing when a dialog that fired no hook
+    owns the keyboard). The first revision refused `blocked` only and asked "is it a shell?", so a
+    click answered a Codex approval. Each refusal is a `nodeterm:toast`, never silent. There is no
+    confirm: one click sends.
+  - **Local sessions only** (`relayStatusGates(source).promptBar`, both mounts, pinned in
+    `nodes/prompt-bar-gate.source.test.ts`). The store is this machine's and the resend goes to this
+    machine's core; a team tab's node ids equal this machine's whenever both opened the same
+    git-shared project, so a bar there would list local prompts under the host's node and type a
+    click into the local session of that id. The store is fed by the Canvas listener alone, never by
+    `relay-agent-status.ts`.
+  - **Node ids are input.** `project.json` is hand-editable and the id charset admits `__proto__`,
+    `constructor`, `toString`, …: read a node's list through `promptsOf` (own entries only) and
+    refuse such an id at every write (`isPromptNodeId`). A bare `byId[id]` answered a function and
+    threw in the hook listener and in the node's render.
   - **Compact by default.** One row — the LATEST prompt — plus a `+N` toggle; the open stack shows
     every prompt oldest first, capped at 5 rows (`max-height: 108px`) then scrolling to the newest.
     A stacked bar cost a tmux redraw per prompt (each row resized the terminal) and up to five rows

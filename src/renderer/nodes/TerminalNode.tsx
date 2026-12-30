@@ -6890,7 +6890,7 @@ export function TerminalNode({
         />
       )}
 
-      {!collapsed && <NodePromptBar nodeId={id} />}
+      {!collapsed && gates.promptBar && <NodePromptBar nodeId={id} agentId={agentId} />}
 
       {!collapsed && (
         <NodeLabels

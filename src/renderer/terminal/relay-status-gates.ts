@@ -16,6 +16,10 @@ import type { SessionSource } from '../session/session'
  *  - `chatView`: ⌘M opens the transcript view instead of the Markdown output view; the relay api
  *    refuses its reads (`stub.chat`), so a relay node keeps the Markdown output view, which captures
  *    the host's pane over the session api.
+ *  - `promptBar`: the node prompt bar lists THIS machine's prompt store (localStorage, keyed by node
+ *    id) and resends through `window.nodeTerminal.pty`, the local core. A host's node ids equal this
+ *    machine's whenever both opened the same git-shared project, so the bar would show this
+ *    machine's prompts under the host's node and type a click into the local session of that id.
  *
  * Only `'local'` runs them. That is the Electron app AND the Server Edition's own browser session,
  * whose core is the server it is served from (the same reading `offscreenCoreIsRemote` takes).
@@ -28,19 +32,22 @@ export interface RelayStatusGates {
   titleSync: boolean
   transcriptSearch: boolean
   chatView: boolean
+  promptBar: boolean
 }
 
 const ALL: RelayStatusGates = Object.freeze({
   approvalButtons: true,
   titleSync: true,
   transcriptSearch: true,
-  chatView: true
+  chatView: true,
+  promptBar: true
 })
 const NONE: RelayStatusGates = Object.freeze({
   approvalButtons: false,
   titleSync: false,
   transcriptSearch: false,
-  chatView: false
+  chatView: false,
+  promptBar: false
 })
 
 const GATES: Readonly<Record<SessionSource, RelayStatusGates>> = Object.freeze({
