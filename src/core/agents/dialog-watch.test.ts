@@ -1,9 +1,16 @@
 import { describe, expect, it } from 'vitest'
 import type { NormalizedAgentEvent } from '../../shared/agents/normalize'
 import type { ClaudeScreen } from '../../shared/agents/claude-screen'
-import { DIALOG_WATCH_AFTER_MS, DIALOG_WATCH_WINDOW_MS, DialogWatch, type DialogWatchSession } from './dialog-watch'
+import {
+  DIALOG_WATCH_AFTER_MS,
+  DIALOG_WATCH_MAX_READS,
+  DIALOG_WATCH_MAX_UNREADABLE,
+  DIALOG_WATCH_WINDOW_MS,
+  DialogWatch,
+  type DialogWatchSession
+} from './dialog-watch'
 
-function harness(opts: { sessions: DialogWatchSession[]; screen: ClaudeScreen; lastEventAt?: number }) {
+function harness(opts: { sessions: DialogWatchSession[]; screen: ClaudeScreen; lastEventAt?: number; sessionKnown?: boolean }) {
   let now = 1_000_000
   let screen = opts.screen
   let lastEventAt = opts.lastEventAt
@@ -14,6 +21,7 @@ function harness(opts: { sessions: DialogWatchSession[]; screen: ClaudeScreen; l
     now: () => now,
     sessions: () => opts.sessions,
     lastEventAt: () => lastEventAt,
+    sessionKnown: () => opts.sessionKnown === true,
     readScreen: async () => {
       reads++
       return screen
@@ -95,14 +103,19 @@ describe('DialogWatch', () => {
     expect(h.reports.at(-1)).toEqual(['n1', false])
   })
 
-  it('withdraws without an exit when the input box appears (trusted)', async () => {
+  it('ends its own NEEDS YOU as a started session when the input box appears and no hook came', async () => {
     const h = harness({ sessions: [claude(1_000_000)], screen: { kind: 'dialog', text: 'x' } })
     h.advance(DIALOG_WATCH_AFTER_MS + 1)
     await h.watch.sweep()
     h.setScreen({ kind: 'prompt' })
     await h.watch.sweep()
-    expect(h.emitted).toHaveLength(1)
+    // Not an exit, and not silence: with no hook arriving, nothing else would clear the `waiting`.
+    expect(h.emitted[1]).toEqual({ nodeId: 'n1', agentId: 'claude', kind: 'session', sessionPhase: 'start' })
+    expect(h.emitted).toHaveLength(2)
     expect(h.reports.at(-1)).toEqual(['n1', false])
+    const reads = h.reads()
+    await h.watch.sweep()
+    expect(h.reads()).toBe(reads) // and it is not read again
   })
 
   it('reads only agents with a measured screen reader, and only inside the window', async () => {
@@ -119,4 +132,114 @@ describe('DialogWatch', () => {
     await late.watch.sweep()
     expect(late.reads()).toBe(0)
   })
+
+  it('reads a session seen at its input box once, never again', async () => {
+    const h = harness({ sessions: [claude(1_000_000)], screen: { kind: 'prompt' } })
+    h.advance(DIALOG_WATCH_AFTER_MS + 1)
+    await h.watch.sweep()
+    await h.watch.sweep()
+    await h.watch.sweep()
+    expect(h.reads()).toBe(1)
+    expect(h.emitted).toEqual([])
+  })
+
+  it('leaves a session the mirror already knows alone (restored after a restart)', async () => {
+    const h = harness({ sessions: [claude(1_000_000)], screen: { kind: 'dialog', text: 'x' }, sessionKnown: true })
+    h.advance(DIALOG_WATCH_AFTER_MS + 1)
+    await h.watch.sweep()
+    expect(h.reads()).toBe(0)
+    expect(h.emitted).toEqual([])
+  })
+
+  it('gives up on a pane that stays unreadable', async () => {
+    const h = harness({ sessions: [claude(1_000_000)], screen: { kind: 'unknown' } })
+    h.advance(DIALOG_WATCH_AFTER_MS + 1)
+    for (let i = 0; i < DIALOG_WATCH_MAX_UNREADABLE + 3; i++) await h.watch.sweep()
+    expect(h.reads()).toBe(DIALOG_WATCH_MAX_UNREADABLE)
+  })
+
+  it('a node restarted in place (a new `since`) is watched afresh', async () => {
+    const sessions = [claude(1_000_000)]
+    const h = harness({ sessions, screen: { kind: 'prompt' } })
+    h.advance(DIALOG_WATCH_AFTER_MS + 1)
+    await h.watch.sweep()
+    expect(h.reads()).toBe(1)
+    sessions[0] = claude(1_000_000 + DIALOG_WATCH_AFTER_MS + 2)
+    h.setScreen({ kind: 'dialog', text: 'x' })
+    h.advance(DIALOG_WATCH_AFTER_MS + 2)
+    await h.watch.sweep()
+    expect(h.emitted).toHaveLength(1)
+  })
 })
+
+// More sessions waiting than one sweep reads: the bound must not decide WHO is never read.
+describe('DialogWatch: the bound is fair, and reads one pane at a time', () => {
+  const many = (n: number): DialogWatchSession[] =>
+    Array.from({ length: n }, (_, i) => ({ nodeId: `n${i}`, agentId: 'claude', since: 1_000_000 }))
+
+  function fleet(n: number, screenOf: (nodeId: string) => ClaudeScreen) {
+    let now = 1_000_000 + DIALOG_WATCH_AFTER_MS + 1
+    const order: string[] = []
+    const emitted: NormalizedAgentEvent[] = []
+    let inFlight = 0
+    let maxInFlight = 0
+    const release: (() => void)[] = []
+    let hold = false
+    const watch = new DialogWatch({
+      now: () => now,
+      sessions: () => many(n),
+      lastEventAt: () => undefined,
+      readScreen: async (id) => {
+        order.push(id)
+        inFlight++
+        maxInFlight = Math.max(maxInFlight, inFlight)
+        if (hold) await new Promise<void>((r) => release.push(r))
+        else await Promise.resolve()
+        inFlight--
+        return screenOf(id)
+      },
+      emit: (ev) => emitted.push(ev),
+      reportAtDialog: () => {}
+    })
+    return {
+      watch,
+      order,
+      emitted,
+      maxInFlight: () => maxInFlight,
+      tick: () => (now += 15_000),
+      holdReads: () => (hold = true),
+      releaseAll: () => {
+        hold = false
+        for (const r of release.splice(0)) r()
+      },
+      pending: () => release.length
+    }
+  }
+
+  it('a node behind a full sweep of waiting panes is read on the next sweep', async () => {
+    const last = `n${DIALOG_WATCH_MAX_READS}`
+    // The first twelve sit at a shell (a launch still queued): never settled, read again each time.
+    const f = fleet(DIALOG_WATCH_MAX_READS + 1, (id) => (id === last ? { kind: 'dialog', text: 'trust?' } : { kind: 'no-prompt' }))
+    await f.watch.sweep()
+    expect(f.order).toHaveLength(DIALOG_WATCH_MAX_READS)
+    expect(f.order).not.toContain(last)
+    f.tick()
+    await f.watch.sweep()
+    expect(f.emitted).toEqual([{ nodeId: last, agentId: 'claude', kind: 'state', state: 'waiting', atDialog: true }])
+  })
+
+  it('reads one pane at a time, and a sweep that is still reading is not started again', async () => {
+    const f = fleet(4, () => ({ kind: 'no-prompt' }))
+    f.holdReads()
+    const first = f.watch.sweep()
+    await Promise.resolve()
+    await f.watch.sweep() // returns at once: the first pass is still at its first read
+    expect(f.order).toHaveLength(1)
+    expect(f.pending()).toBe(1)
+    f.releaseAll()
+    await first
+    expect(f.order).toHaveLength(4)
+    expect(f.maxInFlight()).toBe(1)
+  })
+})
+

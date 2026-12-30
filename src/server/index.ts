@@ -571,6 +571,9 @@ export async function startServer(
     now: () => Date.now(),
     sessions: () => ptyManager.agentSessions(),
     lastEventAt: (id) => mirrorEntry(id)?.updatedAt,
+    // A session id reaches the mirror only from the CLI's own hooks (this run's, or an earlier
+    // run's through the restore or the identity seed): such a node is not at a first-run dialog.
+    sessionKnown: (id) => !!mirrorEntry(id)?.sessionId,
     readScreen: async (id, agentId) =>
       (await ptyManager.readChatScreen(id, capabilityAgentId(agentId as AgentId))).screen,
     emit: emitAgentEvent,

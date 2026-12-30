@@ -6827,6 +6827,14 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
     `reportAtDialog` raises the `at-dialog` notice to the opener. Nothing from the pane is quoted.
     A hook, an input box, or two reads with no input box (the dialog was refused; it is then
     published as the CLI's session end) withdraw it. `PtyManager.agentSessions()` is its input.
+    Its bounds are rules, each with a test: a session the mirror knows a session id for is not
+    watched (`sessionKnown`: after a restart every restored session is "started" again and may sit
+    at a dialog that did fire its hook); a session read at its input box is never read again; the
+    least recently read go first; reads run ONE AT A TIME (an SSH node's read is an ssh exec on
+    the project's one connection); and an input box seen after the report with no hook in between
+    is published as an unverified session start, or the NEEDS YOU it raised would never end.
+    The screen reader is Claude's wording: 2.1.358 lower-cased the footer and the watch saw
+    nothing until `isFooter` took both cases. Measure the trust question on each new Claude.
     Both shells wire it (desktop main beside `emitAgentStatus`; the Server Edition from
     `wireAgentStatus`'s returned `emit`, with the notice only when canvas control is on).
 - **`write --key`** (`@shared/control-keys`): `write --text` cannot answer an agent CLI's dialog (a
