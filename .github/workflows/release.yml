@@ -301,12 +301,21 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     needs: [release-mac, release-linux]
-    # A job-level block replaces the workflow's, so contents: write is restated. issues: read lets
-    # the release-notes generator look up the PRs labelled `no-release-notes` (labels live on the
-    # issues API); without it that lookup fails and the notes fall back to the plain commit list.
+    # A job-level block replaces the workflow's, so contents: write is restated. The release-notes
+    # generator looks up the PRs labelled `no-release-notes` through the ISSUES endpoint, because
+    # labels live there — so it needs issues: read AND pull-requests: read.
+    #
+    # pull-requests: read is NOT belt-and-braces. MEASURED in this job's own permissions on
+    # 2026-12-30 (run 52742927244): without it the issues listing silently omits pull requests and
+    # answers ZERO rows, exit 0, no error — so every labelled PR is published. That is how v0.5.5
+    # carried #1552 into its notes. The previous wording here said the lookup "fails" and falls back
+    # to the plain commit list; it does not fail, and believing it did is why this went unnoticed
+    # through two releases. scripts/release-notes.mjs now probes PR visibility and refuses rather
+    # than rendering notes that exclude nothing (`prVisibilityProblem`).
     permissions:
       contents: write
       issues: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v7
         with:

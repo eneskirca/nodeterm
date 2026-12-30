@@ -308,8 +308,50 @@ function generatedBody({ repo, tag, prev }) {
   return execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 })
 }
 
-/** The numbers of every PR (open or closed) carrying EXCLUDE_LABEL. Throws when the lookup fails. */
+/**
+ * Why the EXCLUDE_LABEL lookup's answer cannot be trusted, or null when it can.
+ *
+ * MEASURED 2026-12-30 in this repo's own publish job (run 52742927244). The lookup asks the ISSUES
+ * endpoint, because labels live there — and GitHub's issues listing silently OMITS pull requests
+ * when the token has no `pull-requests: read`. Under the publish job's permissions (contents,
+ * issues, metadata) the listing answered ZERO rows, exit 0, no error; with `pull-requests: read`
+ * added it answered all five labelled PRs. `excludedPrs` keeps only items carrying `.pull_request`,
+ * so an invisible-PR answer and "nothing carries the label" are the SAME empty list. That is how
+ * v0.5.5 published #1552 — labelled since 2026-12-28 — in its Internal changes section, printing
+ * the project-limit flip date, with no warning and no fallback in the log: nothing failed, the
+ * answer was just empty. The release.yml comment claiming the lookup "fails" without the permission
+ * was wrong, and a wrong failure model is why nobody looked.
+ *
+ * So the capability the exclusion rests on is probed directly instead of inferred: if this token
+ * cannot see a single pull request, the empty label list proves nothing and the caller must stop.
+ * A repo that has genuinely never had a PR fails loudly here and falls back to the plain commit
+ * list — the honest outcome, since it also has no PR-derived notes to exclude anything from.
+ *
+ * @param {number} visiblePrs how many PRs `repos/<repo>/pulls?state=all&per_page=1` answered
+ * @returns {string | null}
+ */
+export function prVisibilityProblem(visiblePrs) {
+  if (visiblePrs > 0) return null
+  return (
+    `this token cannot see pull requests, so the \`${EXCLUDE_LABEL}\` lookup would answer an empty ` +
+    "list whether or not any PR carries the label — grant `pull-requests: read` to the job " +
+    '(.github/workflows/release.yml, publish). Refusing to render notes that silently exclude nothing.'
+  )
+}
+
+/**
+ * The numbers of every PR (open or closed) carrying EXCLUDE_LABEL. Throws when the lookup fails —
+ * and, per `prVisibilityProblem`, when the token cannot see PRs at all, because that answer is an
+ * empty list rather than an error.
+ */
 function excludedPrs({ repo }) {
+  const probe = execFileSync(
+    'gh',
+    ['api', `repos/${repo}/pulls?state=all&per_page=1`, '--jq', 'length'],
+    { encoding: 'utf8', maxBuffer: 1024 * 1024 }
+  )
+  const problem = prVisibilityProblem(Number(String(probe).trim()) || 0)
+  if (problem) throw new Error(problem)
   const out = execFileSync(
     'gh',
     [
