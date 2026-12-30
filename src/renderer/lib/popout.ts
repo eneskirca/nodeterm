@@ -140,3 +140,27 @@ export function unreadCountHere(
   if (unread.size === 0) return 0
   return countUnreadInProjects(projects.filter((p) => ownsHere(p.id)), unread)
 }
+
+/**
+ * What a control verb is told when its `--project` target is shown in ANOTHER window.
+ *
+ * A project is written by the one window that shows it. The projects store refuses a write to any
+ * other (`OWNERSHIP_GUARDED`), silently, and a control path that goes on to answer would report
+ * sessions "queued" under ids that do not exist: an orchestrator then waits for stations that
+ * were never created. So the path asks first and says this instead.
+ */
+export function otherWindowTargetRefusal(verb: string, projectName: string): string {
+  return (
+    `${verb}: "${projectName}" is open in its own window, and only that window can change it. ` +
+    'Bring the project back to the main window, or run this from an agent inside it.'
+  )
+}
+
+/**
+ * What `open-project` is told inside a pop-out window. A pop-out shows one project and its saves
+ * write one project (`core/workspace-scope.ts`): a project registered there gets no tab and never
+ * reaches disk, while the caller is told it opened and is granted access to it.
+ */
+export const POPOUT_OPEN_PROJECT_REFUSAL =
+  'open-project: this project is open in its own window, which cannot open other projects. ' +
+  'Bring it back to the main window first, or run this from an agent in the main window.'

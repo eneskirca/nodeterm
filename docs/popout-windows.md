@@ -231,7 +231,18 @@ Main used to send everything to *the* window. Now:
   the drag never tears off (`isBrowserRuntime()`). Mobile: N/A (no tab strip).
 - **Not nestable.** Inside a pop-out the strip shows one tab, no `+`, and the palette omits New
   project / Clone / New Remote — a project minted there would be outside the window's scope and
-  would never persist.
+  would never persist. The `open-project` control verb is refused there for the same reason
+  (`POPOUT_OPEN_PROJECT_REFUSAL`): an agent would be told a project opened that has no tab and
+  never reaches disk.
+- **Not a `--project` target from another window.** A control request is answered by the window
+  that shows its SOURCE node. `open-agent` / `open-claude` / `open-terminal` / `run --node` with
+  `--project <a popped-out project>` from an agent in the main window are refused with a sentence
+  that says so (`otherWindowTargetRefusal`). They used to answer "queued" with the ids of sessions
+  that did not exist, because the store refuses the write silently. An agent inside a pop-out
+  sees one project, so its own `--project` to anything else is refused as an unknown project.
+  Forwarding such a request to the window that owns the target is a follow-up; `send` and the
+  other pane-level verbs are unaffected (they never go through a canvas). `board --project` reads
+  the main window's mirror, which every save of the pop-out refreshes.
 
 ## 5. Measured / verified
 

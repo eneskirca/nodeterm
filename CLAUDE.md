@@ -10188,6 +10188,11 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
   WRITE. Both are read at receipt in `saveFromRenderer`. Neither replaces the other: the main
   window HOLDS a popped-out project (it loaded it at boot), so only the scope keeps its stale
   mirror off the disk. A pop-out is recorded as holding its one project.
+  (10) **A control path must never answer `ok` after the store refused its write.** The ownership
+  guard refuses SILENTLY (`applyOwnNodeMutation` → `false`), so a `--project` open or a
+  `run --node --project` aimed at a popped-out project asks `ownsProjectHere` first and replies
+  `otherWindowTargetRefusal`; `open-project` inside a pop-out replies
+  `POPOUT_OPEN_PROJECT_REFUSAL` (`canvas/popout-boot.source.test.ts`).
   (9) **A pop-out's projects store holds ONE project.** Anything that reads the store as the whole
   workspace must not run there: the boot sweep of orphaned status entries is skipped in a pop-out
   (`canvas/popout-boot.source.test.ts`), because every other project's node would read as an

@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { alertsHere, isTabTearOff, nextActiveAfterDetach, popoutRefusal, unreadCountHere } from './popout'
+import {
+  POPOUT_OPEN_PROJECT_REFUSAL,
+  alertsHere,
+  isTabTearOff,
+  nextActiveAfterDetach,
+  otherWindowTargetRefusal,
+  popoutRefusal,
+  unreadCountHere
+} from './popout'
 
 const ctx = (over: Partial<Parameters<typeof popoutRefusal>[1]> = {}) => ({
   browser: false,
@@ -114,5 +122,19 @@ describe('unreadCountHere', () => {
   })
   it('nothing unread costs no project walk', () => {
     expect(unreadCountHere([{ id: 'a', nodes: [{ id: 'a1' }] }] as never, new Set(), () => true)).toBe(0)
+  })
+})
+
+describe('control verbs across windows', () => {
+  it('names the verb and the project, and says what to do instead', () => {
+    const text = otherWindowTargetRefusal('open-agent', 'api')
+    expect(text.startsWith('open-agent: "api" is open in its own window')).toBe(true)
+    expect(text).toContain('Bring the project back to the main window')
+    expect(text).toContain('run this from an agent inside it')
+  })
+
+  it('open-project inside a pop-out is refused in the verb\'s own name', () => {
+    expect(POPOUT_OPEN_PROJECT_REFUSAL.startsWith('open-project: ')).toBe(true)
+    expect(POPOUT_OPEN_PROJECT_REFUSAL).toContain('cannot open other projects')
   })
 })

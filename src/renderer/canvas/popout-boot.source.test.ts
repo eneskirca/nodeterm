@@ -54,3 +54,33 @@ describe('a pop-out window boots from one project, and knows it', () => {
     expect(code(src)).not.toContain('countUnreadInProjects(s.projects, unreadSet)')
   })
 })
+
+describe('a control verb never answers "done" for a project another window owns', () => {
+  // The projects store refuses a write to a project this window does not show, and it refuses
+  // silently (`OWNERSHIP_GUARDED`). Each of these paths used to go on and reply `ok` anyway.
+
+  it('`--project` opens ask before they queue anything', () => {
+    const body = between("if (tgResolved.kind === 'target') {", 'void writeDisk()')
+    const guard = body.indexOf('if (!ownsProjectHere(target.id)) {')
+    expect(guard).toBeGreaterThan(-1)
+    expect(body.slice(guard, guard + 160)).toContain('otherWindowTargetRefusal(verb, target.name)')
+    for (const write of ['tgStore.applyOwnNodeMutation(', 'setNodes(', 'logRunsStarted(']) {
+      expect(body.indexOf(write), write).toBeGreaterThan(guard)
+    }
+  })
+
+  it('`run --node --project` asks before the headless start', () => {
+    const body = between("if (runResolved.kind === 'target') {", '\n      }')
+    const guard = body.indexOf('if (!ownsProjectHere(runResolved.project.id)) {')
+    expect(guard).toBeGreaterThan(-1)
+    expect(body.indexOf('runQueuedNodeRef.current(')).toBeGreaterThan(guard)
+  })
+
+  it('`open-project` is refused inside a pop-out before it reads anything', () => {
+    const body = between("if (verb === 'open-project') {", 'registerProject(')
+    const guard = body.indexOf('if (isPopoutWindow()) {')
+    expect(guard).toBeGreaterThan(-1)
+    expect(body.slice(guard, guard + 120)).toContain('POPOUT_OPEN_PROJECT_REFUSAL')
+    expect(body.indexOf('const resolvedCwd')).toBeGreaterThan(guard)
+  })
+})

@@ -516,7 +516,14 @@ import {
 } from '../lib/explorerPinHint'
 import { addRelayTab, sameSshEndpoint, setKanbanPublishHook, setStoredCanvasPublishHook, useProjects } from '../state/projects'
 import { isPopoutWindow, ownsProjectHere, popoutProjectId, useWindows } from '../state/windows'
-import { alertsHere, nextActiveAfterDetach, popoutRefusal, unreadCountHere } from '../lib/popout'
+import {
+  POPOUT_OPEN_PROJECT_REFUSAL,
+  alertsHere,
+  nextActiveAfterDetach,
+  otherWindowTargetRefusal,
+  popoutRefusal,
+  unreadCountHere
+} from '../lib/popout'
 import { useAgentStatus } from '../state/agentStatus'
 import { applyAgentEvent } from '../state/applyAgentEvent'
 import { orphanStatusIds, unreadIdSet, unreadIdsSig } from '../lib/unreadBadge'
@@ -13836,6 +13843,13 @@ export function Canvas() {
       // recorded MAIN-side when this reply lands ok && verified (recordOpenProjectGrant) —
       // nothing in this block authorizes anything.
       if (verb === 'open-project') {
+        // A pop-out window shows one project and saves one project (docs/popout-windows.md): a
+        // project registered here would get no tab and never reach disk, and the caller would be
+        // told it opened.
+        if (isPopoutWindow()) {
+          reply({ ok: false, error: POPOUT_OPEN_PROJECT_REFUSAL })
+          return
+        }
         const resolvedCwd = args.cwd ?? ''
         if (!resolvedCwd) {
           reply({ ok: false, error: 'open-project requires --cwd' })
@@ -14149,6 +14163,13 @@ export function Canvas() {
         }
         if (tgResolved.kind === 'target') {
           const target = tgResolved.project
+          // A project shown in its own window is written by that window alone
+          // (docs/popout-windows.md). The store refuses the upsert below, silently, and this path
+          // would go on to answer "queued" with the ids of sessions that do not exist.
+          if (!ownsProjectHere(target.id)) {
+            reply({ ok: false, error: otherWindowTargetRefusal(verb, target.name) })
+            return
+          }
           const tgAgentId = (verb === 'open-agent' ? args.agent : 'claude') as AgentId
           const tgIsTerminal = verb === 'open-terminal'
           // `#N` was resolved against the TARGET project above (`issuePre`) — the node opens there,
@@ -14318,6 +14339,13 @@ export function Canvas() {
           return
         }
         if (runResolved.kind === 'target') {
+          // Same rule as the `--project` open above: the node's canvas is mounted in another
+          // window, and a headless start from here could not record that it ran, so the node would
+          // stay armed there and start a second time.
+          if (!ownsProjectHere(runResolved.project.id)) {
+            reply({ ok: false, error: otherWindowTargetRefusal('run', runResolved.project.name) })
+            return
+          }
           reply(await runQueuedNodeRef.current(runResolved.project, args.node ?? ''))
           return
         }
