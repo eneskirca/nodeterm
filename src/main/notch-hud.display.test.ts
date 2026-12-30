@@ -21,11 +21,11 @@ const mac = vi.hoisted(() => {
   }
   class FakeWindow {
     bounds: { x: number; y: number; width: number; height: number }
-    readonly pushes: Array<{ width: number; fused: boolean }> = []
+    readonly pushes: Array<{ width: number; fused: boolean; reduceMotion?: unknown }> = []
     private destroyed = false
     readonly webContents = {
       on: (): void => {},
-      send: (_channel: string, push: { width: number; fused: boolean }): void => {
+      send: (_channel: string, push: { width: number; fused: boolean; reduceMotion?: unknown }): void => {
         this.pushes.push(push)
       }
     }
@@ -80,7 +80,7 @@ vi.mock('../core/agent-status-mirror', () => ({
   onMirrorFlush: () => () => {}
 }))
 
-import { destroyNotchHud, initNotchHud } from './notch-hud'
+import { applyNotchHudSettings, destroyNotchHud, initNotchHud, type NotchHudTunables } from './notch-hud'
 
 const at = (x: number, y: number, width: number, height: number, bar: number, internal: boolean): FakeDisplay => ({
   bounds: { x, y, width, height },
@@ -103,12 +103,18 @@ function now(): { x: number; y: number; width: number; fused: boolean } {
   expect(push.width).toBe(w.bounds.width)
   return { x: w.bounds.x, y: w.bounds.y, width: w.bounds.width, fused: push.fused }
 }
+const tunables = (reduceMotion: NotchHudTunables['reduceMotion'] = 'system'): NotchHudTunables => ({
+  enabled: true,
+  notchWidth: 168,
+  align: 'center',
+  offsetY: 0,
+  hoverExpand: true,
+  percentMode: 'used',
+  reduceMotion
+})
 const start = (...displays: FakeDisplay[]): void => {
   mac.state.displays = displays
-  initNotchHud(
-    { getNodeTitle: () => undefined },
-    { enabled: true, notchWidth: 168, align: 'center', offsetY: 0, hoverExpand: true, percentMode: 'used' }
-  )
+  initNotchHud({ getNodeTitle: () => undefined }, tunables())
 }
 
 describe('Notch HUD — displays changing while the app runs (issue #1277)', () => {
@@ -150,5 +156,50 @@ describe('Notch HUD — displays changing while the app runs (issue #1277)', () 
     start(external(), builtIn(2560))
     change('display-removed', builtIn())
     expect(now()).toEqual({ x: 0, y: 0, width: 1512, fused: true })
+  })
+})
+
+/**
+ * The panel is its own window and cannot read the app's settings, so Settings → Appearance →
+ * Reduce Motion only reaches it inside the push it already receives. A push without the value
+ * leaves the panel on the OS preference alone, which is what the setting exists to override.
+ */
+describe('Notch HUD — the Reduce Motion setting reaches the panel', () => {
+  const realPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!
+  const lastPush = (): { reduceMotion?: unknown } => {
+    const w = mac.state.windows[0]
+    return w.pushes[w.pushes.length - 1]
+  }
+  beforeEach(() => {
+    vi.useFakeTimers()
+    mac.state.windows = []
+    mac.state.listeners.clear()
+    mac.state.displays = [builtIn()]
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true })
+  })
+  afterEach(() => {
+    destroyNotchHud()
+    Object.defineProperty(process, 'platform', realPlatform)
+    vi.useRealTimers()
+  })
+
+  it('sends the setting it started with', () => {
+    initNotchHud({ getNodeTitle: () => undefined }, tunables('on'))
+    change('display-metrics-changed', builtIn())
+    expect(lastPush().reduceMotion).toBe('on')
+  })
+
+  it('sends a changed setting to the running panel without a restart', () => {
+    initNotchHud({ getNodeTitle: () => undefined }, tunables('system'))
+    change('display-metrics-changed', builtIn())
+    expect(lastPush().reduceMotion).toBe('system')
+    const before = mac.state.windows[0].pushes.length
+
+    applyNotchHudSettings(tunables('off'))
+    vi.runOnlyPendingTimers()
+
+    expect(mac.state.windows).toHaveLength(1)
+    expect(mac.state.windows[0].pushes.length).toBeGreaterThan(before)
+    expect(lastPush().reduceMotion).toBe('off')
   })
 })

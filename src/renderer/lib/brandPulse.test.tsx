@@ -185,13 +185,12 @@ describe('the pulse classes exist in both stylesheets', () => {
     // A working node must read as awake, not dimmed — the frozen frame is opacity 1, not 0.55.
     // styles.css has several reduced-motion blocks, so pick the one that names the pulse class
     // rather than the first one in the file.
-    // The notch panel follows the OS preference; the app window follows its own setting.
-    for (const [css, cls, reduced] of [
-      [CANVAS_CSS, BRAND_PULSE_CLASS, "@scope (:root[data-nt-reduce-motion='on'])"],
-      [HUD_CSS, HUD_BRAND_PULSE_CLASS.split(' ').at(-1) as string, '@media (prefers-reduced-motion: reduce)']
+    for (const [css, cls] of [
+      [CANVAS_CSS, BRAND_PULSE_CLASS],
+      [HUD_CSS, HUD_BRAND_PULSE_CLASS.split(' ').at(-1) as string]
     ] as const) {
       const blocks = css
-        .split(reduced)
+        .split("@scope (:root[data-nt-reduce-motion='on'])")
         .slice(1)
         .map((rest) => rest.slice(0, rest.indexOf('}\n}') + 3))
       const block = blocks.find((b) => b.includes(`.${cls}`))
