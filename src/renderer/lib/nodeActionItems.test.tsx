@@ -4,6 +4,7 @@ import { DEFAULT_SETTINGS } from '@shared/types'
 import type { MenuItem } from '../components/ContextMenu'
 import { useAgentStatus } from '../state/agentStatus'
 import { useSettings } from '../state/settings'
+import { useSystemAccount } from '../state/systemAccount'
 import { useSystemCodexAccount } from '../state/systemCodexAccount'
 import type { CanvasNode } from '../state/workspace'
 import {
@@ -507,6 +508,29 @@ describe('switch account from a multi-selection', () => {
       children: MenuItem[]
     }
     expect(menu.children.map((c) => (c as { label: string }).label)).toEqual(['System account (each machine)', 'Work', 'Remote'])
+  })
+
+  it("an SSH-only selection names the system row after the HOST's login, never this machine's", () => {
+    setup()
+    useSettings.setState({
+      settings: { ...DEFAULT_SETTINGS, systemAccountLabel: 'Home', claudeAccounts: accts as never }
+    })
+    const ssh = { host: 'box', user: 'me' }
+    const nodes = ['c1', 'c2'].map((id) => term(id, { agentId: 'claude', ssh }))
+    const systemRow = (): string => {
+      const menu = sub(buildNodeActionItems(['c1', 'c2'], undefined, fakeCtx(nodes)), 'Switch 2 Claude sessions') as {
+        children: MenuItem[]
+      }
+      return (menu.children[0] as { label: string }).label
+    }
+    try {
+      useSystemAccount.setState({ email: 'local@example.com', remoteEmails: {} })
+      expect(systemRow()).toBe('System account (me@box)')
+      useSystemAccount.setState({ remoteEmails: { 'me@box': 'host@example.com' } })
+      expect(systemRow()).toBe('host@example.com')
+    } finally {
+      useSystemAccount.setState({ email: null, remoteEmails: {} })
+    }
   })
 
   it('a relay tab shows it disabled with the reason', () => {
