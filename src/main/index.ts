@@ -2117,14 +2117,20 @@ app.whenReady().then(async () => {
       readAgentSessionName(sessionId ?? '', accountId, agentId, agentSessionNameDeps)
   )
 
-  ipcMain.on(IPC.appCloseWindow, () => BrowserWindow.getFocusedWindow()?.close())
-
   // Pop-out project windows (docs/popout-windows.md). Raw ipcMain on purpose: these act on THIS
   // machine's windows, never on a core, so a relay peer must not reach them. Every handler that
   // raises a window is sender-guarded to an app window (the main one or a pop-out): a <webview>
   // guest is a webContents in this process too, and "raise a window" must stay a click's power.
   const isAppWindowSender = (senderId: number): boolean =>
     getMainWindow()?.webContents.id === senderId || popoutProjectOf(senderId) !== null
+  // "Close this window" closes the window that ASKED, never the focused one. With one window the
+  // two were the same. A pop-out that boots without its project asks before it has ever been
+  // shown, and the focused window at that moment is the main one: the main window closed and the
+  // empty pop-out stayed. Sender-guarded like every window call here.
+  ipcMain.on(IPC.appCloseWindow, (event) => {
+    if (!isAppWindowSender(event.sender.id)) return
+    BrowserWindow.fromWebContents(event.sender)?.close()
+  })
   ipcMain.handle(IPC.windowPopout, (event, projectId: unknown) => {
     if (typeof projectId !== 'string' || !projectId) return { ok: false, error: 'no project id' }
     // Only the main window tears tabs off: a pop-out shows one project and cannot hand one out.

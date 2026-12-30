@@ -214,6 +214,14 @@ describe('what a popped-out project needs reaches its window', () => {
     expect(handler).toContain('isAppWindow(asker) ? asker : getMainWindow()')
   })
 
+  it('a window that asks to close closes itself, not whichever window has focus', () => {
+    // A pop-out that boots without its project asks before it was ever shown or focused.
+    const handler = slice('ipcMain.on(IPC.appCloseWindow', 200)
+    expect(handler).toContain('if (!isAppWindowSender(event.sender.id)) return')
+    expect(handler).toContain('BrowserWindow.fromWebContents(event.sender)?.close()')
+    expect(index).not.toContain('getFocusedWindow()?.close()')
+  })
+
   it('SSH connection status goes to every app window', () => {
     const ssh = readFileSync(join(MAIN_ROOT, 'remote-ssh/ssh-project.ts'), 'utf8')
     expect(ssh).toContain('sendToAppWindows(IPC.sshProjectStatus, e)')
