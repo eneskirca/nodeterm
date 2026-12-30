@@ -1936,7 +1936,7 @@ describe('a git-shared project.json must not give two folders one project id', (
     expect(first.projects.map((p) => p.id)).toEqual(second.projects.map((p) => p.id))
     expect(new Set(first.projects.map((p) => p.id)).size).toBe(2)
     // Whichever write landed last, the file is intact JSON keyed to the entry that owns it.
-    const index = await readIndex()
+    expect((await readIndex()).entries.map((e: { id: string }) => e.id)).toEqual(first.projects.map((p) => p.id))
     const file = JSON.parse(await fs.readFile(path.join(otherRoot, '.nodeterm/project.json'), 'utf-8'))
     expect(file.nodes.map((n: { id: string }) => n.id)).toEqual(['term-b'])
   })
@@ -2441,6 +2441,188 @@ describe('localOnly save (the launch write-ahead barrier)', () => {
   })
 })
 
+// The launch write-ahead barrier's save is local-only so that it never waits on the network — but it
+// still queues on the FIFO save chain, behind whatever is already there. Measured 2026-12-26 on an
+// SSH project: the barrier's save sat behind two ordinary saves' mirror round trips and a new
+// node's launch line was typed ~25 s after its terminal opened. A network leg that has not started
+// yet now stands aside for a waiting local-only save, and is owed instead.
+describe('a waiting local-only save is not kept behind other saves\' network legs', () => {
+  const sshOf = (cwd: string) => ({ server: { host: 'h', user: 'u' } as any, remoteCwd: cwd })
+  const nodesOf = (ids: string[]) =>
+    ids.map((id) => ({ id, kind: 'terminal' as const, position: { x: 0, y: 0 }, size: { width: 1, height: 1 }, title: 't', color: '#fff', group: null }))
+  const sshProject = (id: string, ids: string[]) => project({ id, ssh: sshOf(`~/${id}`), cwd: undefined, nodes: nodesOf(ids) })
+  /** A fake host whose next read can be held open, so a save is caught mid round trip. */
+  const makeIo = () => {
+    const remote: Record<string, string> = {}
+    const calls: string[] = []
+    let hold: Promise<void> | null = null
+    let entered: (() => void) | null = null
+    const io = {
+      read: async (id: string) => {
+        calls.push(`read:${id}`)
+        if (hold) {
+          const h = hold
+          hold = null
+          entered?.()
+          await h
+        }
+        return remote[id] != null ? { status: 'ok' as const, content: remote[id] } : { status: 'absent' as const }
+      },
+      write: async (id: string, _s: any, c: string) => (calls.push(`write:${id}`), (remote[id] = c), true)
+    }
+    /** Hold the NEXT read open; resolves `inFlight` once a save is inside it. */
+    const holdNextRead = () => {
+      let release!: () => void
+      hold = new Promise<void>((r) => { release = r })
+      const inFlight = new Promise<void>((r) => { entered = r })
+      return { release, inFlight }
+    }
+    return { io, remote, calls, holdNextRead }
+  }
+  const idsOnHost = (remote: Record<string, string>, id: string) =>
+    (JSON.parse(remote[id]).nodes as { id: string }[]).map((n) => n.id)
+  const cachedIds = async (id: string) => {
+    const index = JSON.parse(await fs.readFile(path.join(userData, 'workspace.json'), 'utf-8'))
+    return (index.entries.find((e: { id: string }) => e.id === id).cache.nodes as { id: string }[]).map((n) => n.id)
+  }
+
+  it('an ordinary save caught mid-mirror skips the write and every later project, and owes them', async () => {
+    const { io, remote, calls, holdNextRead } = makeIo()
+    const store = new WorkspaceStore(io)
+    await store.save(ws([sshProject('a', ['a1']), sshProject('b', ['b1'])])) // both reconciled + mirrored
+    calls.length = 0
+
+    const held = holdNextRead()
+    const ordinary = store.save(ws([sshProject('a', ['a1', 'a2']), sshProject('b', ['b1', 'b2'])]))
+    await held.inFlight // inside project a's mirror: its rescue read is on the wire
+    const barrier = store.save(ws([sshProject('a', ['a1', 'a2', 'a3']), sshProject('b', ['b1', 'b2'])]), { localOnly: true })
+    held.release()
+    await ordinary
+    await barrier
+
+    // The read that was already on the wire finished; nothing else touched the host.
+    expect(calls).toEqual(['read:a'])
+    expect(idsOnHost(remote, 'a')).toEqual(['a1'])
+    expect(idsOnHost(remote, 'b')).toEqual(['b1'])
+    // Both saves are durable here, which is all the barrier needs.
+    expect(await cachedIds('a')).toEqual(['a1', 'a2', 'a3'])
+    expect(await cachedIds('b')).toEqual(['b1', 'b2'])
+
+    // The mirrors are owed, not forgotten: an ordinary save with NOTHING new still pushes both.
+    await store.save(ws([sshProject('a', ['a1', 'a2', 'a3']), sshProject('b', ['b1', 'b2'])]))
+    expect(idsOnHost(remote, 'a')).toEqual(['a1', 'a2', 'a3'])
+    expect(idsOnHost(remote, 'b')).toEqual(['b1', 'b2'])
+  })
+
+  it('a node the host added is still rescued and announced when the write is skipped', async () => {
+    const { io, remote, holdNextRead } = makeIo()
+    const store = new WorkspaceStore(io)
+    await store.save(ws([sshProject('a', ['a1'])]))
+    // The phone appends a session to the server file between two of our saves.
+    const onHost = JSON.parse(remote['a'])
+    remote['a'] = JSON.stringify({ ...onHost, rev: onHost.rev + 1, nodes: [...onHost.nodes, ...nodesOf(['phone'])] })
+    fake.sent.length = 0
+
+    const held = holdNextRead()
+    const ordinary = store.save(ws([sshProject('a', ['a1', 'a2'])]))
+    await held.inFlight
+    const barrier = store.save(ws([sshProject('a', ['a1', 'a2'])]), { localOnly: true })
+    held.release()
+    await ordinary
+    await barrier
+
+    const announced = fake.sent.find((m) => m.channel === 'workspace:external-change')
+    expect((announced!.args[0] as Project).nodes.map((n) => n.id)).toEqual(['a1', 'a2', 'phone'])
+    // …and the owed mirror carries the rescued node up instead of erasing it.
+    await store.save(ws([sshProject('a', ['a1', 'a2', 'phone'])]))
+    expect(idsOnHost(remote, 'a')).toEqual(['a1', 'a2', 'phone'])
+  })
+
+  it('a save queued BEHIND the waiting local-only save mirrors as usual', async () => {
+    const { io, remote, calls, holdNextRead } = makeIo()
+    const store = new WorkspaceStore(io)
+    await store.save(ws([sshProject('a', ['a1'])]))
+    calls.length = 0
+    const held = holdNextRead()
+    const first = store.save(ws([sshProject('a', ['a1', 'a2'])]))
+    await held.inFlight
+    const barrier = store.save(ws([sshProject('a', ['a1', 'a2'])]), { localOnly: true })
+    const after = store.save(ws([sshProject('a', ['a1', 'a2', 'a3'])]))
+    held.release()
+    await Promise.all([first, barrier, after])
+    // Nothing is waiting any more when `after` runs, so it reads and writes.
+    expect(calls).toEqual(['read:a', 'read:a', 'write:a'])
+    expect(idsOnHost(remote, 'a')).toEqual(['a1', 'a2', 'a3'])
+  })
+
+  it('an unreconciled project is still never blind-written: it waits for a save that reads first', async () => {
+    const { io, remote, calls, holdNextRead } = makeIo()
+    const store = new WorkspaceStore(io)
+    await store.save(ws([sshProject('a', ['a1'])]))
+    calls.length = 0
+    const held = holdNextRead()
+    // `b` is new to this store: it has never been read.
+    const ordinary = store.save(ws([sshProject('a', ['a1', 'a2']), sshProject('b', ['b1'])]))
+    await held.inFlight
+    const barrier = store.save(ws([sshProject('a', ['a1', 'a2']), sshProject('b', ['b1'])]), { localOnly: true })
+    held.release()
+    await ordinary
+    await barrier
+    expect(calls).toEqual(['read:a'])
+    expect(remote['b']).toBeUndefined()
+    await store.save(ws([sshProject('a', ['a1', 'a2']), sshProject('b', ['b1'])]))
+    expect(calls.slice(1).filter((c) => c.endsWith(':b'))).toEqual(['read:b', 'write:b'])
+  })
+
+  it('a poll queued ahead of the local-only save stands aside; a connect-time reconcile does not', async () => {
+    const { io, calls, holdNextRead } = makeIo()
+    const store = new WorkspaceStore(io)
+    await store.save(ws([sshProject('a', ['a1']), sshProject('b', ['b1'])]))
+    calls.length = 0
+    const held = holdNextRead()
+    const ordinary = store.save(ws([sshProject('a', ['a1', 'a2']), sshProject('b', ['b1'])]))
+    await held.inFlight
+    const poll = store.refreshSshProject('b', { pushIfStanding: false })
+    const connect = store.refreshSshProject('b')
+    const barrier = store.save(ws([sshProject('a', ['a1', 'a2']), sshProject('b', ['b1'])]), { localOnly: true })
+    held.release()
+    expect(await poll).toBeNull()
+    await Promise.all([ordinary, connect, barrier])
+    // One read of b: the connect-time reconcile's. The poll read nothing — it runs again in 15 s.
+    expect(calls.filter((c) => c === 'read:b')).toHaveLength(1)
+  })
+
+  it('with nothing waiting, a poll reads as it always did', async () => {
+    const { io, calls } = makeIo()
+    const store = new WorkspaceStore(io)
+    await store.save(ws([sshProject('a', ['a1'])]))
+    calls.length = 0
+    await store.refreshSshProject('a', { pushIfStanding: false })
+    expect(calls).toEqual(['read:a'])
+  })
+
+  it('the renderer\'s local-only save counts as waiting too', async () => {
+    const { io, calls, holdNextRead } = makeIo()
+    const store = new WorkspaceStore(io)
+    store.registerIpc()
+    // The save is registered with `handleWithSender`: its first argument is the renderer it came from.
+    const handler = fake.handlers['workspace:save'] as (sender: number, w: Workspace, o?: { localOnly?: boolean }) => Promise<void>
+    const rendererSave = (w: Workspace, o?: { localOnly?: boolean }): Promise<void> => handler(1, w, o)
+    await store.save(ws([sshProject('a', ['a1']), sshProject('b', ['b1'])]))
+    calls.length = 0
+    const held = holdNextRead()
+    const ordinary = rendererSave(ws([sshProject('a', ['a1', 'a2']), sshProject('b', ['b1', 'b2'])]))
+    await held.inFlight
+    const barrier = rendererSave(ws([sshProject('a', ['a1', 'a2']), sshProject('b', ['b1', 'b2'])]), { localOnly: true })
+    held.release()
+    await Promise.all([ordinary, barrier])
+    expect(calls).toEqual(['read:a'])
+    // The count is given back: the next ordinary save mirrors both projects.
+    await rendererSave(ws([sshProject('a', ['a1', 'a2']), sshProject('b', ['b1', 'b2'])]))
+    expect(calls.filter((c) => c.startsWith('write:')).sort()).toEqual(['write:a', 'write:b'])
+  })
+})
+
 // The phone Chat verbs resolve a node HOST-side (main/remote/host-chat.ts): the node's cwd must be
 // the ABSOLUTE path the canvas uses, not the portable "./sub" form a local ref's project.json stores
 // — the cwd is what the transcript resolver keys on.
@@ -2491,32 +2673,10 @@ describe('knownNodeIds — every node id in every project, or undefined when it 
     await fresh.load()
     expect(fresh.knownNodeIds()).toBeUndefined()
   })
-  // R44: a lost workspace.json is rebuilt from nothing — the renderer's boot save writes an EMPTY
-  // index while every project.json still holds its nodes. Read as complete, it said every node was
-  // gone (a live link revoked a second after launch). The STRICT accessor (live links) answers unknown
-  // for the rest of such a run…
-  it('the strict accessor stays undefined for the rest of a run whose index was lost or corrupt, whatever is saved after', async () => {
-    await new WorkspaceStore().save(ws([project({ id: 'p-local', cwd: projRoot })]))
-    for (const lose of ['corrupt', 'deleted'] as const) {
-      const index = path.join(userData, 'workspace.json')
-      if (lose === 'corrupt') await fs.writeFile(index, '{nope')
-      else await fs.rm(index, { force: true })
-      const store = new WorkspaceStore()
-      await store.load()
-      await store.save(ws([]))
-      expect(store.knownNodeIdsStrict()).toBeUndefined()
-      await store.save(ws([project({ id: 'p-local', cwd: projRoot })]))
-      expect(store.knownNodeIdsStrict()).toBeUndefined()
-      // The next run reads a readable index again, and answers.
-      const next = new WorkspaceStore()
-      await next.load()
-      expect([...(next.knownNodeIdsStrict() ?? [])]).toEqual(['term-1'])
-    }
-  })
-  // …while the agent-status MIRROR's accessor keeps its behaviour from before live links (R64/M2):
-  // pruning an identity against a rebuilt index costs one hook event, and the flag lasts the whole
-  // process — a Server Edition started on a fresh data dir runs for weeks.
-  it("the mirror's accessor answers in such a run, exactly as before (it never reads the rebuild flag)", async () => {
+  // A lost workspace.json is rebuilt from nothing — the renderer's boot save writes an EMPTY index
+  // while every project.json still holds its nodes. The agent-status mirror's accessor answers in
+  // such a run: pruning an identity against a rebuilt index costs one hook event to restore.
+  it("the mirror's accessor answers in a run whose index was lost or corrupt", async () => {
     await new WorkspaceStore().save(ws([project({ id: 'p-local', cwd: projRoot })]))
     for (const lose of ['corrupt', 'deleted'] as const) {
       const index = path.join(userData, 'workspace.json')
@@ -2532,21 +2692,14 @@ describe('knownNodeIds — every node id in every project, or undefined when it 
       expect([...(store.knownNodeIds() ?? [])]).toEqual(['term-1'])
     }
   })
-  // Re-review NEW-1: an index of the right version that cannot be BUILT (loadV3 throws: a `cwd` that
-  // is not a string) keeps rejecting as before, and marks the run like any other unreadable index.
-  it('a v3 index whose build throws still rejects the load, and marks the run (strict only)', async () => {
+  // An index of the right version that cannot be BUILT (loadV3 throws: a `cwd` that is not a
+  // string) keeps rejecting the load.
+  it('a v3 index whose build throws still rejects the load', async () => {
     await fs.writeFile(path.join(userData, 'workspace.json'), JSON.stringify({ version: 3, entries: [{ id: 'p1', name: 'x', color: '#fff', cwd: 5 }] }))
     const store = new WorkspaceStore()
     await expect(store.load()).rejects.toThrow()
     await store.save(ws([]))
-    expect(store.knownNodeIdsStrict()).toBeUndefined()
     expect(store.knownNodeIds()).toEqual(new Set())
-  })
-  it('a readable index: the two accessors agree', async () => {
-    const store = new WorkspaceStore()
-    await store.save(ws([project({ id: 'p-local', cwd: projRoot })]))
-    expect(store.knownNodeIdsStrict()).toEqual(store.knownNodeIds())
-    expect(new WorkspaceStore().knownNodeIdsStrict()).toBeUndefined() // not loaded: unknown to both
   })
 })
 

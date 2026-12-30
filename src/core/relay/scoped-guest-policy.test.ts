@@ -159,6 +159,15 @@ describe('scoped guest — files and git', () => {
     expect(allowed(IPC.gitDiff, root, 'src/a.ts', false, false)).toBe(true)
     expect(allowed(IPC.gitSetActiveRemote, 'beta')).toBe(false)
   })
+  it('refuses the clone side channels to a guest whose project has no folder here (it can never clone)', () => {
+    const rootless: ScopedGuestDeps = { ...deps(), projectCwd: () => undefined, projectIsRemote: () => true }
+    const forRootless = (method: string) => decideScopedAccess('alpha', rootless, method, [])
+    expect(forRootless(IPC.gitCloneAbort)).toEqual({ allow: false, message: 'This shared project has no folder on the host.' })
+    expect(forRootless(IPC.gitCloneDefaultParent).allow).toBe(false)
+    // A project with a folder keeps both: its guest may clone inside it, and cancel that clone.
+    expect(allowed(IPC.gitCloneAbort)).toBe(true)
+    expect(allowed(IPC.gitCloneDefaultParent)).toBe(true)
+  })
   it('allows a worktree inside the root or in the default `<root>.worktrees` sibling only', () => {
     expect(allowed(IPC.gitWorktreeAdd, root, path.join(tmp, 'alpha.worktrees', 'feat'), 'feat', 'main', true)).toBe(true)
     expect(allowed(IPC.gitWorktreeAdd, root, path.join(tmp, 'beta', 'feat'), 'feat', 'main', true)).toBe(false)
@@ -409,6 +418,9 @@ describe('scoped guest — what it receives', () => {
     expect(filterScopedEvent(ev(IPC.workspaceExternalChange, { id: 'beta' }), s, owners)).toBe(false)
     // A hosted team's shared set: a viewer of a hosted team receives it, a Team Access guest never.
     expect(filterScopedEvent(ev(IPC.relayHostedSharedChanged, { projectIds: ['alpha', 'beta'] }), s, owners)).toBe(false)
+    // The host's tab-bar nudge is about its OTHER projects: a seat hears it, a scoped guest never
+    // (issue #1507) — not even its timing.
+    expect(filterScopedEvent(ev(IPC.relaySeatTabsChanged), s, owners)).toBe(false)
   })
   it("a scoped guest's snapshot holds only its project's nodes", () => {
     const hooks = scopedGuestHooks('alpha', deps())
@@ -488,31 +500,6 @@ describe('relay host — host-only channels refused to every peer', () => {
     await vi.waitFor(() => expect(t.dispatched.map((r) => r.method)).toEqual([IPC.workspaceLoad]))
     expect(t.casts).toEqual([])
   })
-  // Live links: an editor (or an unscoped Team Access seat) passes every access check, so the host-only
-  // prefix is the one thing between a peer and publishing a host terminal with the host's Pro — and the
-  // list answer carries every link's secret. Refused BEFORE any policy runs, whatever the hooks say.
-  for (const [label, hooks] of [['no policy hooks (full access)', undefined], ['policy hooks', 'scoped']] as const) {
-    it(`refuses every watchLink channel, request and cast, with ${label}`, async () => {
-      const t = openHost(hooks === 'scoped' ? scopedGuestHooks('alpha', deps()) : undefined)
-      await vi.waitFor(() => expect(t.opened.length).toBe(2))
-      const methods = (Object.values(IPC) as unknown[]).filter(
-        (v): v is string => typeof v === 'string' && v.startsWith('watchLink:')
-      )
-      expect(methods).toHaveLength(14)
-      // The Control link's owner verbs are among them, by name: a peer must never set a link's
-      // password, turn its typing on, clear its lock, or probe a terminal for it.
-      for (const ch of [IPC.watchLinkSetControl, IPC.watchLinkSetPassword, IPC.watchLinkAllowControl, IPC.watchLinkControlSupport]) {
-        expect(methods, ch).toContain(ch)
-      }
-      methods.forEach((method, i) =>
-        t.client.send(JSON.stringify({ t: 'req', id: 200 + i, method, args: [{ nodeId: 'a1', role: 'viewer', ttlSeconds: 3600, label: 'x' }] }))
-      )
-      for (const method of methods) t.client.send(JSON.stringify({ t: 'cast', method, args: [] }))
-      await vi.waitFor(() => expect(t.frames.filter((f) => f.includes('E_FORBIDDEN')).length).toBe(methods.length))
-      expect(t.dispatched).toEqual([])
-      expect(t.casts).toEqual([])
-    })
-  }
   it('still lets a hosted team\'s own verbs through to their interceptor', async () => {
     const t = openHost()
     await vi.waitFor(() => expect(t.opened.length).toBe(2))

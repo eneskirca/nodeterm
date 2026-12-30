@@ -170,12 +170,15 @@ from anywhere. Single-user auth (password + secure cookie), a WebSocket bridge, 
 exact same renderer as the desktop app.
 
 ```bash
-npm run server:dev     # build + serve; open http://127.0.0.1:8443 and set a password
+npm ci --ignore-scripts   # Linux host: dependencies without the desktop app's Electron step
+npm rebuild node-pty      # compile the terminal's native module for this Node
+npm run server:dev        # build + serve; open the setup link it prints and choose a password
 ```
 
 Terminals, files/editor/diff, the full git panel, the kanban board, and agent-status
 badges all work in the browser today. See [`docs/SERVER.md`](./docs/SERVER.md) for the
-quickstart, security model, and current limitations.
+quickstart (host requirements — Node 22 and tmux — and the macOS install), security model,
+and current limitations.
 
 #### 🔔 Get push notifications from any SSH host
 
@@ -225,6 +228,8 @@ detects your platform. Everything is also listed at
   [report what breaks](https://github.com/eneskirca/nodeterm/issues).
 - **iOS** — **nodeterm mobile** on the
   [App Store](https://apps.apple.com/app/nodeterm/id6790581233).
+- **Android** — **nodeterm mobile** on
+  [Google Play](https://play.google.com/store/apps/details?id=com.nodeterm.android).
 
 **Trying it out?** Removal is one script — it stops every process nodeterm started, reverts
 the status-hook/skill entries it merged into your agent CLIs' config (your own hooks and
@@ -242,10 +247,11 @@ The full inventory of what nodeterm writes where (and what the script keeps, lik
 
 ## Sponsor
 
-nodeterm is an indie project, built with Claude across several Claude accounts — about
-**$2,000 a month** to keep running. There are **10 Founding Sponsor spots** at $200/month:
-your logo goes in this grid and on [nodeterm.dev](https://nodeterm.dev), and your feature
-requests go first.
+Put your logo in front of the people building with coding agents. nodeterm is an indie
+project with **2,400+ stars** and **17,000+ downloads**; ten **Founding Sponsor spots** at
+$200/month keep it running. Sponsors get their logo in this grid and on
+[nodeterm.dev](https://nodeterm.dev), and their feature requests ship first — the first
+sponsor's two requests landed within a week. Prefer a one-time payment? Invoices work too.
 
 <p align="center">
   <b>1 of 10 spots taken</b> · <a href="https://buy.stripe.com/3cI6oJfveehDeIL90w7EQ04">Become a Founding Sponsor →</a>
@@ -274,7 +280,7 @@ requests go first.
   </tr>
 </table>
 
-Prefer a smaller amount, need an invoice, or want a different arrangement? Write to
+Prefer a smaller amount, a one-time invoice, or a different arrangement? Write to
 support@nodeterm.dev — and a ⭐ helps too.
 
 ## 🛠 Build from source

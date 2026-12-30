@@ -33,13 +33,17 @@ import {
   glassControlClearAlpha,
   glassFrostFloor,
   glassMinRatio,
+  glassRefractionOn,
   glassSurfaceAlpha,
   parseCssColor,
   resolveGlassSlider
 } from './lib/glassContrast'
 import { useGlassA11y } from './lib/useGlassA11y'
 import { GlassRefraction } from './components/GlassRefraction'
-import { isLiquidGlass } from './lib/appTheme'
+import { appColorScheme, isLiquidGlass } from './lib/appTheme'
+import { pulseBoardRunning } from './lib/boardRunningPulse'
+import { applyReducedMotion } from './lib/reducedMotion'
+import { useReducedMotion } from './lib/useReducedMotion'
 
 export default function App() {
   // Apply the terminal-rendering setting to the two GPU coordinators, live. 'auto' is
@@ -106,9 +110,28 @@ export default function App() {
   // chrome), and a theme switch never paints the old theme's fill. The setGlassChrome in the first
   // glass effect re-renders synchronously, still before paint.
   const appTheme = useAppTheme()
+  const darkMode = useSettings((s) => s.settings.appDarkMode)
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = appTheme
-  }, [appTheme])
+    const scheme = appColorScheme(darkMode)
+    document.documentElement.style.colorScheme = scheme
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')
+    if (meta) meta.content = scheme
+  }, [appTheme, darkMode])
+
+  const reducedMotion = useReducedMotion()
+  useLayoutEffect(() => {
+    applyReducedMotion(document.documentElement, reducedMotion)
+  }, [reducedMotion])
+
+  // Settings → Appearance → Pulse RUNNING on board cards. Off ⇒ `data-nt-board-pulse='off'`, which
+  // the `.kanban-badge--running` rule in styles.css keys off; absent leaves the pulse as before.
+  const boardPulse = pulseBoardRunning(useSettings((s) => s.settings.boardRunningPulse))
+  useLayoutEffect(() => {
+    const root = document.documentElement
+    if (boardPulse) delete root.dataset.ntBoardPulse
+    else root.dataset.ntBoardPulse = 'off'
+  }, [boardPulse])
 
   // Liquid Glass (Settings → Appearance). `data-nt-glass` switches the chrome rules in styles.css
   // on, and `--glass-chrome-bg` is the ONE fill every glass chrome surface uses: the resolved
@@ -126,6 +149,10 @@ export default function App() {
   const glassA11y = useGlassA11y()
   // Increase Contrast pins the WHOLE slider to Tinted — alpha, blur and refraction alike.
   const glassT = glassA11y.moreContrast ? 1 : glassSlider
+  // The rim refraction runs only left of the Readable tick (glassRefractionOn): from the tick to
+  // Tinted it was invisible and the costliest filter in the chain. Off ⇒ no `--glass-refract`
+  // and no filter element at all.
+  const glassRefract = liquidGlass && !glassA11y.reduceTransparency && glassRefractionOn(glassT)
   // The readable alpha depends only on the resolved theme, and computing it is ~16k contrast
   // evaluations plus a style recalc; it is measured once per theme, never per slider input.
   const [glassChrome, setGlassChrome] = useState<{
@@ -177,6 +204,7 @@ export default function App() {
       root.style.removeProperty('--glass-node-bg')
       root.style.removeProperty('--glass-node-squeeze')
       root.style.removeProperty('--glass-t')
+      root.style.removeProperty('--glass-refract')
       return
     }
     const { text, panel, rgb, readable, controlClear } = glassChrome
@@ -198,7 +226,9 @@ export default function App() {
     if (squeeze) root.style.setProperty('--glass-node-squeeze', squeeze)
     else root.style.removeProperty('--glass-node-squeeze')
     root.style.setProperty('--glass-t', glassT.toFixed(3))
-  }, [glassChrome, glassSlider, glassA11y, glassT])
+    if (glassRefract) root.style.setProperty('--glass-refract', 'url(#nt-refract)')
+    else root.style.removeProperty('--glass-refract')
+  }, [glassChrome, glassSlider, glassA11y, glassT, glassRefract])
 
   // Apply the UI scale as page zoom (issue #299 — 4K readability; the why-page-zoom write-up
   // lives in shared/ui-scale.ts). Gated on `hydrated` so boot doesn't flash-reset a scaled window
@@ -227,7 +257,7 @@ export default function App() {
         {/* The node-icon picker, opened from the node menu, a node header and the kanban card
             modal — one dialog for all three, driven by nodeIconDialog(). */}
         <NodeIconDialogHost />
-        {liquidGlass && !glassA11y.reduceTransparency && <GlassRefraction slider={glassT} />}
+        {glassRefract && <GlassRefraction slider={glassT} />}
       </ReactFlowProvider>
     </SessionProvider>
   )

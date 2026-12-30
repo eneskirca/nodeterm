@@ -119,7 +119,8 @@ describe('Codex local account lifecycle (Task 5.1)', () => {
   })
 
   it('systemIdentity reads THIS Mac by default but fails closed for a remote projectId', async () => {
-    // No ctx ⇒ this Mac's system login (the mocked app-server reader).
+    // No ctx ⇒ this Mac's system login (the mocked app-server reader: this credential names nobody).
+    writeFileSync(path.join(systemHome, 'auth.json'), '{"tokens":{}}')
     await expect(call(IPC.codexAccountsSystemIdentity)).resolves.toEqual({ email: 'me@example.com' })
     // A remote `{ projectId }` request with no SSH manager to ask cannot be resolved, so it MUST
     // resolve null — never THIS Mac's identity (with a manager it asks the host: see
@@ -128,6 +129,33 @@ describe('Codex local account lifecycle (Task 5.1)', () => {
     // MUTATION PIN: change the handler to return `accountIdentity()` for a remote projectId
     // (fail-OPEN) and this assertion reds.
     await expect(call(IPC.codexAccountsSystemIdentity, { projectId: 'proj-1' })).resolves.toBeNull()
+  })
+})
+
+describe('Codex identity after a re-login (the app-server keeps the login it started with)', () => {
+  const authJson = (email: string): string =>
+    JSON.stringify({
+      tokens: { id_token: ['h', Buffer.from(JSON.stringify({ email })).toString('base64url'), 's'].join('.') }
+    })
+
+  it('the system identity is the login on disk, with no app-server read', async () => {
+    readAccount.mockResolvedValue({ email: 'a@example.com' })
+    writeFileSync(path.join(systemHome, 'auth.json'), authJson('b@example.com'))
+    expect(await call(IPC.codexAccountsSystemIdentity)).toEqual({ email: 'b@example.com' })
+    expect(readAccount).not.toHaveBeenCalled()
+  })
+
+  it('a system logout is an answer, not the login the app-server remembers', async () => {
+    readAccount.mockResolvedValue({ email: 'a@example.com' })
+    expect(await call(IPC.codexAccountsSystemIdentity)).toEqual({ email: null })
+  })
+
+  it('a managed identity is the login on disk too', async () => {
+    readAccount.mockResolvedValue({ email: 'a@example.com' })
+    const { id, home } = (await call(IPC.codexAccountsAdd)) as { id: string; home: string }
+    expect(await call(IPC.codexAccountsIdentity, id)).toBeNull()
+    writeFileSync(path.join(home, 'auth.json'), authJson('b@example.com'))
+    expect(await call(IPC.codexAccountsIdentity, id)).toEqual({ email: 'b@example.com' })
   })
 })
 
@@ -171,8 +199,9 @@ describe('Codex identity on a host with no reachable app-server (Windows)', () =
     expect(await pending).toBeNull()
   }, 15_000)
 
-  it('the system identity reads the SYSTEM home\'s auth.json, and is null without one', async () => {
-    expect(await call(IPC.codexAccountsSystemIdentity)).toBeNull()
+  it('the system identity reads the SYSTEM home\'s auth.json, and names nobody without one', async () => {
+    // `{ email: null }`, not `null`: signed out is an answer, `null` means "could not be read".
+    expect(await call(IPC.codexAccountsSystemIdentity)).toEqual({ email: null })
     writeFileSync(path.join(systemHome, 'auth.json'), authJson('system@example.com'))
     expect(await call(IPC.codexAccountsSystemIdentity)).toEqual({ email: 'system@example.com' })
     expect(readAccount).not.toHaveBeenCalled()

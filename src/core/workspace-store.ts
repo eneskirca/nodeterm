@@ -50,6 +50,8 @@ import { countOpenProjects } from '../shared/project-limit'
 import { SYSTEM_NODE_COLORS } from '../shared/node-colors'
 import { codedError } from './relay/admin-error'
 import { createLaunchClaimLedger } from './launch-claim-ledger'
+import { createHostTabsFollow } from './relay/host-tabs-follow'
+import { wholeWorkspacePeers } from './relay/whole-workspace-peers'
 
 /** What `WorkspaceStore.adoptFolder` did: the project now holding the folder, and whether this call
  *  added it (`created: false` = an existing project already held the same real directory). */
@@ -108,6 +110,21 @@ const projectFilePath = (cwd: string): string => {
  *  hand-editable, so an id read back out of it is input and may not reach a path unchecked. */
 /** Per-project side files (the board log) of a folder project kept in app data, under userData. */
 const PROJECT_SIDE_FILES_DIR = 'project-files'
+/** `WorkspaceStore.save`'s options: the renderer's, plus what only an in-process caller may ask. */
+export interface StoreSaveOptions extends WorkspaceSaveOptions {
+  /**
+   * The save speaks only for the projects it CARRIES: every other indexed project is kept as it is
+   * on disk, exactly as for a renderer that never held it (`withUnspokenProjects`). For a caller
+   * that edits a copy of the workspace it loaded earlier and never adds or removes a project —
+   * canvas control's verbs (server/headless-node-factory.ts). A project missing from such a copy is
+   * one a browser tab created after the copy was read, and without this the save dropped it from
+   * the index and swept its data file: the only copy of a cwd-less canvas (issue #1468).
+   */
+  keepOmitted?: boolean
+}
+
+/** How many renderers' `knownBySender` sets are kept (browser tabs over a server's lifetime). */
+const KNOWN_SENDERS_MAX = 64
 
 /**
  * The directory whose `.nodeterm/` holds a local project's own files — settings.json and the board
@@ -359,29 +376,11 @@ export class WorkspaceStore {
   /** Optional hook fired after every load()/save() — the watcher re-syncs its watch set (Task 5). */
   onPersist?: () => void
   /**
-   * Some load in THIS run found no readable workspace.json — missing (deleted, a first run, a crash
-   * between the corrupt-file set-aside and the next write), unreadable, unparsable, or parsable but no
-   * index this build recognises (`{}`, a v3 without entries, a newer build's version) — so whatever
-   * index this run holds afterwards may have been rebuilt from NOTHING: the renderer's unconditional
-   * boot save writes an EMPTY index over the set-aside file while every project's own
-   * `.nodeterm/project.json` still holds its nodes. `knownNodeIdsStrict` then answers undefined for
-   * the rest of the run (controller ruling R44): a live link would otherwise read every node as gone
-   * and be revoked server-side a second after launch — irreversibly. The cost: a live link's node-gone
-   * waits for the next launch with a readable index (links still end at their expiry).
-   *
-   * Live links ONLY (R64/M2): `knownNodeIds`, which the agent-status mirror prunes identities with,
-   * does not read this flag. A mirror entry pruned against an index rebuilt from nothing costs one
-   * hook event to restore; the flag lasts for the whole PROCESS, and a Server Edition started on a
-   * fresh data dir runs for weeks — R54's first version switched the mirror's pruning off for all of
-   * them, so the phone kept listing deleted sessions for up to the 30-day identity TTL.
-   */
-  private indexRebuiltThisRun = false
-  /**
    * What the most recent `loadInner` found at the index path: `read` (a shape this build builds a
    * workspace from, empty or not), `absent` (no file — a first run), or `unreadable` (the file is
    * there but could not be read, did not parse, or is a shape this build does not recognise, such
-   * as a newer build's). Unlike `indexRebuiltThisRun` it describes the LAST load, not the run, so a
-   * caller about to write a fresh index can ask whether doing so would replace one it never read
+   * as a newer build's). It describes the LAST load, so a caller about to write a fresh index can
+   * ask whether doing so would replace one it never read
    * (`adoptFolder`, which loads without sidelining and so leaves no backup behind).
    */
   private indexReadState: 'read' | 'absent' | 'unreadable' = 'absent'
@@ -390,12 +389,35 @@ export class WorkspaceStore {
    * workspace and `saveNow` rebuilds the index from it, so a browser tab opened before a headless
    * adoption would otherwise delete the adopted entry on its next autosave. A renderer can only
    * delete a project it has loaded, so an entry no renderer has seen is never treated as deleted:
-   * the renderer save path re-appends it (`withPendingAdoptions`) until an OWNER client's load
+   * the renderer save path re-appends it (`withUnspokenProjects`) until an OWNER client's load
    * hands it out (a client that cannot save cannot be the one whose save would drop it).
    */
   private pendingAdoptions = new Set<string>()
+  /**
+   * The project ids each renderer (by sender id) can speak for: what its last load handed it plus
+   * every id one of its saves carried. A renderer's save is its WHOLE workspace, so an id missing
+   * from it reads as "deleted" — but only a renderer that held the project can have deleted it.
+   * Several browser tabs share one Server Edition store (issue #1468, follow-up): a tab saving
+   * before its boot load landed, a tab whose load failed, a tab that loaded during another tab's
+   * empty window, and a tab that never saw a project another tab created all sent saves that
+   * dropped projects they never had. `saveFromRenderer` keeps every such entry instead. Bounded
+   * (`KNOWN_SENDERS_MAX`, least recently used out): an evicted sender is treated as one that
+   * knows nothing, which only ever keeps entries.
+   */
+  private knownBySender = new Map<number, Set<string>>()
+  /** Per renderer, the kept-project list its last "omitted … kept" log line named (`forgetKnown`
+   *  drops it with the renderer's `knownBySender` entry, so it is bounded the same way). */
+  private keptLogged = new Map<number, string>()
   /** Exactly-once claim of renderer-delivered held launches across viewers (#1173). */
   private readonly launchClaims = createLaunchClaimLedger()
+  /** Nudges the relay peers served this core's whole workspace when a renderer save changed which
+   *  projects a seat has tabs for (issue #1507, relay/host-tabs-follow.ts). Addressed one by one
+   *  (`sendTo`), never broadcast. Inert wherever no such peer exists — the Server Edition serves
+   *  every relay peer under a policy, so its list is always empty. */
+  private readonly hostTabsFollow = createHostTabsFollow({
+    peers: () => wholeWorkspacePeers.ids(),
+    tell: (id) => platform().sendTo(id, IPC.relaySeatTabsChanged)
+  })
   /** The content authority, when this process runs one (Server Edition hosting a team). */
   private contentAuthority: ContentAuthorityHooks | null = null
 
@@ -414,7 +436,17 @@ export class WorkspaceStore {
 
   registerIpc(): void {
     platform().handleWithSender(IPC.workspaceLoad, async (senderId: number) => {
+      // A load starts this renderer over (a page reload keeps its sender id on the desktop): until
+      // it answers, the renderer holds nothing, and a save it sends meanwhile speaks for nothing.
+      // What it answers is then taken as what the renderer HOLDS, so a renderer must hydrate every
+      // load it asks its own core for: one that only read the list would be recorded as holding
+      // projects its store never had, and its next save would drop them. The boot load is the one
+      // such call (pinned in renderer/lib/savePersistence.test.ts).
+      this.forgetKnown(senderId)
       const workspace = await this.load()
+      if (platform().isOwnerClient?.(senderId) !== false) {
+        this.rememberKnown(senderId, workspace.projects.map((p) => p.id))
+      }
       // The renderer now holds these, so from here on its saves speak for them. Only the ids this
       // load actually returned: an adoption that landed while the load was in flight stays pending.
       // And only for a client that CAN save: a relay peer or a hosted-team guest reaches this same
@@ -426,8 +458,8 @@ export class WorkspaceStore {
       }
       return workspace
     })
-    platform().handle(IPC.workspaceSave, (workspace: Workspace, opts?: WorkspaceSaveOptions) =>
-      this.saveFromRenderer(workspace, opts?.localOnly === true))
+    platform().handleWithSender(IPC.workspaceSave, (senderId: number, workspace: Workspace, opts?: WorkspaceSaveOptions) =>
+      this.saveFromRenderer(workspace, opts?.localOnly === true, senderId))
     platform().handleWithSender(IPC.workspaceClaimLaunch,
       (senderId: number, nodeId: unknown, command: unknown, manual: unknown) =>
         this.launchClaims.claim(nodeId as string, command as string, manual === true, senderId))
@@ -477,7 +509,7 @@ export class WorkspaceStore {
     return result
   }
 
-  private async loadInner(sideline: boolean): Promise<Workspace> {
+  private async loadInner(sideline: boolean, only?: ReadonlySet<string>): Promise<Workspace> {
     // Read-only loads (sideline: false — the relay blob path) must not mutate the disk, so the
     // litter sweep rides the same flag as the corrupt-file sideline.
     if (sideline) await sweepForeignTempFiles(this.indexPath)
@@ -485,8 +517,15 @@ export class WorkspaceStore {
     try {
       raw = await fs.readFile(this.indexPath, 'utf-8')
     } catch (err) {
-      this.indexReadState = (err as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'absent' : 'unreadable'
-      this.indexRebuiltThisRun = true // R44: see the field
+      const absent = (err as NodeJS.ErrnoException)?.code === 'ENOENT'
+      this.indexReadState = absent ? 'absent' : 'unreadable'
+      // A failed read is never evidence of absence (#385). Answering EMPTY_WORKSPACE here for an
+      // EACCES/EIO/EMFILE made the renderer hydrate zero projects and its unconditional boot save
+      // then wrote an EMPTY index over the populated one (Server Edition field report 2026-11-25:
+      // a browser refresh erased every project ref; the guard in `saveNow` only covers a store that
+      // never read the index). Throw instead, like an index `loadV3` cannot build: the renderer's
+      // load rejects, its boot save never runs, and the file is left exactly as it was.
+      if (!absent) throw err
       // No index. Usually a first run — but it is also what a crash BETWEEN the sideline rename
       // below and the next index write leaves behind, and that case owes the user the note. Only
       // this branch pays for the readdir, and only for a load that may touch disk anyway.
@@ -498,7 +537,6 @@ export class WorkspaceStore {
       parsed = JSON.parse(raw)
     } catch {
       this.indexReadState = 'unreadable'
-      this.indexRebuiltThisRun = true // R44: see the field
       // Same rule as a corrupt project.json: sideline the only copy so the boot flow's
       // unconditional save cannot replace it with an empty index. Read-only callers must not
       // mutate the disk (sideline: false).
@@ -517,21 +555,22 @@ export class WorkspaceStore {
     // and throw (`index.entries is not iterable`); now it falls through, like any unrecognised shape.
     if (anyParsed?.version === 3 && Array.isArray(anyParsed.entries) && anyParsed.entries.every(isObjectEntry)) {
       try {
-        const built = await this.loadV3(parsed as WorkspaceIndexV3, sideline)
+        const index = parsed as WorkspaceIndexV3
+        // `only` (the keep rule's read, on a scratch store): build just those entries, so a stale
+        // tab's every save does not read every project file of the workspace.
+        const built = await this.loadV3(only ? { ...index, entries: index.entries.filter((e) => only.has(e.id)) } : index, sideline)
         this.indexReadState = 'read'
         return built
       } catch (e) {
         this.indexReadState = 'unreadable'
-        this.indexRebuiltThisRun = true // R44: an index we could not build is not a read of it
         throw e
       }
     }
     // v1/v2: assemble in memory now; the first save() performs the actual migration.
     const legacy = migrateLegacy(parsed)
     // PARSED, but no index this build recognises (`{}`, `null`, `[]`, a v2 without its projects list,
-    // a v3 without entries, a newer build's version): the run's index is rebuilt from nothing exactly
-    // as for an unparsable file (R44 / re-review NEW-1). A readable EMPTY v2/v3 index is not this.
-    if (legacy === EMPTY_WORKSPACE) this.indexRebuiltThisRun = true
+    // a v3 without entries, a newer build's version): read as unreadable. A readable EMPTY v2/v3
+    // index is not this.
     this.indexReadState = legacy === EMPTY_WORKSPACE ? 'unreadable' : 'read'
     if (legacy.projects.length) this.pendingV2Backup = raw
     return legacy
@@ -1248,36 +1287,168 @@ export class WorkspaceStore {
    * that save must be on disk before a command is typed, and waiting on two SSH round trips per
    * save made every new agent node on an SSH project sit on QUEUED for seconds. It still runs on
    * the FIFO chain, so ordering against every other save is unchanged.
+   *
+   * The chain is where it could still wait on the network: behind an ordinary save's mirror round
+   * trips, or a poll's read. So while one is queued, a network leg that has NOT started yet stands
+   * aside and is owed instead (`localSaveWaiting`).
+   *
+   * A plain save writes exactly the projects it is given: an indexed project it omits is deleted.
+   * A caller whose copy of the workspace may predate a project asks for `keepOmitted`
+   * (`StoreSaveOptions`).
    */
-  save(workspace: Workspace, opts: WorkspaceSaveOptions = {}): Promise<void> {
-    const run = this.saveChain.then(() => this.saveNow(workspace, opts.localOnly === true))
+  save(workspace: Workspace, opts: StoreSaveOptions = {}): Promise<void> {
+    const localOnly = opts.localOnly === true
+    if (localOnly) this.localSavesWaiting++
+    const run = this.saveChain.then(async () => {
+      if (localOnly) this.localSavesWaiting--
+      if (!opts.keepOmitted) return this.saveNow(workspace, localOnly)
+      // The merge runs inside the chain step, like a renderer's: see `saveFromRenderer`.
+      const { workspace: merged, kept } = await this.withUnspokenProjects(workspace, new Set())
+      return this.saveNow(merged, localOnly, kept)
+    })
     this.saveChain = run.catch(() => {})
     return run
   }
 
   /**
-   * A RENDERER's whole-workspace save (the `workspace:save` IPC). Exactly `save()`, plus the
-   * pending-adoption rule (see `pendingAdoptions`). The merge runs inside the chain step, never
-   * before the enqueue: an await ahead of it would let a later save overtake this one.
+   * Local-only saves queued on `saveChain` whose step has not started. Counted at enqueue, given
+   * back the moment the step runs (before anything in it can throw).
    */
-  private saveFromRenderer(workspace: Workspace, localOnly: boolean): Promise<void> {
-    const run = this.saveChain.then(async () =>
-      this.saveNow(this.pendingAdoptions.size ? await this.withPendingAdoptions(workspace) : workspace, localOnly))
+  private localSavesWaiting = 0
+
+  /**
+   * Is a local-only save (the launch write-ahead barrier) waiting behind the step that is running?
+   *
+   * Measured 2026-12-26 on an SSH project: the barrier's save needs no network, but it queued
+   * behind two ordinary saves that each awaited a mirror read and write, and the launch line of a
+   * new node was typed ~25 s after its terminal opened. A step that is about to START a network
+   * leg asks this first and, when the answer is yes, does what a local-only save does instead:
+   * no round trip, and the mirror is owed. Nothing new can come of that — an owed mirror is the
+   * state a dropped write and every local-only save already leave, and the next ordinary save or
+   * the 15 s poll pays it. A leg already on the wire is never abandoned: its result is applied to
+   * state the chain is still holding still for it.
+   */
+  private localSaveWaiting(): boolean {
+    return this.localSavesWaiting > 0
+  }
+
+  /**
+   * A RENDERER's whole-workspace save (the `workspace:save` IPC). Exactly `save()`, except that it
+   * speaks only for the projects its client held (`knownBySender`, `pendingAdoptions`): every other
+   * indexed project is kept as it is (`withUnspokenProjects`). The merge runs inside the chain step,
+   * never before the enqueue: an await ahead of it would let a later save overtake this one.
+   */
+  private saveFromRenderer(workspace: Workspace, localOnly: boolean, senderId?: number): Promise<void> {
+    // What this renderer can speak for is read NOW, at receipt, never inside the chain step: a save
+    // sent before the renderer's boot load landed may only run after that load has answered, and
+    // by then the load has handed it everything — its `[]` would read as "delete them all".
+    const known = new Set(senderId === undefined ? [] : this.knownBySender.get(senderId) ?? [])
+    for (const p of workspace.projects) known.add(p.id)
+    if (senderId !== undefined) this.rememberKnown(senderId, known)
+    if (localOnly) this.localSavesWaiting++
+    const run = this.saveChain.then(async () => {
+      if (localOnly) this.localSavesWaiting--
+      const { workspace: merged, kept } = await this.withUnspokenProjects(workspace, known, senderId)
+      await this.saveNow(merged, localOnly, kept)
+      // Only once the save has landed: a seat answers the nudge by loading the workspace, and must
+      // then read this save, not the one before it. `merged`, not what the renderer sent: a load
+      // answers with every project the save kept, so that is what a seat would open.
+      this.hostTabsFollow.saved(merged)
+    })
     this.saveChain = run.catch(() => {})
     return run
   }
 
-  /** `workspace` plus the store's own copy of every pending adoption it does not carry. Runs on
-   *  `saveChain`. An entry whose file cannot be read right now is left out, as before this rule. */
-  private async withPendingAdoptions(workspace: Workspace): Promise<Workspace> {
-    const carried = new Set(workspace.projects.map((p) => p.id))
-    const missing: Project[] = []
-    for (const id of this.pendingAdoptions) {
-      if (carried.has(id)) continue
-      const own = await this.readLocalRef(id)
-      if (own) missing.push(own)
+  private rememberKnown(senderId: number, ids: Iterable<string>): void {
+    const set = new Set(ids)
+    this.knownBySender.delete(senderId)
+    this.knownBySender.set(senderId, set)
+    while (this.knownBySender.size > KNOWN_SENDERS_MAX) {
+      this.forgetKnown(this.knownBySender.keys().next().value as number)
     }
-    return missing.length ? { ...workspace, projects: [...workspace.projects, ...missing] } : workspace
+  }
+
+  private forgetKnown(senderId: number): void {
+    this.knownBySender.delete(senderId)
+    this.keptLogged.delete(senderId)
+  }
+
+  /**
+   * `workspace` plus the store's own copy of every indexed project the save omits but could not
+   * have deleted: one its sender never held (`knownBySender`), or a pending adoption no owner has
+   * loaded. Runs on `saveChain`. The copies come from a read-only load (no sideline, no overlay —
+   * `saveNow` overlays the whole result), so a data-ref keeps its data file's canvas and a folder
+   * ref its file's. A project whose own file cannot be read right now is kept as the placeholder a
+   * load makes of it. One the index on disk no longer names is kept from this store's own index.
+   * Only an index read that FAILS refuses the save (`E_SAVE_UNSPOKEN`): nothing is ever left out.
+   *
+   * `kept` names the copies, so `saveNow` never writes their folder files: the client said nothing
+   * about them, and a file read here may hold an outside edit (a `git pull`) the watcher has not
+   * processed yet. Writing it back would number it from this store's older rev and record it as
+   * our own write, and the watcher would then never hand the edit to the tab that holds the project.
+   *
+   * The read runs on a SCRATCH store, never on this one. A load refreshes the store's record of
+   * every file it reads (`lastWritten`, `revs`, the index, the settings maps), and that record is
+   * what `saveNow` compares a candidate against and what `isSelfWrite` answers from. Refreshing it
+   * here made an unprocessed outside edit to a project the client DID carry look already known:
+   * the save then wrote the client's older canvas over it, and the watcher took that for our own
+   * write — no reload, no conflict bar, the edit gone.
+   */
+  private async withUnspokenProjects(
+    workspace: Workspace,
+    known: Set<string>,
+    senderId?: number
+  ): Promise<{ workspace: Workspace; kept: ReadonlySet<string> }> {
+    const carried = new Set(workspace.projects.map((p) => p.id))
+    // Read once: a load running beside this step (loads do not queue on `saveChain`) replaces it.
+    const index = this.index
+    const unspoken = (index?.entries ?? [])
+      .map((e) => e.id)
+      .filter((id) => !carried.has(id) && (!known.has(id) || this.pendingAdoptions.has(id)))
+    if (!index || !unspoken.length) return { workspace, kept: new Set() }
+    const want = new Set(unspoken)
+    let stored: Workspace
+    let missing: Project[]
+    try {
+      stored = await new WorkspaceStore(this.remoteIO).loadInner(false, want)
+      missing = stored.projects.filter((p) => want.has(p.id))
+      if (missing.length < want.size) {
+        // The index on disk no longer names every one of them: it was deleted, replaced by an older
+        // copy, or left unparsable behind this store's back (a hand restore under a running server,
+        // a second process on the same data dir). The read above then answers fewer projects, or
+        // none, and it is not an error. The rule does not depend on that file — a client drops only
+        // what it held — so the rest are built from this store's own index, on a scratch store like
+        // the read above. Left out, they were dropped from the rebuilt index and the partial-delete
+        // sweep removed their data files: the only copy of every cwd-less canvas, and no
+        // `.pre-empty` copy either, because a save that carries one project empties nothing.
+        const have = new Set(missing.map((p) => p.id))
+        const rest = index.entries.filter((e) => want.has(e.id) && !have.has(e.id))
+        const own = await new WorkspaceStore(this.remoteIO).loadV3(structuredClone({ ...index, entries: rest }), false)
+        missing = [...missing, ...own.projects.filter((p) => want.has(p.id) && !have.has(p.id))]
+        if (!stored.activeProjectId) stored = { ...stored, activeProjectId: own.activeProjectId }
+      }
+    } catch (err) {
+      // The index cannot be read, so nothing can be carried — and nothing may be dropped either.
+      throw Object.assign(new Error(`a save omitted projects its client never loaded, and the index could not be re-read to keep them: ${String(err)}`), { code: 'E_SAVE_UNSPOKEN' })
+    }
+    const kept = missing.filter((p) => !known.has(p.id)).map((p) => p.id)
+    // Once per change of the list, not per save: a tab left open for days keeps the same projects
+    // on every autosave. An in-process save has no client to remember, and omits only in a race.
+    const list = kept.join(', ')
+    if (kept.length && (senderId === undefined || this.keptLogged.get(senderId) !== list)) {
+      // Only beside a live `knownBySender` entry, which is what bounds this map (`forgetKnown`).
+      if (senderId !== undefined && this.knownBySender.has(senderId)) this.keptLogged.set(senderId, list)
+      const who = senderId === undefined ? 'an in-process save' : `save from client ${senderId}`
+      console.warn(`[workspace] ${who} omitted ${kept.length} project(s) it never loaded (${list}); kept`)
+    }
+    if (!missing.length) return { workspace, kept: new Set() }
+    // A client holding none of the projects (or none it names as active) has no camera to keep:
+    // its `''` would leave every later load with no active tab.
+    const activeProjectId = carried.has(workspace.activeProjectId) ? workspace.activeProjectId : stored.activeProjectId
+    return {
+      workspace: { ...workspace, activeProjectId, projects: [...workspace.projects, ...missing] },
+      kept: new Set(missing.map((p) => p.id))
+    }
   }
 
   /** The parse of `lastWritten.get(file)`, cached per raw string (see `lastWrittenParsed`). Throws
@@ -1440,7 +1611,28 @@ export class WorkspaceStore {
     return true
   }
 
-  private async saveNow(workspace: Workspace, localOnly = false): Promise<void> {
+  /**
+   * A save that empties a POPULATED index keeps the old one as `workspace.json.pre-empty-<ts>`.
+   * The `!this.index` guard in `saveNow` only protects a store that never read the index; once it
+   * has (a Server Edition runs for weeks), any client holding zero projects — a stale tab, a
+   * renderer whose load failed — rebuilds the index from nothing, and the machine-local half of
+   * every entry (project ids, viewports, closed-sessions ledger, settings overlay) existed nowhere
+   * else. Deleting the last project on purpose still works; it only leaves this copy behind.
+   * A COPY, never a rename: a rename would leave a window with no index at all. Best effort — a
+   * failed backup never blocks the save.
+   */
+  private async backupBeforeEmptying(): Promise<void> {
+    try {
+      const raw = await fs.readFile(this.indexPath, 'utf-8')
+      const disk = JSON.parse(raw) as { entries?: unknown[]; projects?: unknown[] }
+      if ((disk.entries?.length ?? 0) === 0 && (disk.projects?.length ?? 0) === 0) return
+      const backup = path.join(platform().userDataDir, `${path.basename(this.indexPath)}.pre-empty-${Date.now()}`)
+      await writeFileAtomic(backup, raw)
+      console.warn(`[workspace] a save emptied a populated index; previous index kept at ${backup}`)
+    } catch { /* absent, unparsable or unwritable — nothing to keep, never block the save */ }
+  }
+
+  private async saveNow(workspace: Workspace, localOnly = false, kept: ReadonlySet<string> = new Set()): Promise<void> {
     if (!workspace.projects.length && !this.index) {
       // A store that never read the index may not replace a populated one with "no projects":
       // that is the boot-save wipe — load() failed transiently, the renderer hydrated zero
@@ -1452,6 +1644,7 @@ export class WorkspaceStore {
         if ((disk.entries?.length ?? 0) > 0 || (disk.projects?.length ?? 0) > 0) return
       } catch { /* absent or unparsable (loadInner sidelines corruption) — an empty write is fresh */ }
     }
+    if (!workspace.projects.length && this.index) await this.backupBeforeEmptying()
     // A governed project's content comes from the content authority, never from this (possibly
     // stale) copy of it. Applied BEFORE the split, so every leg below — the project file, the data
     // file, the index cache — writes the overlaid content. The authority reads the current content
@@ -1553,6 +1746,9 @@ export class WorkspaceStore {
     const folderFilesWritten = new Set<string>()
     for (const [cwd, candidate] of files) {
       const projectId = projectIdForCwd.get(cwd) ?? cwd
+      // A project the saving client never held (`withUnspokenProjects`): its folder file is left to
+      // whoever does hold it, and to the watcher.
+      if (kept.has(projectId)) continue
       const file = projectFilePath(cwd)
       const prevParsed = this.parsedLastWritten(file)
       if (prevParsed && sameProjectContent(prevParsed, candidate)) continue
@@ -1640,7 +1836,9 @@ export class WorkspaceStore {
       // Without that record the re-read would hand every just-deleted node straight back on the very
       // write that was supposed to remove it, and no node on an ssh project could ever be closed.
       this.recordLocalDeletions(e.id, previousCache?.nodes, e.cache.nodes)
-      if (localOnly) {
+      // Asked per entry, not once per save: the barrier's save can be queued while this one is
+      // in the middle of an earlier project's round trip (see `localSaveWaiting`).
+      if (localOnly || this.localSaveWaiting()) {
         // No network. An unreconciled entry is left for the next ordinary save to LOOK first (the
         // never-blind-write rule is untouched); a reconciled one that changed now owes its mirror.
         if (changedSinceLoad && this.reconciled.has(e.id)) this.unmirrored.add(e.id)
@@ -1664,7 +1862,7 @@ export class WorkspaceStore {
       // cache that had never seen the append, deleting it from both sides for good. The ~15s poll
       // only rescued the appends that happened to land outside its own window. The re-read costs one
       // extra round-trip per CHANGED save (an unchanged, already-mirrored save still reads nothing).
-      if (changedSinceLoad || this.unmirrored.has(e.id)) await this.mirrorSshCache(e)
+      if (changedSinceLoad || this.unmirrored.has(e.id)) await this.mirrorSshCache(e, { yieldToLocalSave: true })
     }
     // Tombstones are retired by a server read (`confirmClearedDeletions`), so a project that left
     // the index would keep its set for the rest of the run with nothing left to read it. Bound it.
@@ -1786,6 +1984,11 @@ export class WorkspaceStore {
     folderFilesWritten: ReadonlySet<string>
   ): Promise<void> {
     if (!previous) return
+    // A save that EMPTIES a populated index deletes nothing. It is far more often a client that
+    // holds no projects (a stale tab, a renderer whose load failed) than a user who deleted every
+    // project, and these data files are the ONLY copy of a cwd-less canvas. Litter is the right
+    // side to err on; `backupBeforeEmptying` has kept the index that references them.
+    if (!next.entries.length && previous.entries.length) return
     // Ids whose entry still keeps its content in a data file. An id that is live but no longer a
     // data ref left that storage — "Set folder…" bound it to a folder, or a folder-data-ref moved
     // its canvas back into the folder (issue #1145) — and its file is deleted too: same id, same
@@ -2165,6 +2368,10 @@ export class WorkspaceStore {
   private async refreshSshProjectNow(projectId: string, opts?: { pushIfStanding?: boolean }): Promise<Project | null> {
     const e = this.index?.entries.find((x) => x.id === projectId && x.ssh)
     if (!e?.ssh || !this.remoteIO) return null
+    // A POLL (`pushIfStanding: false`) that has not started stands aside for a waiting local-only
+    // save: it is a read nobody asked for, it runs again within seconds, and skipping it is the
+    // same as the tick that never fired. The connect-time reconcile is not a poll and always runs.
+    if (opts?.pushIfStanding === false && this.localSaveWaiting()) return null
     const revBefore = e.cache?.rev
     const adopted = await this.reconcileSsh(e, opts?.pushIfStanding ?? true)
     // Persist the index only when the reconcile moved something — a quiet poll must not churn
@@ -2493,9 +2700,8 @@ export class WorkspaceStore {
    * the entry by its identity TTL alone. Same three-entry-kind scan as `findNode`.
    * Consequence: ONE permanently unavailable local ref or one never-cached SSH project turns
    * existence pruning off for EVERY project, leaving only the 30-day identity TTL.
-   * It does NOT read `indexRebuiltThisRun` (R64/M2): for the mirror an index rebuilt from nothing is
-   * an answer, because a wrongly pruned identity costs one hook event to restore. Live links, whose
-   * "gone" is an irreversible revoke, ask `knownNodeIdsStrict`.
+   * An index rebuilt from nothing is an answer here: a wrongly pruned identity costs one hook event
+   * to restore.
    * Parses through `parsedLastWritten`, so a mirror flush re-parses no unchanged project.json.
    */
   knownNodeIds(): Set<string> | undefined {
@@ -2516,17 +2722,6 @@ export class WorkspaceStore {
       for (const n of nodes) if (n && typeof n.id === 'string') ids.add(n.id)
     }
     return ids
-  }
-
-  /**
-   * `knownNodeIds`, for a caller whose "not in any project" is IRREVERSIBLE — a live link, which a node
-   * gone ends and revokes server-side (R40). Also undefined for the rest of a run whose index was
-   * rebuilt from nothing (`indexRebuiltThisRun`, R44): an empty index written over a lost
-   * workspace.json is not a read of the projects it lost.
-   */
-  knownNodeIdsStrict(): Set<string> | undefined {
-    if (this.indexRebuiltThisRun) return undefined
-    return this.knownNodeIds()
   }
 
   /**
@@ -3154,7 +3349,7 @@ export class WorkspaceStore {
    * that exists nowhere else. Serializing our cache over it is a silent, permanent delete of a live
    * session — the canvas node is gone on both machines while the tmux session keeps running.
    */
-  private async mirrorSshCache(e: IndexEntryV3): Promise<void> {
+  private async mirrorSshCache(e: IndexEntryV3, opts: { yieldToLocalSave?: boolean } = {}): Promise<void> {
     // Handed to a hosted team: the server core is the only writer now. Together with
     // `reconcileSsh`'s guard this covers every `remoteIO.write`, whatever the caller checked.
     if (e.handedOffTo) return
@@ -3162,7 +3357,12 @@ export class WorkspaceStore {
     const rescued = await this.rescueRemoteNodes(e)
     // AFTER the rescue: it replaces e.cache with the merged copy, which is what must land.
     const content = serializeProjectFile(e.cache)
-    const ok = await this.remoteIO.write(e.id, e.ssh, content)
+    // Only a whole-workspace save asks (`yieldToLocalSave`): its write is the second round trip
+    // of this leg, and a local-only save that queued during the first is waiting on it. Not
+    // sending it is exactly a write that failed — owed, and the rescue is still announced below.
+    const ok = opts.yieldToLocalSave && this.localSaveWaiting()
+      ? false
+      : await this.remoteIO.write(e.id, e.ssh, content)
     if (ok) {
       this.recordMirrored(e.id, content)
       this.unmirrored.delete(e.id)

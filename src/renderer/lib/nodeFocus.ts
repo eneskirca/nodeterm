@@ -1,6 +1,7 @@
 import { getViewportForBounds, type Rect, type Viewport } from '@xyflow/system'
 import { rootPositionWith } from '@shared/root-position'
 
+import type { CameraFlight } from './cameraFlight'
 import { NO_INSETS, measurePinnedInsets, type RectLike, type ScreenInsets } from './pinnedInsets'
 import { measureMaximizeInsets } from './maximizeInsets'
 
@@ -239,4 +240,49 @@ export function viewportForNodeFocus(
   const centred = viewportForRect(rect, box.width, box.height, zoom, NO_INSETS)
   if (!centred) return null
   return clearOfPinnedPanels(centred, rect, box.width, box.height, measurePinnedInsets(box), zoom)
+}
+
+/** How long a camera travel takes: "go to node", a breadcrumb step, a minimap click. */
+export const CAMERA_TRAVEL_MS = 300
+
+/**
+ * Fly the camera to a node: the ONE place a "go to node" turns a rect into a camera move.
+ *
+ * `zoomToNode` is `settings.focusZoomToNode`. Off means "keep my zoom and only pan", and the zoom
+ * to keep is `flight.restingZoom()`, NEVER the live zoom: a travel is animated with a curve that
+ * pulls the zoom out mid-flight, so a second travel started before the first has landed would
+ * otherwise keep that pulled-out zoom for good (issue #1401; see `cameraFlight.ts`).
+ *
+ * No viewport (unknowable size, no pane yet) leaves the camera where it is.
+ */
+export function flyToNodeFocus(
+  flight: Pick<CameraFlight, 'flyTo' | 'restingZoom'>,
+  node: { data?: { premaxRect?: unknown } },
+  rect: Rect,
+  box: RectLike & { width: number; height: number },
+  zoomToNode: boolean
+): void {
+  const keepZoom = zoomToNode ? undefined : flight.restingZoom()
+  const viewport = viewportForNodeFocus(node, rect, box, keepZoom)
+  if (viewport) flight.flyTo(viewport, CAMERA_TRAVEL_MS)
+}
+
+/**
+ * Pan the camera so `point` (canvas coordinates) sits in the middle of the pane, keeping the zoom:
+ * the minimap click. The same rule as `flyToNodeFocus` with the zoom kept, for the same reason: a
+ * click that lands while a travel is still in the air must not freeze that travel's mid-flight zoom.
+ */
+export function flyToPoint(
+  flight: Pick<CameraFlight, 'flyTo' | 'restingZoom'>,
+  point: { x: number; y: number },
+  paneWidth: number,
+  paneHeight: number
+): void {
+  const viewport = viewportForRect(
+    { x: point.x, y: point.y, width: 0, height: 0 },
+    paneWidth,
+    paneHeight,
+    flight.restingZoom()
+  )
+  if (viewport) flight.flyTo(viewport, CAMERA_TRAVEL_MS)
 }

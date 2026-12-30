@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { useSshConn } from './sshConn'
 
 beforeEach(() => {
@@ -7,7 +7,94 @@ beforeEach(() => {
     earlyByProject: {},
     attachments: {},
     autoPermByProject: {},
-    remoteClaudeVersionByProject: {}
+    remoteClaudeVersionByProject: {},
+    statusByProject: {},
+    hookTunnelLostByProject: {},
+    readySinceByProject: {}
+  })
+})
+
+describe('useSshConn — live master status and hook-tunnel loss per scope', () => {
+  it('records the last status event and the tunnel verdict, per scope', () => {
+    const s = useSshConn.getState()
+    s.setStatus('p1', 'connected')
+    s.setHookTunnelLost('p1', true)
+    s.setStatus('p2', 'reconnecting')
+    expect(useSshConn.getState().statusByProject).toEqual({ p1: 'connected', p2: 'reconnecting' })
+    expect(useSshConn.getState().hookTunnelLostByProject).toEqual({ p1: true })
+    s.setHookTunnelLost('p1', false)
+    s.setStatus('p1', 'disconnected')
+    expect(useSshConn.getState().statusByProject.p1).toBe('disconnected')
+    expect(useSshConn.getState().hookTunnelLostByProject.p1).toBe(false)
+  })
+
+  describe('readySince — when the connection last BECAME ready', () => {
+    beforeEach(() => vi.useFakeTimers())
+    afterEach(() => vi.useRealTimers())
+
+    it('stamps every transition into connected, and only those', () => {
+      const s = useSshConn.getState()
+      vi.setSystemTime(1_000)
+      s.setStatus('p1', 'connected')
+      expect(useSshConn.getState().readySinceByProject.p1).toBe(1_000)
+      // A second `connected` (the remote claude probe's answer rides one) is not a return.
+      vi.setSystemTime(2_000)
+      s.setStatus('p1', 'connected')
+      expect(useSshConn.getState().readySinceByProject.p1).toBe(1_000)
+      // Laptop asleep → reconnecting → connected: a new ready time.
+      s.setStatus('p1', 'reconnecting')
+      vi.setSystemTime(3_000)
+      s.setStatus('p1', 'connected')
+      expect(useSshConn.getState().readySinceByProject.p1).toBe(3_000)
+    })
+
+    it('stamps the tunnel going from lost to verified, not the loss itself', () => {
+      const s = useSshConn.getState()
+      vi.setSystemTime(1_000)
+      s.setStatus('p1', 'connected')
+      vi.setSystemTime(2_000)
+      s.setHookTunnelLost('p1', true)
+      expect(useSshConn.getState().readySinceByProject.p1).toBe(1_000)
+      vi.setSystemTime(3_000)
+      s.setHookTunnelLost('p1', false)
+      expect(useSshConn.getState().readySinceByProject.p1).toBe(3_000)
+    })
+  })
+
+  it('a connect result seeds `connected` for a scope no event described, never over a real event', () => {
+    const s = useSshConn.getState()
+    s.setConn('p1', { controlPath: '/tmp/cm' })
+    expect(useSshConn.getState().statusByProject.p1).toBe('connected')
+    expect(useSshConn.getState().readySinceByProject.p1).toBeTypeOf('number')
+    // A result racing a newer `disconnected` must not resurrect the connection.
+    s.setStatus('p2', 'disconnected')
+    s.setConn('p2', { controlPath: '/tmp/cm2' })
+    expect(useSshConn.getState().statusByProject.p2).toBe('disconnected')
+  })
+
+  it('clear and clearAttachment drop the scope from the live maps', () => {
+    const s = useSshConn.getState()
+    for (const id of ['p1', 'att']) {
+      s.setStatus(id, 'connected')
+      s.setHookTunnelLost(id, true)
+    }
+    s.clear('p1')
+    s.clearAttachment('att')
+    const after = useSshConn.getState()
+    expect(after.statusByProject).toEqual({})
+    expect(after.hookTunnelLostByProject).toEqual({})
+    expect(after.readySinceByProject).toEqual({})
+  })
+
+  it('a repeated value is a no-op write (no re-render for every subscriber)', () => {
+    const s = useSshConn.getState()
+    s.setStatus('p1', 'connected')
+    const status = useSshConn.getState().statusByProject
+    s.setStatus('p1', 'connected')
+    expect(useSshConn.getState().statusByProject).toBe(status)
+    const lost = useSshConn.getState().hookTunnelLostByProject
+    s.setHookTunnelLost('p1', false)
+    expect(useSshConn.getState().hookTunnelLostByProject).toBe(lost)
   })
 })
 

@@ -12,6 +12,9 @@ import { createCursorMarkSvg } from '../lib/cursorMark'
 import { buildIndicator, orderIndicatorAgents } from './indicator'
 import { HUD_ROW_CAP, overflowLabel, splitPanelRows } from './panel-rows'
 import { percentText } from '../lib/usageFormat'
+import { applyReducedMotion, REDUCED_MOTION_QUERY } from '../lib/reducedMotion'
+import { systemMediaQuery } from '../lib/systemMediaQuery'
+import { resolveSystemPreference, type SystemPreference } from '@shared/system-preference'
 import codexPet from '../assets/pet-codex.webp'
 
 // Local mirror of the preload's HUD contract (src/preload/hud.ts) — kept self-contained so this
@@ -43,6 +46,7 @@ interface HudPush {
   notchCenterX: number
   hoverExpand: boolean
   percentMode?: 'used' | 'remaining' | 'tokens'
+  reduceMotion: SystemPreference
   // Placement (main's pure `hudPlacement`, docs/notch-hud.md): the shape, and where the collapsed
   // capsule / expanded panel sit. The renderer draws EXACTLY these — it decides nothing itself.
   fused: boolean
@@ -110,12 +114,18 @@ let showAllRows = false
 const HOVER_OPEN_MS = 180
 let hoverTimer: number | undefined
 
+// A small grow under the pointer (owner: "üzerine gelince biraz daha genişlesin"), so the capsule
+// answers the hover before the dwell opens the panel — and is the only feedback when hover-expand
+// is off. A class, not `:hover`: the window is click-through until this very event, and forwarded
+// moves are what we can rely on, not the CSS hover state. Drawn by `.hud-capsule.hovering`.
 capsule.addEventListener('pointerenter', () => {
+  capsule.classList.add('hovering')
   window.hud.setIgnoreMouse(false)
   window.clearTimeout(hoverTimer)
   if (hoverExpand) hoverTimer = window.setTimeout(() => setExpanded(true), HOVER_OPEN_MS)
 })
 capsule.addEventListener('pointerleave', () => {
+  capsule.classList.remove('hovering')
   window.clearTimeout(hoverTimer)
   window.hud.setIgnoreMouse(true)
   if (expanded) setExpanded(false)
@@ -492,7 +502,22 @@ function applyPlacement(push: HudPush): void {
   if (typeof push.panelWidth === 'number') rs.setProperty('--panel-width', `${push.panelWidth}px`)
 }
 
+const motionQuery = systemMediaQuery(REDUCED_MOTION_QUERY)
+let motionPreference: SystemPreference = 'system'
+function syncMotion(): void {
+  applyReducedMotion(document.documentElement, resolveSystemPreference(motionPreference, motionQuery?.matches ?? false))
+}
+motionQuery?.addEventListener('change', syncMotion)
+syncMotion()
+
+function setMotionPreference(next: SystemPreference): void {
+  if (next === motionPreference) return
+  motionPreference = next
+  syncMotion()
+}
+
 window.hud.onRows((push: HudPush) => {
+  setMotionPreference(push.reduceMotion)
   applyGeometry(push)
   render(push.rows ?? [])
 })

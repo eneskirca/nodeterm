@@ -1561,6 +1561,87 @@ describe('SshProjectManager', () => {
       expect(onStatus.mock.calls.filter(([e]) => e.hookTunnelVerified === false)).toHaveLength(1)
     })
 
+    describe('hookTunnelSuspect: the first failed probe is told to the renderer, with no banner', () => {
+      // The banner waits for two failed probes and never shows for a loss the repair heals. Hook
+      // events posted while the tunnel was dead are lost all the same, so Eco's idle evidence has
+      // to be distrusted from the FIRST failure: without this signal a node whose turn started in
+      // that window keeps reading `done`, and the sweep asks a working CLI to exit.
+      const suspectEvents = (onStatus: ReturnType<typeof vi.fn>): unknown[] =>
+        onStatus.mock.calls.map(([e]) => e).filter((e) => e.hookTunnelSuspect !== undefined)
+      const statusOf = (mgr: SshProjectManager): ReturnType<typeof vi.fn> =>
+        (mgr as unknown as { r: { onStatus: ReturnType<typeof vi.fn> } }).r.onStatus
+
+      it('a loss the repair heals at once: suspect, then cleared, and still no banner event', async () => {
+        let dead = 0
+        vi.spyOn(console, 'warn').mockImplementation(() => {})
+        const mgr = makeVerifiedMgr(vi.fn(), () => (dead-- > 0 ? '000' : '204'))
+        const onStatus = statusOf(mgr)
+        await mgr.connect('p1', conn, '/remote/cwd')
+        onStatus.mockClear()
+        dead = 1
+        await mgr.connect('p1', conn, '/remote/cwd')
+        expect(suspectEvents(onStatus)).toEqual([
+          { projectId: 'p1', status: 'connected', hookTunnelSuspect: true },
+          { projectId: 'p1', status: 'connected', hookTunnelSuspect: false }
+        ])
+        expect(onStatus.mock.calls.filter(([e]) => e.hookTunnelVerified !== undefined)).toEqual([])
+      })
+
+      it('a failed probe AND a failed repair: suspect stays up until a later probe answers', async () => {
+        // Not a countdown: the repair also tries the loopback-TCP fallback, so "the repair fails"
+        // means every verify fails until the tunnel is declared back.
+        let alive = true
+        vi.spyOn(console, 'warn').mockImplementation(() => {})
+        const mgr = makeVerifiedMgr(vi.fn(), () => (alive ? '204' : '000'))
+        const onStatus = statusOf(mgr)
+        await mgr.connect('p1', conn, '/remote/cwd')
+        onStatus.mockClear()
+        alive = false
+        await mgr.connect('p1', conn, '/remote/cwd')
+        expect(suspectEvents(onStatus)).toEqual([{ projectId: 'p1', status: 'connected', hookTunnelSuspect: true }])
+        alive = true
+        await mgr.connect('p1', conn, '/remote/cwd')
+        expect(suspectEvents(onStatus)).toEqual([
+          { projectId: 'p1', status: 'connected', hookTunnelSuspect: true },
+          { projectId: 'p1', status: 'connected', hookTunnelSuspect: false }
+        ])
+      })
+
+      it('a fresh establish that verifies clears a standing suspect (or Eco would stay off for good)', async () => {
+        let alive = true
+        vi.spyOn(console, 'warn').mockImplementation(() => {})
+        const mgr = makeVerifiedMgr(vi.fn(), () => (alive ? '204' : '000'))
+        const onStatus = statusOf(mgr)
+        await mgr.connect('p1', conn, '/remote/cwd')
+        alive = false
+        await mgr.connect('p1', conn, '/remote/cwd')
+        onStatus.mockClear()
+        // The reuse branch never gets to answer: the project is torn down and dialed again.
+        await mgr.disconnect('p1')
+        alive = true
+        await mgr.connect('p1', conn, '/remote/cwd')
+        expect(suspectEvents(onStatus)).toEqual([{ projectId: 'p1', status: 'connected', hookTunnelSuspect: false }])
+      })
+
+      it('is an edge: a streak of failures says it once, and a healthy reuse says nothing', async () => {
+        let alive = true
+        vi.spyOn(console, 'warn').mockImplementation(() => {})
+        const mgr = makeVerifiedMgr(vi.fn(), () => (alive ? '204' : '000'))
+        const onStatus = statusOf(mgr)
+        await mgr.connect('p1', conn, '/remote/cwd')
+        onStatus.mockClear()
+        await mgr.connect('p1', conn, '/remote/cwd')
+        expect(suspectEvents(onStatus)).toEqual([])
+        alive = false
+        await mgr.connect('p1', conn, '/remote/cwd')
+        await mgr.connect('p1', conn, '/remote/cwd')
+        await mgr.connect('p1', conn, '/remote/cwd')
+        expect(suspectEvents(onStatus)).toEqual([{ projectId: 'p1', status: 'connected', hookTunnelSuspect: true }])
+        // The banner's own two-strike event is unchanged, and comes after the suspect one.
+        expect(onStatus.mock.calls.filter(([e]) => e.hookTunnelVerified === false)).toHaveLength(1)
+      })
+    })
+
     it('rebinds the forward on repair — the endpoint is re-advertised, not merely re-probed', async () => {
       // The whole failure is a master with no `-R`, so a repair that did not call `-O forward`
       // would leave every hook POST dying exactly as before while reporting success.
@@ -3319,5 +3400,53 @@ describe('SshProjectManager — remote codex --no-daemon probe', () => {
     await mgr.connect('p1', conn)
     await new Promise((r) => setTimeout(r, 20))
     expect(answered(events)).toBeUndefined()
+  })
+})
+
+// The phone launches Claude on this host itself and may add `--session-id` only when the HOST's CLI
+// takes it (an unknown option makes claude exit). The answer rides the pushed agent-status slice;
+// this is where it is learned.
+describe('SshProjectManager — remote claude --session-id probe', () => {
+  function mgrWithClaudeHelp(answer: string) {
+    const run = vi.fn(async (args: string[]) => {
+      const cmd = args.join(' ')
+      if (cmd.includes('__NT_CLAUDE_SID__')) return { code: 0, stdout: `Welcome yes\n${answer}` }
+      if (cmd.includes('printf %s')) return { code: 0, stdout: '/home/u' }
+      return { code: 0, stdout: '' }
+    })
+    const mgr = new SshProjectManager({
+      userDataDir: '/ud',
+      spawnMaster: vi.fn(() => ({ kill: vi.fn(), on: vi.fn() })),
+      run,
+      runScp: vi.fn(async () => ({ code: 0 })),
+      getHook: () => ({ port: 1, token: 't', version: '1' }),
+      onStatus: () => {}
+    })
+    return { mgr, run }
+  }
+  const probed = (run: { mock: { calls: unknown[][] } }): boolean =>
+    run.mock.calls.some((c) => (c[0] as string[]).join(' ').includes('__NT_CLAUDE_SID__'))
+
+  it('answers true once the host\'s own claude advertised the flag', async () => {
+    const { mgr } = mgrWithClaudeHelp('__NT_CLAUDE_SID__yes__NT_CLAUDE_SID_END__')
+    expect(mgr.remoteClaudeSessionIdFlagFor('p1')).toBe(false) // not connected ⇒ unknown ⇒ no flag
+    await mgr.connect('p1', conn)
+    await vi.waitFor(() => expect(mgr.remoteClaudeSessionIdFlagFor('p1')).toBe(true))
+  })
+
+  it('an older host claude answers false', async () => {
+    const { mgr, run } = mgrWithClaudeHelp('__NT_CLAUDE_SID__no__NT_CLAUDE_SID_END__')
+    await mgr.connect('p1', conn)
+    await vi.waitFor(() => expect(probed(run)).toBe(true))
+    await new Promise((r) => setTimeout(r, 20))
+    expect(mgr.remoteClaudeSessionIdFlagFor('p1')).toBe(false)
+  })
+
+  it('no markers (no claude on the host, a failed probe) stays unknown — the phone keeps its bare command', async () => {
+    const { mgr, run } = mgrWithClaudeHelp('')
+    await mgr.connect('p1', conn)
+    await vi.waitFor(() => expect(probed(run)).toBe(true))
+    await new Promise((r) => setTimeout(r, 20))
+    expect(mgr.remoteClaudeSessionIdFlagFor('p1')).toBe(false)
   })
 })

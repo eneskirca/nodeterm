@@ -338,6 +338,12 @@ describe('outbound filter: deny by default for non-editors', () => {
     expect(filterOutboundEvent(shared, ctx('viewer'))).toBe(true)
   })
 
+  it('no viewer or commenter receives a desktop host\'s tab-bar nudge (it is a seat\'s, issue #1507)', () => {
+    const nudge = JSON.stringify({ t: 'ev', channel: IPC.relaySeatTabsChanged, args: [] })
+    expect(filterOutboundEvent(nudge, ctx('viewer'))).toBe(false)
+    expect(filterOutboundEvent(nudge, ctx('commenter'))).toBe(false)
+  })
+
   it('per-project channels are filtered by the project in their name', () => {
     expect(filterOutboundEvent(ev(IPC.boardLogChanged('P'), 'P'), ctx('viewer'))).toBe(true)
     expect(filterOutboundEvent(ev(IPC.boardLogChanged('Q'), 'Q'), ctx('viewer'))).toBe(false)
@@ -377,6 +383,12 @@ describe('outbound filter: deny by default for non-editors', () => {
   it('an unread clear names a node', () => {
     expect(filterOutboundEvent(ev(IPC.agentUnreadClear, 'n1'), ctx('viewer'))).toBe(true)
     expect(filterOutboundEvent(ev(IPC.agentUnreadClear, 'n2'), ctx('viewer'))).toBe(false)
+  })
+
+  it('a Remote Control update reaches a non-editor only for a shared node, like agent:status', () => {
+    expect(filterOutboundEvent(ev(IPC.agentRemoteControl, { nodeId: 'n1', sessionId: 's', on: true }), ctx('viewer'))).toBe(true)
+    expect(filterOutboundEvent(ev(IPC.agentRemoteControl, { nodeId: 'n2', sessionId: 's', on: true }), ctx('viewer'))).toBe(false)
+    expect(filterOutboundEvent(ev(IPC.agentRemoteControl, { sessionId: 's', on: true }), ctx('commenter'))).toBe(false)
   })
 
   it('an unattributable message is dropped for a non-editor, never guessed', () => {

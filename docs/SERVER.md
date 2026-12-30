@@ -12,14 +12,39 @@ unchanged. It boots the same Electron-free core services (`src/core/`) through a
 
 ## Quickstart
 
-Host requirements: Linux, or macOS 12 Monterey or newer. Building the server runs the same
-`esbuild` binary Vite uses, and that binary needs macOS 12+ (see **Build from source** in the
-README) — a Big Sur Mac cannot build or run the Server Edition, but any browser on it can open
-one hosted elsewhere.
+Host requirements:
+
+- **Linux, or macOS 12 Monterey or newer.** Building the server runs the same `esbuild` binary
+  Vite uses, and that binary needs macOS 12+ (see **Build from source** in the README) — a Big
+  Sur Mac cannot build or run the Server Edition, but any browser on it can open one hosted
+  elsewhere.
+- **Node.js 22** with npm (what CI and the Docker image run), plus the C toolchain node-pty's
+  native build needs (`make`, `gcc`/`g++`, `python3`). On Debian/Ubuntu:
+  `sudo apt install -y build-essential python3`. On Fedora/RHEL:
+  `sudo dnf install -y make gcc gcc-c++ python3`.
+- **tmux.** It is what keeps a terminal's session alive across a server restart. The server
+  starts without it, but every terminal then falls back to a plain shell that ends with the
+  server process — no continuity. `sudo apt install -y tmux` (or your distro's package).
+
+On a Linux host, from a checkout of the repo:
 
 ```bash
-npm run server:dev
+npm ci --ignore-scripts   # dependencies only — skips the desktop app's Electron postinstall
+npm rebuild node-pty      # compile the terminal's native module for this Node
+npm run server:dev        # build the renderer + server bundle, then start the server
 ```
+
+`--ignore-scripts` is deliberate. The repo's `postinstall` belongs to the desktop app: it runs
+`electron-rebuild`, which downloads Electron's headers from `electronjs.org` and compiles the
+native modules for Electron. A headless server needs none of that, and on a network that blocks
+that host a plain `npm install` fails there. These are the same two commands the
+[installer](#one-line-install) and the [Dockerfile](#docker--dokploy) run. One thing they leave
+unbuilt is `smart-whisper`, the native module behind on-device [dictation](#dictation): dictating
+then answers "Local whisper is unavailable" instead of transcribing.
+
+On **macOS**, install with a plain `npm install` instead, as **Build from source** in the README
+describes. The two commands above would skip `scripts/patch-node-pty.mjs`, which that
+`postinstall` applies to fix a descriptor leak in node-pty's macOS spawn path.
 
 `server:dev` runs `npm run build` (renderer + core) then `npm run server:build`
 (bundles `src/server/main.ts` → `out/server/main.cjs` via esbuild) and finally
@@ -37,7 +62,10 @@ nodeterm-server listening on http 127.0.0.1:8443
 
 Open that URL, choose a password (min 8 chars), and you're signed in. The setup
 token is single-use and lives only in memory (never written to disk), so it's
-regenerated if the process restarts before setup completes.
+regenerated if the process restarts before setup completes. A link printed before a
+restart opens a page that sends you back to the console for the newest one. A password
+that is too short brings the form back with the reason, and the same link still works.
+Once a password exists the setup page is closed: it says so and links to the sign-in page.
 
 ### Headless setup (no interactive setup URL)
 
@@ -84,6 +112,16 @@ Binding a **non-loopback** host (anything other than `127.0.0.1` / `localhost` /
 `::1`) **without** `--insecure-http` is refused at startup — plain HTTP on a public
 interface would leak the session cookie. The intended deployment is loopback-bound
 behind a TLS-terminating reverse proxy (see [TLS](#tls-reverse-proxy)).
+
+### If the project list is ever emptied
+
+A save that leaves `workspace.json` with no projects first copies the previous list to
+`workspace.json.pre-empty-<timestamp>` in the data dir, and deletes none of the canvas files under
+`inline-projects/`. That holds for an accident and for deleting every project on purpose, and the
+copies are never removed automatically. To bring the projects back: stop the server, keep a copy of
+the current `workspace.json` if projects were created since, copy the newest
+`workspace.json.pre-empty-<timestamp>` over `workspace.json`, and start the server. The desktop app
+keeps the same files in its user-data dir (see [uninstall.md](uninstall.md)).
 
 ## Headless notification host
 
@@ -186,12 +224,33 @@ serves many SSH projects slowly accumulates **detached** agent sessions nobody w
 to — a field report counted 95 sessions holding 34 GB of idle `claude` processes. Every
 nodeterm-server (headless or serving) runs a **session budget** (`src/core/session-budget.ts`, the
 tmux counterpart of the renderer's WebGL budget): every 10 minutes it sweeps the local
-`node-terminal` **and** SSH-remote `nodeterm-rmt` sockets and reaps the **least-recently-active
+`node-terminal` **and** legacy SSH-remote `nodeterm-rmt` sockets and reaps the **least-recently-active
 detached** `nt-*` sessions when
 
 - host **available memory** drops below a watermark (default 10% of RAM, floor 1 GB) — the
   primary, pressure-driven trigger; or
-- the **detached session count** exceeds a cap (default 48) — the accumulation backstop.
+- the count of **this instance's own** detached sessions exceeds a cap (default: a quarter of host
+  RAM divided by a nominal session, between 8 and 48; 48 on macOS) — the accumulation backstop.
+
+**The cap covers only sessions this instance spawned.** The socket is shared: a desktop whose SSH
+project lives on this host, a phone, or a second nodeterm on the same machine keep their sessions on
+it too, and for a desktop "detached" may only mean that the laptop is asleep. Those sessions are
+neither counted nor taken by the cap, on either socket; real pressure (memory, or pty devices) can
+still reap them. A session is another instance's when its tmux environment carries an
+`SSH_CONNECTION` or a `NODETERM_HOOK_ENDPOINT` that is not this process's own. Each reap logs one
+line that names the term that fired and its figures (`reason: 2 over the cap (…)`, `reason: memory
+pressure, …`, `reason: pty pressure`).
+
+Two consequences to know:
+
+- **Run the server as a service, not by hand from a desktop's SSH terminal.** Started that way it
+  carries the same `SSH_CONNECTION` as that desktop, so the desktop's plain terminals count as the
+  server's own: the cap counts them and can reap them. (Its agent sessions are still told apart by
+  their hook endpoint.) The installer's systemd service does not have this problem.
+- **Leftover sessions on the legacy `nodeterm-rmt` socket are no longer cleaned while memory is
+  healthy.** They arrived over SSH, so they are another instance's, and only real pressure reaps
+  them. To clear abandoned ones yourself, list them with `tmux -L nodeterm-rmt ls` and end each with
+  `tmux -L nodeterm-rmt kill-session -t '=<name>'`.
 
 **Attached sessions are never touched**, a grace window (default 6 h since last activity) protects
 recent work, kills are re-verified against a fresh listing, and each sweep reaps at most a small
@@ -206,7 +265,7 @@ The reaper's counterpart for a human: `startSessionMemoryService` (`src/core/ses
 is booted here too, beside the reaper in `src/server/index.ts`, and `window.nodeTerminal.sessionMemory`
 has a **real** ws-bridge implementation (not a stub). So the browser gets the bottom-left RAM pill and
 the per-session breakdown, and both describe **the machine the server is served from**: its
-`/proc/meminfo`, its `node-terminal` / `nodeterm-rmt` tmux sockets, its process table. Full write-up:
+`/proc/meminfo`, its `node-terminal` (and legacy `nodeterm-rmt`) tmux sockets, its process table. Full write-up:
 `docs/session-memory.md`.
 
 **An SSH project's scope answers `ok:false` — "could not measure" — and that is deliberate.** The
@@ -631,7 +690,7 @@ Consequences worth knowing:
   browser driving here at all. See `src/server/control-unsupported.ts`.
   The agent-messaging verbs (`send`/`reply`/`notify`) are verified-only. When Server control is
   enabled they additionally require process-local proof that the caller spawned the target in this
-  run; with control disabled they receive `control-unsupported-on-this-edition`.
+  run (a `reply` may also go to the node that spawned the caller); with control disabled they receive `control-unsupported-on-this-edition`.
 - The **`ptyDestroy` tail-teardown** — *resolved in Phase 3c.* Phase 3b left this skipped
   (agent tails self-cleared only on `SessionEnd`, so a node closed *without* one left an
   idle file-tail); the server now untracks agent tails on node close, at desktop parity.
@@ -674,7 +733,8 @@ opens is the host, not the canvas. Enable it on a host where you would be conten
 agents a shell.
 
 Ownership is intentionally narrower than the desktop confirmation UI: an agent may mutate, message,
-or close only a node it opened during the current Server process run. Link, group, rename, color,
+or close only a node it opened during the current Server process run (one exception: a `reply` to
+the node that opened it). Link, group, rename, color,
 sticky updates, dependency targets, message delivery, and close validate their complete target set
 before any write or PTY kill; an unowned member refuses the whole operation. Queued messages repeat
 the creator check at flush time in addition to the existing verified and per-project switch gates.

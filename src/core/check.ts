@@ -1,6 +1,6 @@
 // Polls the backend /v1/check feed from the main process (so the renderer CSP stays 'self').
 // Successor to the static announcements.json: returns targeted messages for the announcement
-// banner AND the mandatory-update policy for the Update Card. It also carries the anonymous
+// banner, one-time popups (`popups`), AND the mandatory-update policy for the Update Card. It also carries the anonymous
 // install id (deviceId + os/arch/version), which the backend upserts into `devices` as a
 // passive active-install counter — so the version distribution reflects EVERY install, not only
 // the (few) that also opt into the telemetry ping. It also states the plan (`pro` | `free`) so a
@@ -12,20 +12,24 @@
 // only while it is); that answer reaches core through `onCheckAnswer`, not through CheckResult.
 // Nothing personal is sent and the client IP is never stored server-side; a hard opt-out is still
 // DO_NOT_TRACK / NODETERM_TELEMETRY_DISABLED.
+import { createHash } from 'node:crypto'
 import { platform } from './platform'
 import { getDeviceId } from './device-id'
 import { isPremium } from './license'
-import type { Announcement, UpdatePolicy } from '../shared/types'
+import type { Announcement, PopupAnnouncement, UpdatePolicy } from '../shared/types'
 
 const API_BASE = process.env.NODETERM_API_BASE || 'https://api.nodeterm.dev'
 const CACHE_MS = 5 * 60 * 1000
 
 export interface CheckResult {
   messages: Announcement[]
+  /** One-time popups. The server sends them under their own key so that a build reading only
+   *  `messages` (every one before this, and mobile) never receives one as a recurring banner. */
+  popups: PopupAnnouncement[]
   update: UpdatePolicy
 }
 
-const EMPTY: CheckResult = { messages: [], update: { minSupported: null, mandatory: false } }
+const EMPTY: CheckResult = { messages: [], popups: [], update: { minSupported: null, mandatory: false } }
 
 // Same build + DO_NOT_TRACK gate as telemetry: dev never hits the prod API unless a local
 // server is targeted explicitly. Deliberately NOT gated on the in-app telemetry toggle: this
@@ -41,17 +45,27 @@ function allowed(): boolean {
 function sanitize(data: unknown): CheckResult {
   if (!data || typeof data !== 'object') return EMPTY
   const d = data as Record<string, unknown>
-  const rawMessages = Array.isArray(d.messages) ? d.messages : []
-  const messages: Announcement[] = rawMessages
-    .filter((m): m is Record<string, unknown> => !!m && typeof m === 'object')
-    .filter((m) => typeof m.id === 'string' && typeof m.title === 'string')
-    .map((m) => ({
-      id: m.id as string,
-      title: m.title as string,
-      body: typeof m.body === 'string' ? m.body : undefined,
-      url: typeof m.url === 'string' && /^https?:\/\//.test(m.url) ? m.url : undefined,
-      level: m.level === 'success' || m.level === 'warning' ? m.level : 'info'
-    }))
+  const items = (raw: unknown): Record<string, unknown>[] =>
+    (Array.isArray(raw) ? raw : [])
+      .filter((m): m is Record<string, unknown> => !!m && typeof m === 'object')
+      .filter((m) => typeof m.id === 'string' && typeof m.title === 'string')
+  const toMessage = (m: Record<string, unknown>): Announcement => ({
+    id: m.id as string,
+    title: m.title as string,
+    body: typeof m.body === 'string' ? m.body : undefined,
+    url: typeof m.url === 'string' && /^https?:\/\//.test(m.url) ? m.url : undefined,
+    level: m.level === 'success' || m.level === 'warning' ? m.level : 'info'
+  })
+  const messages = items(d.messages).map(toMessage)
+  const popups = items(d.popups).map((m): PopupAnnouncement => {
+    const p: PopupAnnouncement = toMessage(m)
+    const label = typeof m.ctaLabel === 'string' ? m.ctaLabel.trim() : ''
+    if (label) p.ctaLabel = label.slice(0, CTA_LABEL_MAX)
+    // A closed set: an action this build does not know is no action, never a guess at one.
+    if (m.action === 'upgrade') p.action = 'upgrade'
+    if (typeof m.image === 'string' && IMAGE_HASH.test(m.image)) p.image = m.image
+    return p
+  })
   const u = (d.update ?? {}) as Record<string, unknown>
   const update: UpdatePolicy = {
     minSupported: typeof u.minSupported === 'string' ? u.minSupported : null,
@@ -63,10 +77,15 @@ function sanitize(data: unknown): CheckResult {
     update.notes = u.notes.slice(0, NOTES_MAX)
     update.latestVersion = u.latestVersion.slice(0, 64)
   }
-  return { messages, update }
+  return { messages, popups, update }
 }
 
 const NOTES_MAX = 16 * 1024
+const CTA_LABEL_MAX = 40
+const IMAGE_HASH = /^[0-9a-f]{64}$/
+/** The largest popup picture this build takes; the admin console refuses more on upload. */
+const IMAGE_MAX_BYTES = 2 * 1024 * 1024
+const IMAGE_TIMEOUT_MS = 20_000
 
 /** Test seam: the sanitizer is the whole contract with the feed's shape. */
 export const sanitizeCheckForTest = sanitize
@@ -193,10 +212,10 @@ export async function fetchCheck(): Promise<CheckResult> {
   // or was fetched with the toggle off, is reused exactly as before.
   const countNowKnown = cache?.countOwed === true && Object.hasOwn(count.param, 'openProjects')
   if (cache && cache.plan === plan && now - cache.at < CACHE_MS && !countNowKnown) return cache.data
-  // A failed read keeps the last good answer, except the messages it fetched for another plan.
-  // The update policy does not depend on the plan, so it survives.
+  // A failed read keeps the last good answer, except the messages and popups it fetched for another
+  // plan. The update policy does not depend on the plan, so it survives.
   const fallback = (): CheckResult =>
-    !cache ? EMPTY : cache.plan === plan ? cache.data : { messages: [], update: cache.data.update }
+    !cache ? EMPTY : cache.plan === plan ? cache.data : { messages: [], popups: [], update: cache.data.update }
   try {
     const q = new URLSearchParams({
       deviceId: getDeviceId(),
@@ -224,5 +243,60 @@ export async function fetchCheck(): Promise<CheckResult> {
     return data
   } catch {
     return fallback()
+  }
+}
+
+/** The type the bytes say. A closed set, so nothing else can reach a `data:` URL. */
+function imageMime(b: Uint8Array): string | null {
+  const starts = (at: number, sig: number[]): boolean => sig.every((x, i) => b[at + i] === x)
+  if (starts(0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return 'image/png'
+  if (starts(0, [0xff, 0xd8, 0xff])) return 'image/jpeg'
+  if (starts(0, [0x52, 0x49, 0x46, 0x46]) && starts(8, [0x57, 0x45, 0x42, 0x50])) return 'image/webp'
+  return null
+}
+
+/** The body up to `max` bytes, or null past it. Read in chunks: `content-length` is only a claim. */
+async function readCapped(body: ReadableStream<Uint8Array>, max: number): Promise<Buffer | null> {
+  const reader = body.getReader()
+  const chunks: Uint8Array[] = []
+  let size = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) return Buffer.concat(chunks)
+    size += value.length
+    if (size > max) {
+      await reader.cancel()
+      return null
+    }
+    chunks.push(value)
+  }
+}
+
+let lastImage: { sha256: string; url: string } | null = null
+
+/**
+ * A popup's picture as a `data:` URL (the renderer CSP's `img-src` takes no network source), or null
+ * when it cannot be had. The feed only ever names a hash, never a URL, so it cannot point this at
+ * another host; the bytes must match that hash and be an image. No install id goes with it.
+ * The latest is kept: a popup waiting its turn asks again every few minutes.
+ */
+export async function fetchPopupImage(sha256: string): Promise<string | null> {
+  if (!IMAGE_HASH.test(sha256) || !allowed()) return null
+  if (lastImage?.sha256 === sha256) return lastImage.url
+  const ctrl = new AbortController()
+  const t = setTimeout(() => ctrl.abort(), IMAGE_TIMEOUT_MS)
+  try {
+    const res = await fetch(`${API_BASE}/v1/message-image/${sha256}`, { signal: ctrl.signal, redirect: 'error' })
+    if (!res.ok || !res.body) return null
+    const bytes = await readCapped(res.body, IMAGE_MAX_BYTES)
+    if (!bytes || createHash('sha256').update(bytes).digest('hex') !== sha256) return null
+    const mime = imageMime(bytes)
+    if (!mime) return null
+    lastImage = { sha256, url: `data:${mime};base64,${bytes.toString('base64')}` }
+    return lastImage.url
+  } catch {
+    return null
+  } finally {
+    clearTimeout(t)
   }
 }

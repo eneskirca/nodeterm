@@ -344,6 +344,12 @@ export const EDITOR_ONLY: ReadonlySet<string> = new Set<string>([
   IPC.ptySendText,
   IPC.ptySendChatPrompt,
   IPC.ptySendToEmptyPrompt,
+  // Carrying a draft between the ⌘M composer and the input box types into, or clears, the pane.
+  IPC.ptyPutChatDraft,
+  IPC.ptyTakeChatDraft,
+  // The composer's screen poll; only an editor has a composer.
+  IPC.ptyReadChatScreen,
+  IPC.ptyInterruptChat,
   IPC.ptyPaneOwner,
   // A host filesystem path, not a view of the terminal — a viewer's file links keep the node cwd.
   IPC.ptyPaneCwd,
@@ -486,6 +492,13 @@ export const EDITOR_ONLY: ReadonlySet<string> = new Set<string>([
   IPC.relayHostedPeerPending,
   IPC.relayHostedPendingClosed,
   IPC.relayHostedSharedChanged,
+  // A DESKTOP host's tab-bar nudge to its Team Access seats (issue #1507, renderer `buildSeatApi`).
+  // Never a hosted team's: the host addresses it only to peers it serves its whole workspace to
+  // (whole-workspace-peers.ts), and every hosted member is served under this policy, so none is on
+  // that list — an Editor included, whose outbound filter would otherwise pass it. It has no
+  // VIEW_EVENTS entry, so a viewer or commenter is refused it here as well. Listed so the guard
+  // sees a decision, not a gap.
+  IPC.relaySeatTabsChanged,
   // Server→client events (see the doc comment): what a non-editor receives is VIEW_EVENTS.
   IPC.workspaceMigrated,
   IPC.workspaceCorruptRecovered,
@@ -500,6 +513,7 @@ export const EDITOR_ONLY: ReadonlySet<string> = new Set<string>([
   IPC.agentStatus,
   IPC.agentUnreadClear,
   IPC.agentSubagentActivity,
+  IPC.agentRemoteControl,
   IPC.presenceSync,
   IPC.presencePeer
 ])
@@ -558,6 +572,8 @@ export const VIEW_EVENTS: Readonly<Record<string, EventCheck>> = Object.freeze({
     return typeof toolUseId === 'string' && sharedNode(owners?.get(toolUseId), ctx)
   },
   [IPC.agentUnreadClear]: (a, ctx) => sharedNode(a[0], ctx),
+  // Claude Remote Control on/off for one node (core/remote-control-scan.ts), judged by its node.
+  [IPC.agentRemoteControl]: (a, ctx) => sharedNode(field(a[0], 'nodeId'), ctx),
   // Both carry a whole Project document.
   [IPC.workspaceExternalChange]: (a, ctx) => sharedProject(field(a[0], 'id'), ctx),
   [IPC.workspaceServerChange]: (a, ctx) => sharedProject(field(a[0], 'id'), ctx),

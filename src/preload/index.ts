@@ -7,7 +7,6 @@ import type { RecentConversationsRequest } from '../shared/recent-conversations'
 import type { OpenLinkChoice, OpenLinkPrompt } from '../shared/open-link'
 import type {
   CanvasMutation,
-  CanvasState,
   NodeTerminalApi,
   Project,
   PtyCreateOptions,
@@ -28,7 +27,6 @@ import type {
 } from '../shared/types'
 import type { ClientId, PeerDiff, PeerIdentity, PeerState } from '../shared/presence'
 import type { ProjectConsentRequest, ProjectSetupEvent } from '../shared/project-settings'
-import type { WatchChatMessage, WatchLinkNotice, WatchLinkView } from '../shared/watch-link-types'
 import type { DevPortForwardRequest, DevPortsQuery } from '../shared/dev-ports'
 
 // Fan a single ipcRenderer listener per channel out to many renderer subscribers. Without
@@ -83,10 +81,6 @@ const subscribeProjectSetupConsentDismiss = subscribe<[{ requestId: string }]>(
 // payload carries the projectId, fanned out the same way — nobody broadcasts it yet (Task 2), but
 // the renderer cache subscribes ahead of the emitter.
 const subscribeProjectTrustChanged = subscribe<[{ projectId: string }]>(IPC.projectTrustChanged)
-// Live links: owner-only pushes from core (the node chip, the popover and Settings all listen).
-const subscribeWatchLinkState = subscribe<[WatchLinkView[]]>(IPC.watchLinkState)
-const subscribeWatchLinkChat = subscribe<[string, WatchChatMessage]>(IPC.watchLinkChat)
-const subscribeWatchLinkNotice = subscribe<[WatchLinkNotice]>(IPC.watchLinkNotice)
 
 const api: NodeTerminalApi = {
   pty: {
@@ -115,6 +109,11 @@ const api: NodeTerminalApi = {
       ipcRenderer.invoke(IPC.ptySendChatPrompt, persistKey, text, agentId),
     sendToEmptyPrompt: (persistKey, text, agentId) =>
       ipcRenderer.invoke(IPC.ptySendToEmptyPrompt, persistKey, text, agentId),
+    readChatScreen: (persistKey, agentId) => ipcRenderer.invoke(IPC.ptyReadChatScreen, persistKey, agentId),
+    interruptChat: (persistKey, agentId, sentText) =>
+      ipcRenderer.invoke(IPC.ptyInterruptChat, persistKey, agentId, sentText),
+    putChatDraft: (persistKey, agentId, text) => ipcRenderer.invoke(IPC.ptyPutChatDraft, persistKey, agentId, text),
+    takeChatDraft: (persistKey, agentId) => ipcRenderer.invoke(IPC.ptyTakeChatDraft, persistKey, agentId),
     tmuxStatus: () => ipcRenderer.invoke(IPC.ptyTmuxStatus),
     paneCommand: (persistKey, opts) => ipcRenderer.invoke(IPC.ptyPaneCommand, persistKey, opts),
     paneCwd: (persistKey) => ipcRenderer.invoke(IPC.ptyPaneCwd, persistKey),
@@ -565,7 +564,9 @@ const api: NodeTerminalApi = {
     }
   },
   announcements: {
-    fetch: () => ipcRenderer.invoke(IPC.announcementsFetch)
+    fetch: () => ipcRenderer.invoke(IPC.announcementsFetch),
+    popups: () => ipcRenderer.invoke(IPC.announcementsPopups),
+    popupImage: (sha256: string) => ipcRenderer.invoke(IPC.announcementsPopupImage, sha256)
   },
   usage: {
     fetch: (accountId?: string) => ipcRenderer.invoke(IPC.usageFetch, accountId),
@@ -657,6 +658,11 @@ const api: NodeTerminalApi = {
       ipcRenderer.on(IPC.contextUpdate, handler)
       return () => ipcRenderer.removeListener(IPC.contextUpdate, handler)
     },
+    onRemoteControl: (listener) => {
+      const handler = (_e: unknown, payload: Parameters<typeof listener>[0]) => listener(payload)
+      ipcRenderer.on(IPC.agentRemoteControl, handler)
+      return () => ipcRenderer.removeListener(IPC.agentRemoteControl, handler)
+    },
     ensure: (sessionId, cwd, accountId, nodeId, agentId) =>
       ipcRenderer.send(IPC.contextEnsure, sessionId, cwd, accountId, nodeId, agentId)
   },
@@ -714,8 +720,8 @@ const api: NodeTerminalApi = {
     clearGatewayCredential: () => ipcRenderer.invoke(IPC.agentGatewayCredentialClear)
   },
   chat: {
-    readTranscript: (sessionId, cwd, accountId, nodeId, agentId, page) =>
-      ipcRenderer.invoke(IPC.chatReadTranscript, sessionId, cwd, accountId, nodeId, agentId, page),
+    readTranscript: (sessionId, cwd, accountId, nodeId, agentId, page, subagent) =>
+      ipcRenderer.invoke(IPC.chatReadTranscript, sessionId, cwd, accountId, nodeId, agentId, page, subagent),
     transcriptExists: (sessionId, accountId, nodeId) =>
       ipcRenderer.invoke(IPC.transcriptExists, sessionId, accountId, nodeId),
     catalog: (nodeId, agentId, accountId, cwd) => ipcRenderer.invoke(IPC.chatCatalog, nodeId, agentId, accountId, cwd)
@@ -1062,23 +1068,6 @@ const api: NodeTerminalApi = {
       ipcRenderer.on(IPC.stationHandoverChanged, handler)
       return () => ipcRenderer.removeListener(IPC.stationHandoverChanged, handler)
     }
-  },
-  // Live links (src/core/watch-link/service.ts). Owner-only IPC; the service answers this window.
-  watchLink: {
-    create: (req) => ipcRenderer.invoke(IPC.watchLinkCreate, req),
-    list: () => ipcRenderer.invoke(IPC.watchLinkList),
-    revoke: (linkId) => ipcRenderer.invoke(IPC.watchLinkRevoke, linkId),
-    revokeAll: () => ipcRenderer.invoke(IPC.watchLinkRevokeAll),
-    kick: (linkId, viewerId) => ipcRenderer.invoke(IPC.watchLinkKick, linkId, viewerId),
-    sendChat: (linkId, text) => ipcRenderer.invoke(IPC.watchLinkChatSend, linkId, text),
-    chatHistory: (linkId) => ipcRenderer.invoke(IPC.watchLinkChatHistory, linkId),
-    setControl: (linkId, enabled) => ipcRenderer.invoke(IPC.watchLinkSetControl, linkId, enabled),
-    setPassword: (linkId, password) => ipcRenderer.invoke(IPC.watchLinkSetPassword, linkId, password),
-    allowControl: (linkId) => ipcRenderer.invoke(IPC.watchLinkAllowControl, linkId),
-    controlSupport: (nodeId) => ipcRenderer.invoke(IPC.watchLinkControlSupport, nodeId),
-    onState: subscribeWatchLinkState,
-    onChat: subscribeWatchLinkChat,
-    onNotice: subscribeWatchLinkNotice
   }
 }
 

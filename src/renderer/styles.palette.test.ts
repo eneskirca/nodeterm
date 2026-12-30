@@ -206,7 +206,7 @@ describe('Liquid Glass accessibility fallbacks', () => {
   })
 
   it('Reduce Motion holds every state glow still', () => {
-    const all = CSS.split('@media (prefers-reduced-motion: reduce) {').slice(1).join('')
+    const all = CSS.split("@scope (:root[data-nt-reduce-motion='on']) {").slice(1).join('')
     for (const state of ['unread', 'working', 'attention']) {
       const rule = all.slice(all.indexOf(`.react-flow__node:has(.term-node.${state})::after {`))
       expect(rule.slice(0, rule.indexOf('}')), state).toContain('animation: none')
@@ -238,7 +238,7 @@ describe('needs-you under Liquid Glass is an inner light', () => {
 
   it('holds still when the window is idle and under Reduce Motion', () => {
     expect(rule(`:root[data-nt-glass='on'][data-nt-window='idle'] .react-flow__node:has(.term-node.attention)::before`)).toContain('animation: none')
-    const reduced = CSS.slice(CSS.lastIndexOf('@media (prefers-reduced-motion: reduce) {'))
+    const reduced = CSS.slice(CSS.lastIndexOf("@scope (:root[data-nt-reduce-motion='on']) {"))
     expect(reduced).toContain(before)
     expect(reduced).toContain('animation: none')
   })
@@ -265,7 +265,15 @@ describe('terminal glass blur', () => {
     expect(chain.indexOf('blur(')).toBe(0)
     // Only the colour-matrix squeeze may follow it: it moves no pixels, so it cannot bring back the
     // sharp rim band a reference filter ahead of blur() caused (visual QA C1).
-    expect(chain.trim().replace(/ var\(--glass-frost,\)$/, '').endsWith('var(--glass-refract)')).toBe(true)
+    expect(chain.trim().replace(/ var\(--glass-frost,\)$/, '').endsWith('var(--glass-refract,)')).toBe(true)
+  })
+
+  // Refraction is opt-in: App.tsx sets `--glass-refract` inline only left of the Readable tick
+  // (glassRefractionOn). A stylesheet default would switch the costliest filter back on at every
+  // slider position, Tinted included, where it bends nothing.
+  it('the stylesheet never turns refraction on by itself', () => {
+    expect(CSS).not.toMatch(/--glass-refract\s*:/)
+    expect(CSS).not.toMatch(/var\(--glass-refract\)/)
   })
 
   it('terminal glass flattens the backdrop luminance toward Tinted, and not at Clear', () => {

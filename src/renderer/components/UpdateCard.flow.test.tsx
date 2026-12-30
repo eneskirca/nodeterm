@@ -8,7 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { UpdateCard, POLICY_REFRESH_MS, POLICY_RETRY_MS } from './UpdateCard'
 import { runPendingUpdate, usePendingUpdate } from '../state/pendingUpdate'
 import { LAST_SEEN_VERSION_KEY } from '../lib/releaseNotes'
-import type { UpdatePolicy } from '@shared/types'
+import { useSettings } from '../state/settings'
+import { DEFAULT_SETTINGS, type UpdateInfo, type UpdatePolicy } from '@shared/types'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -23,7 +24,7 @@ let container: HTMLDivElement
 let root: ReturnType<typeof createRoot>
 let policies: Array<UpdatePolicy | Error>
 let version: string
-let staged: { version: string; notes: string } | null
+let staged: UpdateInfo | null
 const restart = vi.fn()
 const check = vi.fn()
 
@@ -45,6 +46,7 @@ beforeEach(() => {
   version = '0.5.0'
   staged = null
   usePendingUpdate.setState({ pending: null })
+  useSettings.setState({ settings: DEFAULT_SETTINGS })
   try {
     window.localStorage.clear()
   } catch {
@@ -263,5 +265,34 @@ describe('a renderer that loads after the one-time announcement', () => {
     mount()
     await flush()
     expect(text()).toBe('')
+  })
+})
+
+describe('automatic updates switched off (issue #898)', () => {
+  it('a renderer that missed the announcement asks for it and shows the Download card', async () => {
+    staged = { version: '0.6.0', notes: '', manual: true }
+    mount()
+    await flush()
+    expect(text()).toContain('nodeterm v0.6.0 is available')
+    expect(button('Restart to update')).toBeUndefined()
+  })
+
+  it('a download that finished anyway does not promise an install on quit', async () => {
+    useSettings.setState({ settings: { ...DEFAULT_SETTINGS, autoInstallUpdates: false } })
+    mount()
+    await flush()
+    act(() => fire.downloaded({ version: '0.6.0', notes: '' }))
+    expect(text()).toContain('is ready')
+    expect(text()).not.toContain('installs automatically')
+    expect(button('Restart to update')).toBeTruthy()
+  })
+
+  it('mandatory: the title-bar button opens the download page instead of checking again', async () => {
+    policies = [{ minSupported: '0.6.0', mandatory: true }]
+    mount()
+    await flush()
+    act(() => fire.available({ version: '0.6.0', notes: '', manual: true }))
+    expect(text()).toContain('Update required')
+    expect(usePendingUpdate.getState().pending).toEqual({ kind: 'manual', version: '0.6.0' })
   })
 })
