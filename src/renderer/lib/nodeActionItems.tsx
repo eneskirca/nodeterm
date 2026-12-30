@@ -52,12 +52,12 @@ import { drivingNodeIds, useBrowserLease } from '../state/browserLease'
 import type { ModelDiscoveryStatus } from '../state/modelGateway'
 import { useSettings } from '../state/settings'
 import { useSystemAccount } from '../state/systemAccount'
-import { useSystemCodexAccount } from '../state/systemCodexAccount'
+import { refreshSystemCodexFor, systemCodexDisplayFor } from '../state/systemCodexAccount'
 import {
   addSelectionToGroup,
   canToggleCollapse,
   selectedRootIds,
-  systemAccountDisplay,
+  systemAccountDisplayOn,
   type CanvasNode
 } from '../state/workspace'
 import { clearEnvEligibility, restartEligibility, restartSessionId } from '../terminal/agent-restart'
@@ -90,7 +90,6 @@ export type NodeActionId =
   | 'collapse'
   | 'markdown-view'
   | 'refresh-terminal'
-  | 'live-link'
   | 'branch'
   | 'transfer'
   | 'restart'
@@ -147,7 +146,6 @@ export const BOARD_NODE_ACTION_IDS = [
   'colors',
   'icon',
   'refresh-terminal',
-  'live-link',
   'restart',
   'switch-model',
   'switch-account',
@@ -155,8 +153,8 @@ export const BOARD_NODE_ACTION_IDS = [
 ] as const satisfies readonly NodeActionId[]
 
 /**
- * The card MODAL's actions menu. The modal header already has search, dictate, AI name, color,
- * icon and live link, and its terminal has its own refresh (it re-attaches only the modal's own
+ * The card MODAL's actions menu. The modal header already has search, dictate, AI name, color
+ * and icon, and its terminal has its own refresh (it re-attaches only the modal's own
  * pty, which is a different action from the canvas node's `respawnNonce` bump), so only the
  * session-management sections are offered here.
  */
@@ -214,7 +212,6 @@ export interface NodeActionCtx {
   toggleCollapseNodes: (ids: string[]) => void
   toggleMarkdown: (ids: string[]) => void
   reloadTerminals: (ids: string[]) => void
-  liveLinkMenuItems: (nodeId: string) => MenuItem[]
   branchClaude: (nodeId: string, opts?: { at?: { x: number; y: number } }) => Promise<unknown>
   transferConversation: TransferConversationHandler
   restartAgentNode: (
@@ -473,9 +470,6 @@ export function buildNodeActionSections(
             ]
           : []
     },
-    // Share live link… — single terminal only; disabled with its reason where it cannot
-    // work, hideable as `live-link` (the shared builder applies both).
-    { id: 'live-link', items: anyTerminal && ids.length === 1 ? ctx.liveLinkMenuItems(ids[0]) : [] },
     // Conversation actions — Branch, Transfer ▸ (targets, then models), Restart ▸, Pause — sit
     // together below the view actions, each ONE row: the per-target Transfer list and the six-odd
     // restart variants used to be spliced in flat, which made an agent node's menu run off screen.
@@ -588,15 +582,18 @@ function bulkSwitchAccountRows(ids: string[], ctx: NodeActionCtx): MenuItem[] {
   // No account beyond the system one to move to: nothing to offer (the single-node row says the same).
   if (targets.length === 0) return []
   // The system row names what it means: on one machine, that machine's own system account (the
-  // single-node row's wording); across several, each node's own machine's.
+  // single-node row's wording, from the same helper — an SSH host's is the host's login, never
+  // this machine's label or email); across several, each node's own machine's.
   const hostKeys = new Set(claude.map((n) => n.hostKey || undefined))
   const onlyHost = hostKeys.size === 1 ? [...hostKeys][0] : null
   const systemLabel =
     onlyHost === null
       ? 'System account (each machine)'
-      : onlyHost
-        ? `System account (${onlyHost})`
-        : systemAccountDisplay(settingsNow.systemAccountLabel, useSystemAccount.getState().email)
+      : systemAccountDisplayOn(
+          onlyHost,
+          { label: settingsNow.systemAccountLabel, email: useSystemAccount.getState().email },
+          onlyHost ? useSystemAccount.getState().remoteEmails[onlyHost] : undefined
+        )
   const row = (id: string | undefined, label: string): MenuItem => ({
     label,
     icon: <AgentIcon agentId="claude" />,
@@ -931,9 +928,11 @@ export function buildAccountSwitchRows(nodeId: string, ctx: NodeActionCtx): Menu
           const currentAccountId = (n?.data.accountId as string | undefined) || undefined
           // The system row names the machine it is on: an SSH node's is the HOST's
           // `~/.claude`, whose identity this machine's system email says nothing about.
-          const systemLabel = hostKey
-            ? `System account (${hostKey})`
-            : systemAccountDisplay(settingsNow.systemAccountLabel, useSystemAccount.getState().email)
+          const systemLabel = systemAccountDisplayOn(
+            hostKey,
+            { label: settingsNow.systemAccountLabel, email: useSystemAccount.getState().email },
+            hostKey ? useSystemAccount.getState().remoteEmails[hostKey] : undefined
+          )
           const row = (id: string | undefined, label: string): MenuItem => {
             const isCurrent = (id || undefined) === currentAccountId
             return {
@@ -980,12 +979,11 @@ export function buildAccountSwitchRows(nodeId: string, ctx: NodeActionCtx): Menu
           const hostKey = n?.data.ssh ? sshHostKey(n.data.ssh as SshServer) : undefined
           const onMachine = codexAll.filter((a) => !a.pending && (hostKey ? a.host === hostKey : !a.host))
           if (onMachine.length === 0) return []
+          refreshSystemCodexFor(hostKey, ctx.connectedProjectIdForHost)
           const currentAccountId = (n?.data.accountId as string | undefined) || undefined
           // The system row names ITS machine: an SSH node's is the host's own `~/.codex`, whose
           // login this machine's system email says nothing about.
-          const systemCodexLabel = hostKey
-            ? (useSystemCodexAccount.getState().remoteEmails[hostKey] ?? `System account (${hostKey})`)
-            : systemAccountDisplay(undefined, useSystemCodexAccount.getState().email)
+          const systemCodexLabel = systemCodexDisplayFor(hostKey)
           const row = (id: string | undefined, label: string): MenuItem => {
             const isCurrent = (id || undefined) === currentAccountId
             const sel = codexAccountSelectable(id, onMachine, ctx.connectedProjectIdForHost)
@@ -1033,7 +1031,6 @@ export interface OffCanvasCtxInput {
   cursorModels: () => GatewayModel[]
   /** The project's write router (Canvas `nodeWritesFor(projectId)`). */
   writes: Pick<NodeWrites, 'setColor' | 'pickIcon'>
-  liveLinkMenuItems: (nodeId: string) => MenuItem[]
   connectedProjectIdForHost: (host?: string) => string | undefined
   /** Raised by every row that needs the live canvas. None of them is on a board today
    *  (`BOARD_NODE_ACTION_IDS`); this keeps the day one is added from failing in silence. */
@@ -1082,7 +1079,6 @@ export function offCanvasNodeActionCtx(o: OffCanvasCtxInput): NodeActionCtx {
     toggleCollapseNodes: refuse,
     toggleMarkdown: refuse,
     reloadTerminals: refuse,
-    liveLinkMenuItems: o.liveLinkMenuItems,
     branchClaude: refuseLater,
     transferConversation: refuse,
     restartAgentNode: refuseLater,

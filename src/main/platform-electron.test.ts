@@ -160,6 +160,23 @@ describe('electronPlatform + relay peers', () => {
     })
   })
 
+  it('denies a relay peer usage:refresh, which would start the Claude CLI on this machine', async () => {
+    // The refresh button's channel has core run `claude` to renew an expired managed/linked login
+    // (core/usage/claude-login-renewal.ts). A peer must be stopped before the handler.
+    const p = electronPlatform()
+    const reached: unknown[] = []
+    p.handle('usage:refresh', (accountId: unknown) => {
+      reached.push(accountId)
+      return 'must-not-run'
+    })
+    expect(await p.dispatch(PEER, { t: 'req', id: 11, method: 'usage:refresh', args: ['acct'] })).toEqual({
+      t: 'res', id: 11, ok: false,
+      error: { code: 'E_FORBIDDEN', message: 'host-control method is not available to relay peers' }
+    })
+    p.cast(PEER, 'usage:refresh', ['acct'])
+    expect(reached).toEqual([])
+  })
+
   it('clientIds = webContents ids ++ peer ids', () => {
     const p = electronPlatform()
     h.clientIds = [5]
@@ -237,24 +254,6 @@ describe('electronPlatform + relay peers', () => {
     warn.mockRestore()
   })
 
-  it('a QUIET peer gets no broadcast and is not a client, but is reachable and counts as watching', () => {
-    const p = electronPlatform()
-    h.clientIds = [1]
-    const loud = peerSink()
-    const quiet = peerSink()
-    registerPeerSink(PEER, loud.sink)
-    registerPeerSink(PEER + 1, quiet.sink, { quiet: true, selfPaced: true })
-
-    p.broadcast('presence:peer', { op: 'join' })
-    expect(loud.text).toHaveLength(1)
-    expect(quiet.text).toEqual([])
-    expect(p.clientIds()).toEqual([1, PEER])
-    expect(p.quietClientIds?.()).toEqual([PEER + 1])
-
-    p.sendTo(PEER + 1, 'watch:meta', {})
-    expect(JSON.parse(quiet.text[0]!).channel).toBe('watch:meta')
-  })
-
   it('the main window hears a broadcast exactly once, however many peers are registered', () => {
     // The desktop host's agent events (agent:status, agent:subagent-activity, context:update) ride
     // broadcast so a joined team tab hears them; the host's own window must not hear them twice.
@@ -270,17 +269,14 @@ describe('electronPlatform + relay peers', () => {
     }
     const a = peerSink()
     const b = peerSink()
-    const quiet = peerSink()
     registerPeerSink(PEER, a.sink)
     registerPeerSink(PEER + 1, dead)
-    registerPeerSink(PEER + 2, quiet.sink, { quiet: true, selfPaced: true })
     registerPeerSink(PEER + 3, b.sink)
 
     p.broadcast('agent:status', { nodeId: 'n1', kind: 'state', state: 'working' })
     expect(h.sent).toEqual([{ channel: 'agent:status', args: [{ nodeId: 'n1', kind: 'state', state: 'working' }] }])
     expect(a.text).toHaveLength(1)
     expect(b.text).toHaveLength(1)
-    expect(quiet.text).toEqual([])
     warn.mockRestore()
   })
 

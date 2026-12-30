@@ -50,7 +50,7 @@ beforeEach(() => {
   document.body.innerHTML = ''
   setSkillSharing = vi.fn(async (_id: string, _on: boolean) => ok())
   ;(window as unknown as { nodeTerminal: unknown }).nodeTerminal = {
-    usage: { fetch: async () => null },
+    usage: { fetch: async () => null, onUpdate: () => () => {} },
     ssh: { list: async () => [] },
     codexAccounts: { systemIdentity: async () => null, identity: async () => null },
     claudeAccounts: { setSkillSharing },

@@ -21,14 +21,18 @@ import {
 } from '../lib/sessionList'
 import { sidebarEmptyState, sidebarFilterKeyAction } from '../lib/sidebarFilter'
 import { SessionRow } from './SessionRow'
-import { projectSessionSource } from './LiveLinkChip'
+import { SubagentRows } from './SubagentRows'
 import { ProjectGlyph } from './ProjectGlyph'
 import { ClosedHistorySection } from './ClosedHistorySection'
+import { closedGroupCollapseKey, groupClosedHistory } from '../lib/closedHistory'
 import { IconBellFilled, IconCircleCheck, IconClose, IconPin } from './icons'
 import { useProjects } from '../state/projects'
 import { useSettings } from '../state/settings'
 import { useAgentStatusLookup } from '../session/agent-status-lookup'
+import { isRemoteProjectId } from '../session/session'
 import { useSessionNaming } from '../state/sessionNaming'
+import { useAgentNodes } from '../state/agentNodes'
+import { fanoutWorksFor, parseWorkingFanoutSig, workingFanoutSigOf } from '../lib/completionAlert'
 import { ProjectBranch } from './ProjectBranch'
 import { useDragAutoScroll } from '../lib/dragAutoScroll'
 
@@ -151,6 +155,19 @@ export function SessionsSidebar(props: SessionsSidebarProps): JSX.Element | null
   const projectIds = useMemo(() => projects.map((p) => p.id), [projects])
   const statusFor = useAgentStatusLookup(projectIds)
   const namingById = useSessionNaming((s) => s.byId)
+  // A session whose own turn ended while its background subagents still work reads Running, not
+  // Idle: its hook state alone says `done`. Same "positively working" rule as the completion alert's
+  // quiet gate, so the row and the chime agree on whether the fan-out is finished. Subscribed as a
+  // primitive signature, so only a change in WHICH sessions have working subagents rebuilds the list
+  // (computed once per card map, and not at all while the sidebar is closed).
+  // Relay tabs are left out, like their subagent rows: their nodes have no cards in this store, and
+  // a team tab can share a node id with the local SSH project it serves.
+  const fanoutSig = useAgentNodes((s) => (open ? workingFanoutSigOf(s.byId) : ''))
+  const fanoutFor = useMemo(() => {
+    const fanout = parseWorkingFanoutSig(fanoutSig)
+    return (projectId: string, nodeId: string, sessionId: string | undefined): boolean =>
+      !isRemoteProjectId(projectId) && fanoutWorksFor(fanout, nodeId, sessionId)
+  }, [fanoutSig])
 
   const [filter, setFilter] = useState('')
   const [statusNow, setStatusNow] = useState(() => Date.now())
@@ -189,17 +206,19 @@ export function SessionsSidebar(props: SessionsSidebarProps): JSX.Element | null
   // case), and the O(projects × nodes) rebuild re-ran on every agent hook event otherwise.
   const groups = useMemo(
     () =>
-      open ? buildSessionList(projects, liveActiveNodes, activeProjectId, statusFor, filter) : [],
-    [open, projects, liveActiveNodes, activeProjectId, statusFor, filter]
+      open
+        ? buildSessionList(projects, liveActiveNodes, activeProjectId, statusFor, filter, fanoutFor)
+        : [],
+    [open, projects, liveActiveNodes, activeProjectId, statusFor, filter, fanoutFor]
   )
   // Status-grouped sections (only computed in status mode — flattens all projects' sessions by
   // live agent status so attention floats to the top). Same inputs as `groups`.
   const statusSections = useMemo(
     () =>
       open && grouping === 'status'
-        ? buildStatusList(projects, liveActiveNodes, activeProjectId, statusFor, filter)
+        ? buildStatusList(projects, liveActiveNodes, activeProjectId, statusFor, filter, fanoutFor)
         : [],
-    [open, grouping, projects, liveActiveNodes, activeProjectId, statusFor, filter]
+    [open, grouping, projects, liveActiveNodes, activeProjectId, statusFor, filter, fanoutFor]
   )
   /**
    * The list came back with nothing in it — in EITHER grouping mode. "Nothing here" and "nothing
@@ -230,7 +249,12 @@ export function SessionsSidebar(props: SessionsSidebarProps): JSX.Element | null
     const current = useSettings.getState().settings.sidebarCollapsedItems
     const pruned = pruneCollapsedItems(
       current,
-      new Set([...liveCollapseKeys(groups), HISTORY_COLLAPSE_KEY]),
+      new Set([
+        ...liveCollapseKeys(groups),
+        HISTORY_COLLAPSE_KEY,
+        // Closed-history groups: one per project that still has something to reopen.
+        ...groupClosedHistory(allProjects).map((g) => closedGroupCollapseKey(g.projectId))
+      ]),
       key
     )
     useSettings.getState().update({
@@ -238,6 +262,10 @@ export function SessionsSidebar(props: SessionsSidebarProps): JSX.Element | null
     })
   }
   const historyCollapsed = collapsedItems[HISTORY_COLLAPSE_KEY] ?? false
+  const closedGrouping = useSettings((s) =>
+    // settings.json is hand-editable: anything but 'project' is the flat list, never an empty one.
+    s.settings.sidebarClosedGrouping === 'project' ? 'project' : 'time'
+  )
 
   // Drop-target wiring shared by the project header (ungroup) and group sub-headers (add).
   // Only reacts while dragging a session that belongs to the same project.
@@ -314,7 +342,6 @@ export function SessionsSidebar(props: SessionsSidebarProps): JSX.Element | null
       >
         <SessionRow
           row={row}
-          liveLinkSource={projectSessionSource(projectId)}
           onClick={() => props.onFocusNode(row.id)}
           onClose={() => props.onCloseSession(projectId, row.id)}
           onRename={(title) => props.onRenameSession(projectId, row.id, title)}
@@ -326,6 +353,10 @@ export function SessionsSidebar(props: SessionsSidebarProps): JSX.Element | null
             setDropKey(null)
           }}
         />
+        {/* The node's subagents, the same cards the canvas draws for it (nothing for a node with
+            none). Never for a relay / team tab's node: its subagents are the host's, and the
+            local card store does not describe them. */}
+        {!isRemoteProjectId(projectId) && <SubagentRows parentNodeId={row.id} />}
       </div>
     )
   }
@@ -510,7 +541,6 @@ export function SessionsSidebar(props: SessionsSidebarProps): JSX.Element | null
     <div key={row.id} className="ss-rowdrop">
       <SessionRow
         row={row}
-        liveLinkSource={projectSessionSource(row.projectId!)}
         onClick={() => props.onFocusNode(row.id)}
         onClose={() => props.onCloseSession(row.projectId!, row.id)}
         onRename={(title) => props.onRenameSession(row.projectId!, row.id, title)}
@@ -520,6 +550,7 @@ export function SessionsSidebar(props: SessionsSidebarProps): JSX.Element | null
         onDragEnd={() => {}}
         stateAgeLabel={sessionStateAgeLabel(row.statusUpdatedAt, statusNow, row.statusClock)}
       />
+      {!isRemoteProjectId(row.projectId!) && <SubagentRows parentNodeId={row.id} />}
     </div>
   )
 
@@ -789,6 +820,11 @@ export function SessionsSidebar(props: SessionsSidebarProps): JSX.Element | null
         onReopenSession={props.onReopenClosedSession}
         onDiscardSession={props.onDiscardClosedSession}
         onOpenTranscript={props.onOpenClosedTranscript}
+        mode={closedGrouping}
+        onModeChange={(m) => updateSettings({ sidebarClosedGrouping: m })}
+        query={filter}
+        isGroupCollapsed={(id) => collapsedItems[closedGroupCollapseKey(id)] ?? false}
+        onToggleGroup={(id, c) => toggleCollapse(closedGroupCollapseKey(id), c)}
       />
     </aside>
   )

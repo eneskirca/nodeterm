@@ -10,6 +10,7 @@ import {
 } from '@renderer/lib/glassContrast'
 import { useGlassA11y } from '@renderer/lib/useGlassA11y'
 import { showCanvasDots } from '@renderer/lib/canvasDots'
+import { pulseBoardRunning } from '@renderer/lib/boardRunningPulse'
 import {
   defaultWallpaper,
   GRADIENT_WALLPAPERS,
@@ -27,7 +28,8 @@ import { SearchableRow } from '../SearchableRow'
 import { FieldRow } from '../FieldRow'
 import { GlassSlider } from '../GlassSlider'
 import { Switch } from '@renderer/ui/Switch'
-import { SegmentedPill } from '@renderer/ui/SegmentedPill'
+import { SystemPreferenceToggle } from '@renderer/ui/SystemPreferenceToggle'
+import { normalizeSystemPreference } from '@shared/system-preference'
 import {
   HIDEABLE_HEADER_BUTTONS,
   HIDEABLE_MENU_ITEMS,
@@ -59,9 +61,13 @@ import { SectionReset } from '../SectionReset'
 import { APPEARANCE_RESET_KEYS } from '@renderer/lib/settingsReset'
 
 const ROWS = {
-  appTheme: {
-    title: 'Appearance',
-    keywords: ['appearance', 'theme', 'light', 'dark', 'mode', 'colour', 'color', 'chrome', 'liquid', 'glass', 'blur', 'translucent', 'frosted']
+  colorTheme: {
+    title: 'Color theme',
+    keywords: ['appearance', 'theme', 'light', 'dark', 'mode', 'colour', 'chrome', 'color scheme', 'system preference']
+  },
+  liquidGlass: {
+    title: 'Liquid Glass',
+    keywords: ['appearance', 'theme', 'glass', 'wallpaper', 'blur', 'translucent', 'frosted']
   },
   uiScale: {
     title: 'UI scale',
@@ -117,6 +123,14 @@ const ROWS = {
   canvasDots: {
     title: 'Show grid dots',
     keywords: ['grid', 'dots', 'dot', 'canvas', 'background', 'pattern']
+  },
+  reduceMotion: {
+    title: 'Reduce Motion',
+    keywords: ['animation', 'motion', 'accessibility', 'system preference']
+  },
+  boardRunningPulse: {
+    title: 'Pulse RUNNING on board cards',
+    keywords: ['running', 'badge', 'chip', 'board', 'kanban', 'card', 'animation', 'motion', 'pulse', 'static']
   },
   resumeCard: {
     title: 'Resume card',
@@ -499,12 +513,15 @@ function WallpaperPicker(): React.JSX.Element {
 }
 
 export function AppearanceSection({ isActive }: { isActive: boolean }): React.JSX.Element {
-  const appTheme = useSettings((s) => s.settings.appTheme)
+  const liquidGlass = isLiquidGlass(useSettings((s) => s.settings.appTheme))
+  const darkMode = normalizeSystemPreference(useSettings((s) => s.settings.appDarkMode))
   const accent = useSettings((s) => s.settings.accent)
   const hiddenNodeMenuItems = useSettings((s) => s.settings.hiddenNodeMenuItems)
   const hiddenHeaderButtons = useSettings((s) => s.settings.hiddenHeaderButtons)
   const showResumeCard = useSettings((s) => s.settings.showResumeCard)
   const canvasDots = useSettings((s) => s.settings.canvasDots)
+  const boardRunningPulse = useSettings((s) => s.settings.boardRunningPulse)
+  const reduceMotion = normalizeSystemPreference(useSettings((s) => s.settings.reduceMotion))
   const glassSlider = resolveGlassSlider(useSettings((s) => s.settings.glassTint))
   const glassA11y = useGlassA11y()
   const glassLocked = glassA11y.reduceTransparency || glassA11y.moreContrast
@@ -516,9 +533,9 @@ export function AppearanceSection({ isActive }: { isActive: boolean }): React.JS
   // Glass over plain black reads as a dark theme with smudges, so choosing Liquid Glass with no
   // wallpaper also picks one. Only when there is none: a wallpaper the user chose is never
   // replaced, and re-checked after the (possibly slow, first-run thumbnail) stills listing.
-  const chooseAppTheme = async (v: typeof appTheme): Promise<void> => {
-    update({ appTheme: v })
-    if (!isLiquidGlass(v)) return
+  const setLiquidGlass = async (enabled: boolean): Promise<void> => {
+    update({ appTheme: enabled ? 'liquid-glass' : 'auto' })
+    if (!enabled) return
     const hasWallpaper = () =>
       normalizeWallpaper(useSettings.getState().settings.desktopWallpaper).kind !== 'none'
     if (hasWallpaper()) return
@@ -535,31 +552,42 @@ export function AppearanceSection({ isActive }: { isActive: boolean }): React.JS
       isActive={isActive}
       searchEntries={ENTRIES}
     >
-      <SearchableRow {...ROWS.appTheme}>
+      <SearchableRow {...ROWS.colorTheme}>
         <FieldRow
-          label="Appearance"
-          description={
-            'Follow terminal matches the theme picked in Settings → Terminal. Liquid Glass does too, and frosts the whole interface over the desktop wallpaper, without window colour accents.' +
-            (isLiquidGlass(appTheme)
-              ? ' Regular text keeps 4.5:1 contrast on glass; secondary text and coloured output can fade over bright wallpaper.'
-              : '')
-          }
+          label="Color theme"
+          description="Choose Light or Dark, or follow your system appearance."
           control={
-            <SegmentedPill
-              value={appTheme}
-              options={[
-                { value: 'auto', label: 'Follow terminal' },
-                { value: 'dark', label: 'Dark' },
-                { value: 'light', label: 'Light' },
-                { value: 'liquid-glass', label: 'Liquid Glass' }
-              ]}
-              onChange={(v) => void chooseAppTheme(v)}
-              ariaLabel="Appearance"
+            <SystemPreferenceToggle
+              kind="theme"
+              value={darkMode}
+              onChange={(value) => update({ appDarkMode: value })}
+              ariaLabel="Color theme"
             />
           }
         />
       </SearchableRow>
-      {isLiquidGlass(appTheme) && (
+      <SearchableRow {...ROWS.reduceMotion}>
+        <FieldRow
+          label="Reduce Motion"
+          description="Limit motion in the nodeterm window or follow your system’s accessibility setting."
+          control={
+            <SystemPreferenceToggle
+              kind="motion"
+              value={reduceMotion}
+              onChange={(value) => update({ reduceMotion: value })}
+              ariaLabel="Reduce Motion"
+            />
+          }
+        />
+      </SearchableRow>
+      <SearchableRow {...ROWS.liquidGlass}>
+        <FieldRow
+          label="Liquid Glass"
+          description="Show the wallpaper through translucent app surfaces."
+          control={<Switch checked={liquidGlass} onChange={setLiquidGlass} ariaLabel="Liquid Glass" />}
+        />
+      </SearchableRow>
+      {liquidGlass && (
         <SearchableRow {...ROWS.glassTint}>
           <FieldRow
             label="Glass"
@@ -582,7 +610,7 @@ export function AppearanceSection({ isActive }: { isActive: boolean }): React.JS
           />
         </SearchableRow>
       )}
-      {isLiquidGlass(appTheme) && (
+      {liquidGlass && (
         <SearchableRow {...ROWS.glassBlurWhileMoving}>
           <FieldRow
             label="Keep blur while moving"
@@ -666,6 +694,19 @@ export function AppearanceSection({ isActive }: { isActive: boolean }): React.JS
               checked={showCanvasDots(canvasDots)}
               onChange={(v) => update({ canvasDots: v })}
               ariaLabel="Show grid dots"
+            />
+          }
+        />
+      </SearchableRow>
+      <SearchableRow {...ROWS.boardRunningPulse}>
+        <FieldRow
+          label="Pulse RUNNING on board cards"
+          description="Fade the RUNNING chip on a board card in and out a few times when its agent starts working. Off keeps the chip, held still. The node header is unchanged."
+          control={
+            <Switch
+              checked={pulseBoardRunning(boardRunningPulse)}
+              onChange={(v) => update({ boardRunningPulse: v })}
+              ariaLabel="Pulse RUNNING on board cards"
             />
           }
         />

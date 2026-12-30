@@ -46,10 +46,13 @@ import { findAgy, pathWithAgyDir } from './agents/hooks/antigravity'
 import { currentIntegrationLifecycle } from './agent-integrations'
 import {
   probeSaysAbsent,
+  sshSessionRefused,
   remoteHookEnvArgs,
   remoteListSessionsArgs,
   parseRemoteSessionNames,
   remoteTmuxKillArgs,
+  remoteTmuxKillOwedArgs,
+  remoteKillAnswer,
   localKillSockets,
   localTmuxKillArgs,
   remoteTmuxPtyArgs,
@@ -59,8 +62,6 @@ import {
   remoteTmuxEnterArgs,
   remoteCapturePaneArgs,
   remoteCaptureVisibleArgs,
-  remoteTmuxWatcherArgs,
-  remoteWindowSizeArgs,
   remotePaneCommandArgs,
   remoteSendKeyArgs,
   remotePaneCwdArgs,
@@ -88,8 +89,17 @@ import { isSshProgram, nativeExecFileAsync, nativeMux, resolveSshProgram, useNat
 import { NativeSshPty } from './remote-ssh/native/native-pty'
 import { windowsConptySpawnOptions } from './windows-conpty-dll'
 import { remotePtySpawnGate, type SpawnSlot } from './remote-ssh/pty-spawn-gate'
-import type { SshConnection } from '../shared/ssh'
-import { recordPendingRemoteKill, type PendingRemoteKill } from './pending-remote-kills'
+import { sshChildGate } from './remote-ssh/ssh-child-gate'
+import { sshHostKey, type SshConnection } from '../shared/ssh'
+import { END_REFUSED_MESSAGE } from '../shared/pty-refusal'
+import {
+  claimPendingRemoteKill,
+  recordPendingRemoteKill,
+  remoteKillHost,
+  remoteKillOwed,
+  requestAgeSeconds,
+  type PendingRemoteKill
+} from './pending-remote-kills'
 import { probeAgentSockToPin } from './remote-ssh/agent-probe'
 import { parsePaneCursor } from './pane-cursor'
 import { classifyPaneCwd } from './pane-cwd'
@@ -99,23 +109,8 @@ import {
   unavailableCapture,
   visibleCaptureRoute,
   type VisibleCapture
-} from './watch-link/capture-route'
-import {
-  PANE_INPUT_DEADLINE_MS,
-  controlInputPlan,
-  remoteControlInputPlan,
-  type ControlInputChunk,
-  type WatcherInputRoute
-} from './watch-link/pane-input'
-import type { ControlSupport } from '../shared/watch-link-types'
-import { sanitizePasteText } from './paste-injection'
-import {
-  localWatcherAttachArgs,
-  localWindowSizeArgs,
-  parseTmuxVersion,
-  parseWindowSize,
-  supportsWatcherClient
-} from './watch-link/watcher-client'
+} from './capture-route'
+import { controlInputPlan, remoteControlInputPlan } from './pane-input'
 import {
   recordFreshSpawnOwner,
   forgetPaneOwner,
@@ -132,7 +127,7 @@ import {
   spawnFailureHint,
   type PtyDevices
 } from './pty-devices'
-import { REAP_SWEEP_MS, liveClientIds, shouldReap } from './pty-reap'
+import { REAP_SWEEP_MS, shouldReap } from './pty-reap'
 import { ControlModeClient, type ControlSpawn } from './tmux-control-client'
 import {
   TMUX_SOCKET,
@@ -169,10 +164,18 @@ import { normalizeSessionBackend } from '../shared/session-backend'
 import { releasePty, type ReleasablePty } from './pty-release'
 import { terminateWindowsProcessTree } from '../session-host/windows-process-tree'
 import { NESTED_AGENT_ENV_STRIP } from './nested-agent-env'
+import { PANE_AGENT_SCOPED_ENV, withClearedPaneAgentEnv } from './agents/pane-agent-env'
 import { effectiveSize, type PtySize } from './pty-size'
 import { DaReplyGate, DA_REPLY_TTL_OTHER_MS, DA_REPLY_TTL_TMUX_MS } from './da-reply-gate'
+import { PasteModeTracker } from './paste-mode-tracker'
 import { machOArch, archMismatch } from './macho-arch'
-import { writeScrollback, readScrollback, deleteScrollback } from './scrollback-store'
+import {
+  writeScrollback,
+  readScrollback,
+  deleteScrollback,
+  prepareScrollbackSeed,
+  scrollbackSeedTmuxArgs
+} from './scrollback-store'
 import { snapshotDue } from './scrollback-cadence'
 import { createHash, randomUUID } from 'node:crypto'
 import { claudeConfigDirFor } from './claude-config-dir'
@@ -251,7 +254,6 @@ import {
   SessionHostProtocolCompatibilityError,
   watchExistingSessionHostPty,
   sessionHostSupportsWatch,
-  sessionHostWatchKnown,
   sessionHostCaptureVisible,
   sessionHostPaneCwd,
   sessionHostMouseTracking,
@@ -419,24 +421,6 @@ function runTypedScript(args: readonly string[], input: string, env: NodeJS.Proc
       /* child gone; the exit code is what decides success */
     })
     child.stdin?.end(input)
-  })
-}
-
-/** `p`'s answer, or false once `ms` passed (the timer never holds the process). A rejection is false. */
-function settleWithin(p: Promise<boolean>, ms: number): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
-    const timer = setTimeout(() => resolve(false), ms)
-    timer.unref?.()
-    p.then(
-      (v) => {
-        clearTimeout(timer)
-        resolve(v)
-      },
-      () => {
-        clearTimeout(timer)
-        resolve(false)
-      }
-    )
   })
 }
 
@@ -824,26 +808,22 @@ function releaseSpawnSlotOnOutput(session: Session | undefined, release: SpawnSl
 }
 
 /**
- * Marks a create as a live link WATCHER's (`joinAsWatcher`), and nothing else sets it. A symbol, not a
- * `PtyCreateOptions` field: that type is the `pty:create` wire payload, and a symbol cannot arrive over
- * IPC, the WS bridge or the relay — so no renderer, browser tab or peer can ask for a watcher client
- * (or opt out of one). Object spread copies it, so it survives spawnNew's option rewrites.
- */
-const WATCHER_CLIENT: unique symbol = Symbol('nodeterm.watcherClient')
-type WatcherCreateOptions = PtyCreateOptions & { readonly [WATCHER_CLIENT]?: true }
-function isWatcherCreate(options: PtyCreateOptions): boolean {
-  return (options as WatcherCreateOptions)[WATCHER_CLIENT] === true
-}
-/**
  * Marks a join-only create that `spawnNew` PROVED has a live session-host generation to watch (the
- * host advertised `watch-attach` and answered `hasSession` strictly). Same symbol discipline as
- * `WATCHER_CLIENT`: set only inside this process, never from a wire payload. `spawnSession` turns it
+ * host advertised `watch-attach` and answered `hasSession` strictly). A symbol, not a
+ * `PtyCreateOptions` field: that type is the `pty:create` wire payload, and a symbol cannot arrive
+ * over IPC, the WS bridge or the relay, so it is set only inside this process. `spawnSession` turns it
  * into a read-only `watchExistingSessionHostPty` — no spawn plan, no size claim, no pause ticket.
  */
 const SESSION_HOST_WATCH: unique symbol = Symbol('nodeterm.sessionHostWatch')
 type SessionHostWatchOptions = PtyCreateOptions & { readonly [SESSION_HOST_WATCH]?: true }
 function isSessionHostWatch(options: PtyCreateOptions): boolean {
   return (options as SessionHostWatchOptions)[SESSION_HOST_WATCH] === true
+}
+
+/** The session one `spawnNew` is holding the output of, if any — see `holdOutputForCreate`. */
+interface CreateHold {
+  sessionId?: string
+  session?: Session
 }
 
 interface Session {
@@ -905,6 +885,15 @@ interface Session {
   buf: string[]
   bufBytes: number
   flushTimer: ReturnType<typeof setTimeout> | null
+  /**
+   * `spawnNew` is still working on the create that spawned this session, so the creating client
+   * has not been told the session id and CANNOT be listening on `pty:data:<id>` yet. Output is
+   * buffered and not flushed until the create answers (`holdOutputForCreate`). See there.
+   */
+  heldForCreate?: boolean
+  /** What this pty's output stream has told its terminal about bracketed paste — handed to a view
+   *  that subscribes mid-stream (`PtyCreateResult.coAttachPaste`, paste-mode-tracker.ts). */
+  pasteMode: PasteModeTracker
   /** Node id this session PERSISTS under (only when tmux-backed / remote) — it gates scrollback
    *  snapshots and tmux kill/capture, so it must stay conditional. See `nodeId` above. */
   persistKey?: string
@@ -953,6 +942,10 @@ interface Session {
   /** True when this node had an `accountId` but its config dir was gone at spawn, so we fell back
    *  to the system account. `create()` surfaces it to the renderer (warning chip). */
   accountFallback?: boolean
+  /** The spawn that created this session chained the cold-restore scrollback seed onto its
+   *  `new-session` (see scrollback-store.ts). `create()` surfaces it so the renderer does not
+   *  replay the same snapshot into its emulator. */
+  scrollbackSeeded?: boolean
   /** Set once `join` has warned that this session holds a remote-only node's id somewhere other
    *  than that node's host (`held-elsewhere`). A watcher retries its join every 2/4/8/15 s for as
    *  long as the link lives, and every retry is refused the same way, so the warning is logged once
@@ -984,10 +977,10 @@ interface Session {
   launchAgentId?: string
   launchPath?: string
   /**
-   * A live link watcher's OWN tmux client (`attach-session -E -f ignore-size,read-only`, spawned by
-   * `joinAsWatcher` when no Session was held). Never indexed, and invisible to the persistKey lookups
-   * (`sessionByPersistKey`, `liveSessionForNode`): it is read-only, so an owner joining it, or a
-   * background write going through it, would lose every keystroke. Only watchers ever reach it.
+   * A read-only session-host `watch-attach` client (a joinOnly create `spawnNew` proved has a live
+   * generation to watch, `SESSION_HOST_WATCH`). Never indexed, and invisible to the persistKey
+   * lookups (`sessionByPersistKey`, `liveSessionForNode`): it cannot type, so an owner joining it, or
+   * a background write going through it, would lose every keystroke.
    */
   watcherClient?: boolean
 }
@@ -1007,7 +1000,7 @@ export interface RelayNodeResolver {
 export type RelayAttachPrep =
   | {
       kind: 'refused'
-      reason: RelayAttachRefusal | 'codex-account'
+      reason: RelayAttachRefusal | 'codex-account' | 'end-refused'
       /** One sentence the phone can show as-is. */
       message: string
     }
@@ -1508,15 +1501,14 @@ export class PtyManager {
    * and its scrollback are untouched: this is the SAME detach the last subscriber's departure does,
    * and the next `pty:create` re-attaches to it. Read pty-reap.ts before changing any of it.
    *
-   * "Attached" is decided against the platform's live clients (`clientIds()` plus the quiet ones a
-   * live link's viewer attaches as — pty-reap.ts `liveClientIds`), not against the subscriber set:
-   * the whole point is the subscriber whose window/tab/peer is GONE and which therefore can never send
+   * "Attached" is decided against `platform().clientIds()`, not against the subscriber set: the
+   * whole point is the subscriber whose window/tab/peer is GONE and which therefore can never send
    * the `pty:kill` that would release the pty. A client id is never reused (Electron webContents
    * ids and the server's `nextUiId` both only go up), so a client that comes back comes back as a
    * new id and creates its sessions afresh — there is no returning client to strand.
    */
   private reapTick(): void {
-    const live = liveClientIds(platform())
+    const live = new Set(platform().clientIds())
     const now = Date.now()
     for (const [sessionId, session] of [...this.sessions]) {
       // A relay sink is a watcher (somebody's phone is mirroring this session); a parked terminal
@@ -1555,8 +1547,8 @@ export class PtyManager {
     // enforced (so the pane is not left to reflow), and whether this node's tmux was REMOTE (so it
     // is never shadowed against our local socket). The `Session` holding both goes with `forget`
     // below; this is the record that survives it.
-    // Not for a watcher's own client: its size is whatever it was spawned at, never the size an owner
-    // enforced, and a later shadow would push that size into the pane (`shadowAttach`).
+    // Not for a read-only watch client: it never enforced a size, and a later shadow would push
+    // whatever it reported into the pane (`shadowAttach`).
     if (session.persistKey && !session.watcherClient)
       this.released.set(session.persistKey, {
         sessionId,
@@ -1591,9 +1583,9 @@ export class PtyManager {
    *    outstanding (see `shadowCommand`). This method never rejects; failure is always null.
    *
    * WHAT A SHADOW IS NOT: not a subscriber, not a `Session`, not a renderer client id. Nothing in
-   * this process that decides "is somebody watching" can see it — the reap sweep asks the
-   * platform's live clients (`liveClientIds`) and walks `this.sessions`, and the renderer's park
-   * and offscreen dispose are per-node renderer state.
+   * this process that decides "is somebody watching" can see it — the reap sweep asks
+   * `platform().clientIds()` and walks `this.sessions`, and the renderer's park and offscreen
+   * dispose are per-node renderer state.
    *
    * It IS a real tmux client, so anything that asks TMUX "is this session attached" does see it,
    * and must subtract it. There is one such consumer: the session budget (session-budget.ts) culls
@@ -2431,7 +2423,7 @@ export class PtyManager {
     }
   }
 
-  /** `tmuxStatus().persistence`: where a new local terminal goes, and what a viewer can join there. */
+  /** `tmuxStatus().persistence`: where a new local terminal goes. */
   private persistenceStatus(available: boolean): NonNullable<TmuxStatus['persistence']> {
     const backend =
       // Zellij when it is selected AND found: that is where a new local terminal goes.
@@ -2442,10 +2434,7 @@ export class PtyManager {
           : sessionHostSupported() ? 'session-host' : null
     return {
       enabled: this.getSettings().tmuxEnabled,
-      backend,
-      // Live links can join a session-host node nobody holds open (`watch-attach`). Only a
-      // CONNECTED host's negotiated answer counts; unknown stays absent (the conservative note).
-      ...(backend === 'session-host' && sessionHostWatchKnown() === true ? { watchJoin: true } : {})
+      backend
     }
   }
 
@@ -2788,15 +2777,8 @@ export class PtyManager {
     options: PtyCreateOptions,
     persistKey: string
   ): Promise<PtyCreateResult> | undefined {
-    let existingId = this.byPersistKey.get(persistKey)
-    let existing = existingId ? this.sessions.get(existingId) : undefined
-    // A second live link viewer of a node no owner Session is held for shares the first viewer's own
-    // tmux client (unindexed, see `watcherClient`) rather than opening another — each one is a tmux
-    // client, and over SSH an ssh channel against the host's MaxSessions. Only a watcher may join it.
-    if ((!existingId || !existing) && isWatcherCreate(options)) {
-      existingId = this.watcherClientSessionId(persistKey)
-      existing = existingId ? this.sessions.get(existingId) : undefined
-    }
+    const existingId = this.byPersistKey.get(persistKey)
+    const existing = existingId ? this.sessions.get(existingId) : undefined
     if (!existingId || !existing) return undefined
     // A node that lives on a remote host never joins a session that is not on THAT host. The match
     // above is by node id alone, and a LOCAL session can carry a remote node's id (a hosted team
@@ -2880,11 +2862,14 @@ export class PtyManager {
           persistent
         }
       : { sessionId: existingId, fresh: false, coAttachMouse, coAttachAltScreen, tmuxClient, persistent }
-    if (resized) return Promise.resolve(base) // tmux is redrawing this client — do not paint twice
-    // A live link's watcher never paints from this screen (its keyframe is a VISIBLE-only capture —
-    // this one is history on SSH and the session host), so it is not captured for one (R64/M4): on SSH
-    // that was a `-S -200` capture over the master on every viewer join and rejoin, thrown away.
-    if (isWatcherCreate(options)) return Promise.resolve(base)
+    // The joiner's emulator is new and never saw the stream enable bracketed paste — tmux writes
+    // `ESC[?2004h` to a client once, at attach, and a plain shell writes it at a prompt the joiner
+    // was not there for — so it would paste raw text, one Enter per line (issue #1480). Read at
+    // ANSWER time, after the capture below: output arriving while we wait is still in this answer.
+    // No tmux gate on purpose: the tracker is the stream's own word, right for every backend.
+    const withPasteMode = (result: PtyCreateResult): PtyCreateResult =>
+      existing.pasteMode.enabled ? { ...result, coAttachPaste: true } : result
+    if (resized) return Promise.resolve(withPasteMode(base)) // tmux is redrawing this client — do not paint twice
     // An empty capture (plain shell — no tmux to capture; a tmux/ssh blip) is OMITTED, never sent
     // as '': the renderer must not reset a terminal for nothing. A plain-shell joiner therefore
     // still lands on a blank-but-live screen — there is no source of truth for its past output,
@@ -2898,7 +2883,7 @@ export class PtyManager {
       this.captureForResync(existingId).catch(() => ''),
       this.paneCursor(existingId).catch(() => undefined)
     ]).then(([screen, cursor]) =>
-      screen ? { ...base, screen, ...(cursor ? { cursor } : {}) } : base
+      withPasteMode(screen ? { ...base, screen, ...(cursor ? { cursor } : {}) } : base)
     )
   }
 
@@ -2968,8 +2953,69 @@ export class PtyManager {
 
   /** Spawn a brand-new session for this client (the non-co-attach path). */
   private async spawnNew(clientId: ClientId, options: PtyCreateOptions): Promise<PtyCreateResult> {
+    const hold: CreateHold = {}
+    try {
+      return await this.spawnNewHeld(clientId, options, hold)
+    } finally {
+      // On EVERY way out — an answer, a refusal, a throw — or a held session would never flush.
+      this.releaseCreateHold(hold)
+    }
+  }
+
+  /**
+   * HOLD A NEW TMUX CLIENT'S OUTPUT UNTIL ITS CREATE HAS ANSWERED (issue #1480).
+   *
+   * The session id is minted by `spawnSession`, and the creating client learns it only from the
+   * create's ANSWER — until then it has no `pty:data:<id>` listener, and an event pushed at a
+   * channel nobody listens on is dropped (Electron IPC and the WebSocket bridge alike). `flush`
+   * runs on an 8 ms timer regardless. So any `await` between the spawn and the answer opens a
+   * window in which the client's attach output is flushed at nobody, and a warm local reattach
+   * has one: the stale-cwd probe, a tmux subprocess that takes about as long as the attach itself.
+   * Observed unprovoked on tmux 3.4: one warm reattach of the first 12 measured lost its ENTIRE
+   * first chunk (806 bytes); about 200 later attempts lost none. So it is rare and load-dependent
+   * — and certain whenever the probe outlasts the attach, which is how the tests reproduce it.
+   *
+   * What is in that chunk is everything tmux tells a client once and never again: the alternate
+   * screen switch, mouse tracking, the first paint — and `ESC[?2004h`, without which the emulator
+   * pastes unframed and every newline of a multi-line paste is an Enter to the agent in the pane
+   * (the reported symptom: intermittent, and "more likely after the node was parked or offscreen",
+   * because a remount after the park window and an offscreen revive are both warm reattaches).
+   *
+   * Only for a real tmux client, the one case that is a painter: its stream IS the screen. A
+   * session-host attach is seeded from `ready.screen` instead, and holding its early bytes would
+   * paint them a second time on top of that seed. With no `await` after the spawn (a fresh spawn, a
+   * remote attach) the hold is set and released in the same tick and changes nothing.
+   */
+  private holdOutputForCreate(hold: CreateHold, sessionId: string, session: Session | undefined): void {
+    if (!session || !session.tmuxBacked || session.sessionHost) return
+    session.heldForCreate = true
+    hold.sessionId = sessionId
+    hold.session = session
+  }
+
+  /** The create answered (or failed): let the held output go. The flush is armed on the ordinary
+   *  timer, so it runs after the answer has been posted and reaches a client that is listening. */
+  private releaseCreateHold(hold: CreateHold): void {
+    const { sessionId, session } = hold
+    if (!session || sessionId === undefined) return
+    session.heldForCreate = false
+    // A spawn that was rolled back or refused has no session left to flush.
+    if (this.sessions.get(sessionId) !== session) return
+    if (session.buf.length > 0 && !session.flushTimer) {
+      session.flushTimer = setTimeout(() => this.flush(sessionId, session), FLUSH_MS)
+    }
+  }
+
+  private async spawnNewHeld(
+    clientId: ClientId,
+    options: PtyCreateOptions,
+    hold: CreateHold
+  ): Promise<PtyCreateResult> {
     const refused = this.spawnRefusal(options)
     if (refused) return { sessionId: '', fresh: false, unavailable: refused }
+    // The delete this create already knew about (an undo restores a deleted node). Any OTHER one
+    // found below arrived while this create was waiting. Compared by identity: see `tombstone`.
+    const deletedBefore = options.persistKey ? this.tombstones.get(options.persistKey) : undefined
     // A tmux-backed session is "fresh" (cold start) when no live session exists to reattach to
     // — i.e. first open, or after a machine reboot killed the tmux server. Plain (non-tmux)
     // sessions are always fresh: they have no cross-restart continuity. The renderer uses this
@@ -2995,6 +3041,13 @@ export class PtyManager {
     // a live agent pane) — but that fold is a GUESS, and under a mount burst that saturates the
     // host's `MaxSessions` it is the WRONG guess often enough to strand a conversation. See
     // `freshUnverified`; the renderer re-asks once, after the attach, when this is set.
+    // BEFORE the freshness read, so a session ended here is seen as gone and the node cold-starts.
+    if (
+      options.sshRemote &&
+      options.persistKey &&
+      !(await this.settleOwedKillBeforeSpawn(options.sshRemote, options.persistKey))
+    )
+      return { sessionId: '', fresh: false, unavailable: 'end-refused' }
     const remoteVerdict = options.sshRemote
       ? await this.remoteSessionVerdict(options.sshRemote, sessionName(options.persistKey as string))
       : undefined
@@ -3089,40 +3142,6 @@ export class PtyManager {
               (await sessionHostHasSession(sessionName(options.persistKey)).catch(() => true)))
       if (newRefused) return { sessionId: '', fresh: false, unavailable: 'new-only' }
     }
-    // A watcher's own client is a read-only TMUX client (`attach-session -E -f ignore-size,read-only`),
-    // and a Zellij session has no such client to spawn: refused, never a Zellij attach (which would be
-    // a full, typing client). A watcher still co-attaches to a Zellij session this process holds (the
-    // `join` above); it just gets no keyframe (`visibleCaptureRoute`).
-    if (isWatcherCreate(options) && zellijChoice?.use)
-      return { sessionId: '', fresh: false, unavailable: 'join-only' }
-    // A session-host watch needs neither of the tmux watcher gates below: there is no tmux client to
-    // flag, and the attachment takes the pty's size from the host's own answer (`geometry`) rather
-    // than spawning at a read one. `create` (and its in-flight barrier) still runs as for tmux.
-    // A watcher's own LOCAL client needs client flags (tmux >= 3.2). Without them it would either fail
-    // to attach or — worse, spelled without the flags — resize the owner's window. Refused the same
-    // way as a session that cannot be confirmed. Over SSH the host's version is unknown here: the
-    // flags are passed and an old remote tmux rejects them (see `remoteTmuxWatcherArgs`).
-    if (
-      isWatcherCreate(options) &&
-      !sessionHostWatch &&
-      !options.sshRemote &&
-      !(await this.localTmuxSupportsWatcherClient())
-    )
-      return { sessionId: '', fresh: false, unavailable: 'join-only' }
-    // A watcher's own client is spawned at the window's CURRENT size, read here, just before the spawn
-    // — never at a guessed one (the caller's, a remembered size, a default). `ignore-size` only holds
-    // while an unflagged client is attached somewhere on the server; if the watcher is ever the only
-    // one, tmux sizes the window to it, so a wrong spawn size is a wrong window size. Unknown ⇒ refused
-    // ("not now": the link host backs off and asks again).
-    // The read runs INSIDE the node's in-flight barrier (`create`), on purpose: a second viewer's join
-    // waits for this client and then shares it, instead of spawning another. The cost, accepted: an
-    // owner opening the same node in that instant waits for the read too — bounded by the probe and
-    // process timeouts (`runAsync`) — and then spawns its own client as usual.
-    if (isWatcherCreate(options) && !sessionHostWatch) {
-      const windowSize = await this.readWindowSize(options.persistKey as string, options.sshRemote)
-      if (!windowSize) return { sessionId: '', fresh: false, unavailable: 'join-only' }
-      options = { ...options, cols: windowSize.cols, rows: windowSize.rows }
-    }
     // Ensure the login-shell PATH is resolved (prewarmed in init(); usually already settled)
     // so the session env below picks it up — awaiting keeps the event loop free either way.
     await resolveShellPath()
@@ -3177,6 +3196,31 @@ export class PtyManager {
             background: options.onScreen === false
           })
         : null
+    // The user ended this node while the create was waiting on the host (above all for an owed kill,
+    // which can take many seconds on a hanging link). That end has already gone out, so a session
+    // started now would be one nothing is left to close. Last look, after every remote wait.
+    if (options.sshRemote && options.persistKey) {
+      const ended = this.tombstones.get(options.persistKey)
+      if (ended && ended !== deletedBefore) {
+        spawnSlot?.()
+        return ended.by === clientId
+          ? { sessionId: '', fresh: false, unavailable: 'ended' }
+          : { sessionId: '', fresh: false, closed: { by: ended.by } }
+      }
+    }
+    // Cold start of a LOCAL tmux session whose caller wants its scrollback back: stage the
+    // snapshot so `spawnSession` can chain it into the new pane. It has to go into the PANE — the
+    // emulator is put on the alternate screen by the attach and would hide it (scrollback-store.ts).
+    // Staged here because `spawnSession` is synchronous. Null = no snapshot = nothing to seed.
+    const scrollbackSeed =
+      fresh &&
+      tmuxBacked &&
+      !options.sshRemote &&
+      !warmWindowsBackend &&
+      zellijChoice?.use !== true &&
+      options.restoreScrollback
+        ? await prepareScrollbackSeed(options.persistKey as string)
+        : null
     let sessionId: string
     try {
       sessionId = this.spawnSession(
@@ -3185,7 +3229,8 @@ export class PtyManager {
         undefined,
         warmWindowsBackend,
         projectOverrides,
-        zellijChoice?.use === true
+        zellijChoice?.use === true,
+        scrollbackSeed
       )
     } catch (err) {
       // A spawn that never happened must not hold a slot until the settle deadline — the next node
@@ -3194,6 +3239,8 @@ export class PtyManager {
       throw err
     }
     const spawned = this.sessions.get(sessionId)
+    // Before the first `await` below: from here until this create answers, nobody can be listening.
+    this.holdOutputForCreate(hold, sessionId, spawned)
     if (spawnSlot) releaseSpawnSlotOnOutput(spawned, spawnSlot)
     // PANE OWNERSHIP (agent messaging, PR #237 fix round 2): record the OWNING project of a pane
     // this process just GENUINELY spawned. Gated on `fresh` — an attach/co-attach to a session
@@ -3293,7 +3340,8 @@ export class PtyManager {
       // tmux emitted at attach — see PtyCreateResult.tmuxClient. Same gate as the join's alt screen.
       ...(spawned?.tmuxBacked && !spawned.sessionHost ? { tmuxClient: true as const } : {}),
       ...(staleCwd ? { staleCwd: true as const } : {}),
-      ...(screen ? { screen } : {})
+      ...(screen ? { screen } : {}),
+      ...(spawned?.scrollbackSeeded && fresh ? { scrollbackSeeded: true as const } : {})
     }
   }
 
@@ -3340,24 +3388,108 @@ export class PtyManager {
     }
   }
 
-  /** Does the node's remote tmux session exist (over the project's ControlMaster)? Async so the
-   *  network round-trip never blocks the main event loop. A probe that FAILED for transport
-   *  reasons answers "exists": only tmux's own exit 1 is evidence of absence (probeSaysAbsent) —
-   *  a dead/reconnecting master read as "cold" typed a resume command into a live agent session.
+  /**
+   * A remote node is about to START `nt-<id>` again: settle any kill this machine still owes that
+   * name on that host FIRST, so no debt can outlive the respawn (issue #1420).
+   *
+   * A debt is "kill this name whenever you next can", and it can belong to a node that still
+   * exists — "close project and end its sessions" keeps the nodes, an undo brings a deleted one
+   * back. The connect-time drain is fire-and-forget and races this very spawn; whichever of the two
+   * lost, a kill landed on a session a node had just attached to, or — for a debt whose payment
+   * failed that time — on live work at some later reconnect. Here the order is fixed instead: the
+   * old session is ended (the request the user actually made), THEN the new one is created, and
+   * the entry is gone either way (`claimPendingRemoteKill`: paid, or voided when the host gives no
+   * answer). The drain and this path share one in-flight payment per name, so a name is never
+   * killed twice.
+   *
+   * **The kill carries the request's age** (`remoteTmuxKillOwedArgs`), like the drain's: the name
+   * may have been started again from another computer since the request, or that computer may be
+   * in the old one, and neither is what the user asked to end. The host leaves it running
+   * (`spared`), the entry is dropped and this node attaches to it like any session that is
+   * already there.
+   *
+   * **A kill that got no answer may still LAND, and that is why the host looks at who entered.**
+   * On a frozen link this kill times out, the entry is voided and the node starts; when the link
+   * thaws, the kill and the node's terminal reach the host together. The line ends the session
+   * only if nobody attached to it since the request, checked and done in one tmux command, so it
+   * either lands before the terminal (a fresh session) or finds the terminal there and stops. An
+   * undated kill has no such test, and one that was already on the wire can still close the
+   * terminal that started behind it (measured on a frozen link: 12, 7 and 0 of 40 in three passes,
+   * by machine load); a refresh starts it again.
+   *
+   * **Paced by `sshChildGate`, like main's own ssh children.** A reopened project settles every
+   * node in the same tick; sent all at once, a stock sshd (`MaxSessions 10`) turned some away
+   * ("Session open refused by peer") and those nodes came back on their OLD sessions. The timeout
+   * is the child's own, so waiting for a slot does not count against it.
+   *
+   * **A refusal is not silence.** `false` = the node must not start: the host turned the kill away,
+   * so the old session is certainly still there and the request stays on file (`KillAnswer`). The
+   * terminal needs a session on that same connection anyway, so holding it back costs little, and
+   * the caller tells the user, who can try again.
+   *
+   * The ordinary spawn owes nothing and pays one small local file read for asking.
+   */
+  private async settleOwedKillBeforeSpawn(
+    sshRemote: NonNullable<PtyCreateOptions['sshRemote']>,
+    persistKey: string
+  ): Promise<boolean> {
+    const outcome = await claimPendingRemoteKill(
+      remoteKillHost(sshRemote.conn),
+      sessionName(persistKey),
+      async (session, owed) => {
+        const ssh = findSsh()
+        // A claim always pays a dated request. Without the date there is nothing safe to send.
+        if (!ssh || !owed) return false
+        try {
+          // Same agent as the terminal's own ssh (`spawnSession`): when the shared connection is
+          // full both fall back to a login, and this one must not fail where that one succeeds.
+          const agent = process.env.NODETERM_APP_AGENT_SOCK
+          // The gate reads only the control path off its argv; the line itself is built once the
+          // slot is free, because it carries the request's age and a wait in the queue ages it.
+          await sshChildGate.run(['-o', `ControlPath=${sshRemote.controlPath}`], () => {
+            const age = requestAgeSeconds(owed.since)
+            if (age === null) throw new Error('the request cannot be dated')
+            // The probe ceiling, not the 15 s default: a spawn is WAITING on this, and its timeout
+            // already lands on the safe side (no answer ⇒ voided, the node attaches to what is there).
+            return this.confirmedProcessRun(
+              ssh,
+              remoteTmuxKillOwedArgs(sshRemote.conn, sshRemote.controlPath, session, age),
+              {
+                timeout: PROBE_TIMEOUT_MS,
+                ...(agent ? { env: { ...process.env, SSH_AUTH_SOCK: agent } } : {})
+              }
+            )
+          })
+          return true
+        } catch (error) {
+          // tmux's own "can't find session" is the answer "already gone", and the owed line's own
+          // status says "started or entered after the request, left running"; anything else is not
+          // an answer.
+          const { code, stderr } = error as { code?: unknown; stderr?: unknown }
+          return remoteKillAnswer(code, sshSessionRefused(code, stderr))
+        }
+      }
+    )
+    // The host's session set changed (or may have) under the cached list: the freshness read that
+    // follows must ask again, or a session just ended reads as warm and nothing resumes the agent.
+    if (outcome !== 'none') this.remoteSessions.invalidate(sshRemote.controlPath)
+    if (outcome !== 'refused') return true
+    console.warn(
+      `[pty] ${sessionName(persistKey)} was not started: ${sshHostKey(sshRemote.conn)} refused the end request owed for its old session (too many sessions on one connection); the request is kept`
+    )
+    return false
+  }
+
+  /** Does the node's remote tmux session exist (over the project's ControlMaster)? A tri-state, so
+   *  a caller can act on the difference between "the host says it is not there" and "we could not
+   *  read the host": only tmux's own exit 1 is evidence of absence (probeSaysAbsent) — a
+   *  dead/reconnecting master read as "cold" typed a resume command into a live agent session.
+   *  Async so the network round-trip never blocks the main event loop.
    *
    *  ONE `list-sessions` per host per burst, not one `has-session` per node: a project switch
    *  mounts every node in the same tick, and N probe channels on top of N pty channels overruns a
    *  stock host's `MaxSessions`, which costs each excess child a full TCP+auth login. The whole
-   *  measurement is in `remote-session-index.ts`. The verdict contract is identical either way. */
-  private async remoteSessionExists(
-    sshRemote: NonNullable<PtyCreateOptions['sshRemote']>,
-    sessionId: string
-  ): Promise<boolean> {
-    return this.remoteSessions.exists(sshRemote.controlPath, sessionId, sshRemote.conn)
-  }
-
-  /** The tri-state behind `remoteSessionExists`, for the one caller that must act on the
-   *  difference between "the host says it is not there" and "we could not read the host". */
+   *  measurement is in `remote-session-index.ts`. */
   private async remoteSessionVerdict(
     sshRemote: NonNullable<PtyCreateOptions['sshRemote']>,
     sessionId: string
@@ -3386,6 +3518,10 @@ export class PtyManager {
     persistKey: string,
     sshRemote: { controlPath: string; conn: SshConnection }
   ): Promise<boolean> {
+    // A name this machine still owes a kill is not one to attach to early: its spawn ends that
+    // session first (`settleOwedKillBeforeSpawn`), and the one created in its place needs the full
+    // connect's setup facts, exactly like any other cold start.
+    if (await remoteKillOwed(remoteKillHost(sshRemote.conn), sessionName(persistKey))) return false
     return (
       (await this.remoteSessions.verdict(
         sshRemote.controlPath,
@@ -3415,14 +3551,6 @@ export class PtyManager {
       }
     }
   })
-
-  /** A live link watcher's own tmux client for this node, if one is running (see `watcherClient`). */
-  private watcherClientSessionId(persistKey: string): string | undefined {
-    for (const [id, session] of this.sessions) {
-      if (session.watcherClient && session.persistKey === persistKey) return id
-    }
-    return undefined
-  }
 
   /** Find the live session registered under a node id (persistKey), if any. */
   private sessionByPersistKey(persistKey: string): Session | undefined {
@@ -3926,6 +4054,9 @@ export class PtyManager {
     size: { cols: number; rows: number },
     hint: { projectId?: string; launch?: RelayLaunchRequest } = {}
   ): Promise<RelayAttachPrep> {
+    // An end of this node still on the wire: the same wait `create` does. A delete writes its debt
+    // only when its kill goes unanswered, so entering before that would dodge the settle below.
+    await this.ending.get(nodeId)?.promise.catch(() => undefined)
     const resolver = this.relayNodes
     const placements = resolver?.placements(nodeId) ?? []
     const live = this.liveSessionForPersistKey(nodeId)
@@ -3994,13 +4125,22 @@ export class PtyManager {
       // `waitForSshRemote` rule, applied here.
       if (!plan.setupDone) {
         const verdict = await this.remoteSessionVerdict(sshRemote, name).catch(() => 'unknown' as const)
-        if (verdict !== 'present') {
+        // An owed kill ends this session at its spawn, which would then CREATE one mid-setup.
+        if (verdict !== 'present' || (await remoteKillOwed(remoteKillHost(sshRemote.conn), name))) {
           return {
             kind: 'refused',
             reason: 'still-connecting',
             message: `This computer is still connecting to ${plan.hostKey}. Try again in a moment. Nothing was started here.`
           }
         }
+      } else if (
+        !live &&
+        // The phone's spawn never passes through `spawnNew`, so it settles its own name here, and
+        // before `sessionExists` answers: an ended session must read as fresh. A session this
+        // process already holds is only joined, never ended under whoever is in it.
+        !(await this.settleOwedKillBeforeSpawn(sshRemote, nodeId))
+      ) {
+        return { kind: 'refused', reason: 'end-refused', message: `${END_REFUSED_MESSAGE}.` }
       }
       return {
         kind: 'ready',
@@ -4354,7 +4494,10 @@ export class PtyManager {
     /** `create()`'s Zellij decision. Absent on the detached (relay host) paths, which fall back to
      *  what this process knows about the node (`zellijKeys`) — a phone attaching to a Zellij node
      *  must join that session, never create a tmux one beside it. */
-    zellijBackend?: boolean
+    zellijBackend?: boolean,
+    /** A staged cold-restore seed file (`prepareScrollbackSeed`) to write into the pane this spawn
+     *  creates. Only honored by the local-tmux attach-or-create branch. */
+    scrollbackSeed?: string | null
   ): string {
     // PRE-FLIGHT — refuse before node-pty is touched, not after it fails.
     //
@@ -4422,9 +4565,7 @@ export class PtyManager {
     // pre-flight above is the one thing that CAN, which is exactly why it runs before this.)
     // The shared background-write client goes too, for the same reason, when it is this node's
     // session it happens to be attached to.
-    // A watcher's own client is not a painter: read-only, it never types, and it is kept at the
-    // window's own size (`syncWatcherClientSize`), so a background-write client may stay beside it.
-    if (options.persistKey && !isWatcherCreate(options)) {
+    if (options.persistKey) {
       // The other half of the swap log (see `shadowAttach`), and only when there is really
       // something to retire: a painter arriving at a session no control client held swapped
       // nothing, and a line per terminal anyone opens is noise in the report it exists for.
@@ -4480,6 +4621,10 @@ export class PtyManager {
     // transcript saving OFF in every pane, which costs the ⌘M view, the context meter, the
     // find-bar index and `--resume`).
     for (const k of NESTED_AGENT_ENV_STRIP) delete env[k]
+    // And the pane-agent vars of the pane the APP was started from (this repo is developed inside
+    // nodeterm): a node's label, grant and wait come from its own hook env below, or not at all
+    // (agents/pane-agent-env.ts — a plain pane inheriting `claude` lost its hooks to #1525's gate).
+    for (const k of PANE_AGENT_SCOPED_ENV) delete env[k]
 
     // A GUI app launched from Finder/Dock inherits only a minimal PATH, so spawned terminals
     // couldn't find tools in /usr/local/bin, Homebrew, ~/.local/bin, nvm, bun, etc. (the classic
@@ -4718,6 +4863,9 @@ export class PtyManager {
     // Unlike the installed-binary probe, this records the backend selected for THIS generation.
     // A Windows profile may coexist with an MSYS/Cygwin tmux on PATH and must not inherit it.
     let useLocalTmux = false
+    // Set only where the seed was actually chained onto a `new-session` — so the answer the
+    // renderer gets describes what this spawn did, not what `spawnNew` hoped it would do.
+    let scrollbackSeeded = false
     // Set by the Zellij branch below; see zellij-backend.ts.
     let useLocalZellij = false
     const zellijBin =
@@ -4761,19 +4909,7 @@ export class PtyManager {
     // holds the ssh client. Only when BOTH sshRemote and persistKey are set and ssh resolves —
     // otherwise this falls through to the unchanged local-tmux / plain-shell branches below.
     const remoteSsh = options.sshRemote && options.persistKey ? findSsh() : null
-    if (isWatcherCreate(options) && options.sshRemote && options.persistKey && remoteSsh) {
-      // A live link watcher's own client on the host: attach-only, read-only, ignore-size, no env
-      // (see `remoteTmuxWatcherArgs`). Nothing the owner's branch below does — tokens, hook/account
-      // env, the session-env file, `markPresent` — belongs to a client that creates nothing.
-      file = remoteSsh
-      if (process.env.NODETERM_APP_AGENT_SOCK) env.SSH_AUTH_SOCK = process.env.NODETERM_APP_AGENT_SOCK
-      nativeSshArgv = remoteTmuxWatcherArgs(
-        options.sshRemote.conn,
-        options.sshRemote.controlPath,
-        sessionName(options.persistKey)
-      )
-      args = nativeSshArgv
-    } else if (options.sshRemote && options.persistKey && remoteSsh) {
+    if (options.sshRemote && options.persistKey && remoteSsh) {
       file = remoteSsh
       // The remote twin of the local `ensureNodeToken` above: materialise THIS node's token on the
       // host before the attach. The connect path writes one for every node the canvas had AT
@@ -4800,8 +4936,10 @@ export class PtyManager {
       // NODETERM_NODE_ID = persistKey, and Canvas.tsx onAgentStatus keys agentStatus.byId /
       // selection off that raw id with no `nt-` stripping. Passing the session name here would
       // emit events under `nt-<id>` that match no node → no badge/notification/session/loop.
+      // Cleared like the local leg (agents/pane-agent-env.ts): the host's tmux socket is shared
+      // with a nodeterm running ON the host, whose clients seed its global env.
       const hookExtraEnv = options.sshRemote.hookEndpointPath
-        ? [
+        ? withClearedPaneAgentEnv([
             ...remoteHookEnvArgs(
               options.sshRemote.hookEndpointPath,
               options.persistKey,
@@ -4814,7 +4952,7 @@ export class PtyManager {
             // the request/answer files live on the REMOTE host; the desktop answers over the
             // ControlMaster. Only when the hook endpoint is set (else no POST → nothing learns the id).
             ...(permWaitSecs > 0 ? ['-e', `NODETERM_PERM_WAIT_SECS=${permWaitSecs}`] : [])
-          ]
+          ])
         : []
       // Managed REMOTE Claude account (Task 12): inject CLAUDE_CONFIG_DIR into the remote tmux
       // session via `-e`, pointing at the account's config dir on the remote host. The path must be
@@ -4962,14 +5100,15 @@ export class PtyManager {
           // one its name prefixes (`exactSessionTarget`).
           exactSessionTarget(sessionName(options.persistKey))
         ]
-      } else if (isWatcherCreate(options)) {
-        // A live link watcher's own client: attach-only, `-E`, `ignore-size,read-only`, exact target
-        // (see `watch-link/watcher-client.ts`). No `-f <conf>`: attach never starts a server.
-        args = localWatcherAttachArgs(TMUX_SOCKET, sessionName(options.persistKey))
       } else {
       // The hook-server env (port/token/node id/agent id) is passed explicitly via `-e`
       // (one `-e KEY=VALUE` per key) since the shared tmux server can't rely on inherited env.
-      const hookEnvArgs = Object.entries(hookEnv).flatMap(([k, v]) => ['-e', `${k}=${v}`])
+      // Plus an EMPTY `-e` for each pane-agent var this node has none of: the server's global env
+      // (seeded by whichever client started it) would otherwise fill them in, and a plain terminal
+      // on a server a Claude node started read as a Claude node (agents/pane-agent-env.ts).
+      const hookEnvArgs = withClearedPaneAgentEnv(
+        Object.entries(hookEnv).flatMap(([k, v]) => ['-e', `${k}=${v}`])
+      )
       // Set the session PATH explicitly too: the tmux server is shared and long-lived (it outlives
       // the app), so a session created after an app update must NOT inherit a stale minimal PATH
       // baked into the server env at first launch — `-e` overrides it per new session at creation.
@@ -5026,6 +5165,12 @@ export class PtyManager {
       if (shell) {
         args.push(shell)
         args.push(...programArgs)
+      }
+      // Cold restore: write the staged snapshot into the pane this invocation creates, as a
+      // second tmux command on the same line (after the session program, which it must follow).
+      if (scrollbackSeed) {
+        args.push(...scrollbackSeedTmuxArgs(scrollbackSeed, sessionName(options.persistKey)))
+        scrollbackSeeded = true
       }
       }
     } else if (
@@ -5178,7 +5323,7 @@ export class PtyManager {
       // A read-only session-host attachment is never the node's session either: an owner opening the
       // node must spawn its own (typing, size-voting) attachment rather than join this one.
       indexKey:
-        options.persistKey && !sinks && !isWatcherCreate(options) && !watchHost
+        options.persistKey && !sinks && !watchHost
           ? options.persistKey
           : undefined,
       onData: sinks?.onData,
@@ -5188,6 +5333,7 @@ export class PtyManager {
       buf: [],
       bufBytes: 0,
       flushTimer: null,
+      pasteMode: new PasteModeTracker(),
       persistKey: persisted ? options.persistKey : undefined,
       sshRemote: remote,
       outputSinceSnapshot: true, // capture the initial screen on the first tick
@@ -5206,10 +5352,11 @@ export class PtyManager {
       unwatchedSince: null,
       pausedBy: new Set<string>(),
       accountFallback,
+      ...(scrollbackSeeded ? { scrollbackSeeded } : {}),
       sessionHost: useSessionHost,
       ...(useSessionHost && options.agentId ? { launchAgentId: options.agentId } : {}),
       ...(useSessionHost && env[envPathKey(env)] ? { launchPath: env[envPathKey(env)] } : {}),
-      ...(isWatcherCreate(options) || watchHost ? { watcherClient: true } : {}),
+      ...(watchHost ? { watcherClient: true } : {}),
       ...(useLocalZellij ? { zellij: true } : {})
     }
     // Both shared timers are armed by the first session that needs them: the scrollback snapshots
@@ -5253,6 +5400,7 @@ export class PtyManager {
       // or leak bytes into a replacement that happens to reuse the same node id.
       if (this.sessions.get(sessionId) !== session) return
       session.daReplies.noteOutput(data, Date.now())
+      session.pasteMode.note(data)
       session.nativeWindowsPane?.recordOutput(data)
       this.queueData(sessionId, session, data)
     })
@@ -5526,6 +5674,9 @@ export class PtyManager {
     session.outputSinceSnapshot = true
     session.buf.push(data)
     session.bufBytes += data.length
+    // Nobody can be listening yet — a flush now would be thrown away (`holdOutputForCreate`).
+    // `releaseCreateHold` arms the flush the moment the create answers.
+    if (session.heldForCreate) return
     if (session.bufBytes >= MAX_BUF_BYTES) {
       this.flush(sessionId, session)
     } else if (!session.flushTimer) {
@@ -5937,15 +6088,6 @@ export class PtyManager {
   }
 
   /**
-   * Is this session known to the manager — created and not yet ended? Read-only. A live link's host
-   * asks it after a join and after every keyframe capture (controller rulings R30/R38): the session's
-   * exit can race either, and its `pty:exit` was delivered before the viewer knew the session id.
-   */
-  hasSession(sessionId: string): boolean {
-    return this.sessions.has(sessionId)
-  }
-
-  /**
    * The CURRENT screen of a live session, by sessionId — the redraw sent to a client that fell so
    * far behind that its socket backlog was discarded (see ServerPlatform's WS_DROP_WATER). Reuses
    * the existing `tmux capture-pane -e` paths (`captureSnapshot`, which the relay host already
@@ -5968,10 +6110,10 @@ export class PtyManager {
   }
 
   /**
-   * A live link's keyframe: the VISIBLE screen of a session, with the cursor read in the same tmux
-   * invocation — never history. The keyframe's `altScreen` is the caller's, from the join (a
+   * The VISIBLE screen of a session, with the cursor read in the same tmux invocation — never
+   * history (the phone's resume repaint). On tmux and SSH `altScreen` is the caller's (a
    * tmux-backed client paints on the alternate screen; see `VisibleCapture`). Which backends get
-   * one, the exact target and the parse are `watch-link/capture-route.ts`. The session host
+   * one, the exact target and the parse are `capture-route.ts`. The session host
    * (scrollback only), a direct Windows pane and a plain shell get `unavailableCapture()`, as does
    * any failure — a dead ControlMaster, tmux's own "can't find session" for an exact-target miss.
    */
@@ -5984,7 +6126,7 @@ export class PtyManager {
     try {
       if (route === 'sessionHost') {
         // The host's own emulator answers (a negotiated `captureVisible`); an older host, a gone
-        // session or any failure is null ⇒ no keyframe. Never the scrollback `capture` in its place.
+        // session or any failure is null ⇒ no visible capture. Never the scrollback `capture` in its place.
         // `altScreen` comes from the emulator's ACTIVE buffer: no tmux client sits between the pane
         // and the stream here, so the pane's own buffer IS the stream's.
         const cap = await sessionHostCaptureVisible(target)
@@ -6012,395 +6154,6 @@ export class PtyManager {
       return unavailableCapture()
     }
     return unavailableCapture()
-  }
-
-  /**
-   * How a live-link controller's input reaches this session's PANE (watch-link/pane-input.ts).
-   *
-   * Never through a tmux CLIENT: a byte written into a client's pty is that client's KEYBOARD, so
-   * the prefix would reach tmux (`C-b s` opens the session chooser) — and a watcher's own client is
-   * read-only besides. A tmux-backed session (local, or on the SSH host) is typed into with
-   * `send-keys -H` on the pane. The Windows session host, a direct Windows pane and the plain-shell
-   * fallback take PtyManager's ordinary write: there is no tmux client in between, so no key table.
-   * Zellij is refused: its key bindings are session-wide (zellij-backend.ts).
-   */
-  watcherInputRoute(sessionId: string): WatcherInputRoute {
-    const s = this.sessions.get(sessionId)
-    if (!s) return 'none'
-    if (s.zellij) return 'none' // session-wide key bindings: refused
-    if (s.sshRemote) return s.tmuxBacked ? 'ssh' : 'none'
-    // A read-only session-host attachment (`watch-attach`, the node not held here) has no typing
-    // path: the host refuses writes from it, and its keys must not be retyped as a framed paste.
-    // Control typing reaches a session-host node only for a viewer that joined while the node was
-    // open in this app (the route is read once, at join: this viewer is not upgraded later).
-    if (s.sessionHost && s.watcherClient) return 'none'
-    if (s.sessionHost || s.nativeWindowsPane) return 'write'
-    if (s.tmuxBacked) return this.tmuxPath ? 'tmux' : 'none'
-    // A watcher's own client is read-only and always tmux-backed; were one ever not, writing into it
-    // would drop every byte, so it is refused rather than reported delivered.
-    if (s.watcherClient) return 'none'
-    return 'write' // the plain-shell fallback: the pty IS the shell
-  }
-
-  /**
-   * Deliver one chunk of a controller's input to the session's pane. Resolves whether it was
-   * delivered; never rejects. Serialized per session id: a second chunk starts only after the first
-   * settled, so keys and pastes reach the pane in the order they were typed. The Session is re-read
-   * inside each step (it can be gone by then → false), and the tmux name is resolved from it, never
-   * from the caller. A false is never retried here (a timed-out delivery may well have run).
-   *
-   * BOUNDED on every route, by a deadline PANE_INPUT_DEADLINE_MS after the chunk was HANDED OVER —
-   * the link host's own deadline, which runs from the same moment. The tmux and SSH routes are bounded
-   * already (`runWithStdin`: PROC_TIMEOUT_MS), the session host's request by its own timeout once
-   * connected — but its reconnect can wait on a host that is still starting, and a step that never
-   * settled would hold every later chunk behind it, to land long after the link host told its
-   * controller it was dropped. So a step gets only what is LEFT of its chunk's deadline (a chunk that
-   * waited 15 s behind a slow one has 5 s), answers false when it runs out (a late delivery may still
-   * land, as with any timed-out one), and a chunk with nothing left when its turn comes is dropped
-   * undelivered: whoever handed it over has given up on it.
-   *
-   * `isCurrent` (the link host's: its sender still controls, in the period it typed in) is asked right
-   * before the step runs — after any wait behind a slow step, immediately before the spawn or the
-   * write, nothing awaited in between: false (or a throw) and the chunk is never delivered (false).
-   * A chunk handed over while its sender controlled must not land after a stop or a demotion.
-   */
-  controlInput(sessionId: string, chunk: ControlInputChunk, isCurrent?: () => boolean): Promise<boolean> {
-    const handedAt = Date.now()
-    const prev = this.controlInputChains.get(sessionId) ?? Promise.resolve(true)
-    const step = prev
-      .then(() => {
-        const left = PANE_INPUT_DEADLINE_MS - (Date.now() - handedAt)
-        return left <= 0 ? false : settleWithin(this.deliverControlInput(sessionId, chunk, isCurrent), left)
-      })
-      .catch(() => false)
-    this.controlInputChains.set(sessionId, step)
-    void step.then(() => {
-      if (this.controlInputChains.get(sessionId) === step) this.controlInputChains.delete(sessionId)
-    })
-    return step
-  }
-
-  /** The tail of each session's `controlInput` chain; deleted when the tail settles. */
-  private readonly controlInputChains = new Map<string, Promise<boolean>>()
-
-  private async deliverControlInput(
-    sessionId: string,
-    chunk: ControlInputChunk,
-    isCurrent?: () => boolean
-  ): Promise<boolean> {
-    // The chunk arrives from a viewer over the network: its shape is checked, not assumed.
-    const c = chunk as { kind?: unknown; data?: unknown; text?: unknown } | null
-    const keys = c?.kind === 'keys' && typeof c.data === 'string'
-    const paste = c?.kind === 'paste' && typeof c.text === 'string'
-    if (!keys && !paste) return false
-    const s = this.sessions.get(sessionId)
-    const route = this.watcherInputRoute(sessionId)
-    if (!s || route === 'none') return false
-    // An empty key chunk is refused on every route (the tmux builder would have no bytes to type);
-    // a paste that sanitizes to nothing has nothing to do.
-    if (keys && (c.data as string).length === 0) return false
-    if (paste && sanitizePasteText(c.text as string).length === 0) return true
-    // Right before the spawn or the write (synchronous from here to it, on every route): a sender that
-    // stopped controlling while this chunk waited never gets it delivered. A throw reads as not current.
-    if (isCurrent) {
-      let current = false
-      try {
-        current = isCurrent() === true
-      } catch {
-        current = false
-      }
-      if (!current) return false
-    }
-    try {
-      switch (route) {
-        case 'tmux': {
-          const tmuxPath = this.tmuxPath
-          if (!tmuxPath || !s.persistKey) return false
-          const plan = controlInputPlan(TMUX_SOCKET, sessionName(s.persistKey), chunk)
-          if (!plan) return true
-          return await runPasteDelivery(plan, (args, input) => runWithStdin(tmuxPath, args, input))
-        }
-        case 'ssh': {
-          const ssh = findSsh()
-          if (!ssh || !s.sshRemote || !s.persistKey) return false
-          const { conn, controlPath } = s.sshRemote
-          const plan = remoteControlInputPlan(conn, controlPath, sessionName(s.persistKey), chunk)
-          if (!plan) return true
-          return await runPasteDelivery(plan, (args, input) => runWithStdin(ssh, args, input))
-        }
-        case 'write': {
-          if (chunk.kind === 'keys') {
-            this.write(null, sessionId, chunk.data)
-            return true
-          }
-          // A paste: framed only when the pane's app asked for bracketed paste, never with an Enter.
-          // The session host's and a direct Windows pane's no-Enter text path (core/settled-text.ts)
-          // writes at once — the screen-settle wait runs only before an Enter — and frames by the
-          // emulator's own `?2004h` state, which is `paste-buffer -p`'s contract.
-          if (s.nativeWindowsPane) return (await s.nativeWindowsPane.sendText(chunk.text, false)) === true
-          const name = s.persistKey ?? s.indexKey
-          if (s.sessionHost && name) return (await sessionHostSendKeys(sessionName(name), chunk.text, false)) === true
-          // A plain shell: no emulator here knows what the app asked for, so unframed (markers at an
-          // app that never asked would arrive as literal `[200~`).
-          this.write(null, sessionId, sanitizePasteText(chunk.text))
-          return true
-        }
-      }
-    } catch {
-      // A builder refusing a name it did not generate, or a pty that threw on write (it exited).
-      return false
-    }
-  }
-
-  /**
-   * Can a live link offer Control on this node? `unsupported` for a Zellij node (session-wide key
-   * bindings), or a node with no session on a machine whose new sessions are Zellij; `ok` when a
-   * session for it is live or released (its pane can be reached), or when a new node would be
-   * tmux-backed here; `unknown` otherwise (nothing to tell from yet).
-   */
-  nodeControlSupport(persistKey: string): ControlSupport {
-    const live = this.liveSessionForPersistKey(persistKey)
-    if (this.zellijKeys.has(persistKey) || live?.zellij) return 'unsupported'
-    if (live || this.released.has(persistKey)) return 'ok'
-    // No session here: a new one would be created in the SELECTED backend, and a Zellij one refuses
-    // control. (A node whose tmux session is warm but not held by this process reads the same way
-    // until it is mounted; the live branch above answers it then.)
-    if (this.zellijSelected()) return 'unsupported'
-    if (this.tmuxPath && this.getSettings().tmuxEnabled) return 'ok'
-    return 'unknown'
-  }
-
-  /**
-   * Join a node's RUNNING session as a live link's viewer. It never starts one (`joinOnly`: a session
-   * that cannot be confirmed is refused `unavailable: 'join-only'`), and it never votes on its size:
-   *  - joining a Session held in this process casts no size vote (`sizeVote: false`) — the pty stays
-   *    at its owners' size;
-   *  - when no Session is held it spawns its OWN tmux client (shared by later viewers of the node):
-   *    `attach-session -E -f ignore-size,read-only` on the exact target (`watch-link/watcher-client.ts`)
-   *    — never creating, never stripping the session env, unable to type.
-   * `ignore-size` is NOT unconditional (measured, tmux 3.4): tmux honours it only while at least one
-   * client WITHOUT the flag is attached to some session on the same server. When the watcher's client
-   * is the only one, tmux's `window-size latest` sizes the window to it. So the client is spawned at
-   * the window's CURRENT size, read immediately before the spawn and REFUSED when it cannot be read
-   * (`spawnNew`), and `syncWatcherClientSize` keeps it there while the link host has viewers. Residual:
-   * when the watcher becomes the only client, the window stays at the last-synced size until another
-   * client sizes it, and a read can race an owner resizing or leaving (the window then keeps the size
-   * read a moment before).
-   * A local tmux older than 3.2 has no client flags: refused. Only the named fields are forwarded, and
-   * the watcher rules are set after them. A remote node is never watched through the local tmux
-   * (`requireRemote` whenever `sshRemote` is given).
-   */
-  async joinAsWatcher(
-    clientId: ClientId,
-    opts: {
-      persistKey: string
-      viewerId: string
-      cols?: number
-      rows?: number
-      sshRemote?: PtyCreateOptions['sshRemote']
-      requireRemote?: boolean
-    }
-  ): Promise<PtyCreateResult> {
-    const { persistKey, viewerId, sshRemote } = opts
-    // The Session a watcher create would JOIN (`join` reads the index).
-    const indexedId = this.byPersistKey.get(persistKey)
-    const held = indexedId ? this.sessions.get(indexedId) : undefined
-    const given =
-      Number.isInteger(opts.cols) && Number.isInteger(opts.rows) && opts.cols! > 0 && opts.rows! > 0
-        ? { cols: opts.cols!, rows: opts.rows! }
-        : undefined
-    // The size this view starts at when it JOINS a client that already exists (it is told the
-    // authoritative size right after). It is never a spawn size: a watcher's own client is spawned only
-    // at the window size `spawnNew` reads itself, or not at all. For a HELD session that is the
-    // session's own size — no tmux read (R64/M4): the read took the CALLER's `sshRemote`, which is
-    // absent for a remote node whose master is down, and so asked the LOCAL tmux about a remote node.
-    const size =
-      given ??
-      (held && indexedId ? this.sessionSize(indexedId) : null) ??
-      this.watchSizeFor(persistKey) ?? { cols: 80, rows: 24 }
-    const options: WatcherCreateOptions = {
-      persistKey,
-      viewerId,
-      cols: size.cols,
-      rows: size.rows,
-      ...(sshRemote ? { sshRemote } : {}),
-      ...(opts.requireRemote || sshRemote ? { requireRemote: true } : {}),
-      joinOnly: true,
-      sizeVote: false,
-      [WATCHER_CLIENT]: true
-    }
-    return this.create(clientId, options)
-  }
-
-  /**
-   * Keep a watcher's OWN tmux client at the window's current size, so that if it becomes the only
-   * client on the server (when tmux stops honouring `ignore-size`) the window keeps its latest size
-   * instead of snapping to the size the client was spawned at. The link host calls it on every
-   * keyframe and on a timer while the node has viewers.
-   *
-   * Reads the window size by exact target (locally, or over the ControlMaster) and resizes THIS
-   * client's pty to exactly that — not a size vote (`sizes` is untouched), never a viewer-supplied
-   * size — then tells the viewers the size they render, as `applySize` does. A no-op answering false
-   * for anything that is not a watcher's own client, an unreadable size, or a session that went away
-   * during the read. With the production conf (`status off`) the window IS the client size, so a
-   * client of the window's size leaves the window where it is.
-   *
-   * SERIALIZED per session (controller ruling R24): the link host calls it before every keyframe and
-   * on a timer, and two links can watch one node, so calls overlap — and two reads racing each other
-   * could be applied out of order, leaving the client at the OLDER size. So one read is in flight per
-   * session, and every caller that arrives meanwhile shares ONE queued rerun that reads after it: the
-   * latest read is the one applied last. Never rejects.
-   */
-  syncWatcherClientSize(sessionId: string): Promise<boolean> {
-    const slot = this.watcherSizeSyncs.get(sessionId)
-    if (!slot) return this.startWatcherSizeSync(sessionId)
-    // Starts only once the read in flight settled, so its answer can never land after this one.
-    slot.rerun ??= slot.current.then(() => this.startWatcherSizeSync(sessionId))
-    return slot.rerun
-  }
-
-  /** One `syncWatcherClientSize` read per session at a time; `rerun` is the one queued behind it. */
-  private readonly watcherSizeSyncs = new Map<string, { current: Promise<boolean>; rerun: Promise<boolean> | null }>()
-
-  private startWatcherSizeSync(sessionId: string): Promise<boolean> {
-    const current = this.syncWatcherClientSizeOnce(sessionId)
-    const slot = { current, rerun: null as Promise<boolean> | null }
-    this.watcherSizeSyncs.set(sessionId, slot)
-    // Registered BEFORE any rerun's `.then`, so it runs first: with a rerun queued the slot stays until
-    // the rerun replaces it; with none, the session has no sync in flight any more.
-    void current.finally(() => {
-      if (this.watcherSizeSyncs.get(sessionId) === slot && !slot.rerun) this.watcherSizeSyncs.delete(sessionId)
-    })
-    return current
-  }
-
-  private async syncWatcherClientSizeOnce(sessionId: string): Promise<boolean> {
-    try {
-      const session = this.sessions.get(sessionId)
-      if (!session?.watcherClient || !session.persistKey) return false
-      // A session-host watch attachment has no window to read: the host pushes the pty's size
-      // itself (`geometry`), and `applyBackendSize` already forwards it to the viewers.
-      if (session.sessionHost) return true
-      const size = await this.readWindowSize(session.persistKey, session.sshRemote)
-      if (!size || this.sessions.get(sessionId) !== session) return false
-      if (session.appliedSize?.cols !== size.cols || session.appliedSize?.rows !== size.rows) {
-        try {
-          session.proc.resize(size.cols, size.rows)
-        } catch {
-          return false // the client already exited
-        }
-        session.appliedSize = size
-      }
-      // The same per-subscriber `pty:size` applySize sends (a live link's viewer renders exactly this).
-      const channel = IPC.ptySize(sessionId)
-      for (const sub of session.subscribers) {
-        const shown = session.shown.get(sub)
-        if (shown && shown.cols === size.cols && shown.rows === size.rows) continue
-        session.shown.set(sub, size)
-        this.send(subClient(sub), channel, size)
-      }
-      return true
-    } catch {
-      return false
-    }
-  }
-
-  /**
-   * The size a session runs at NOW: the backend's authoritative size (the session host's answer),
-   * else the size pushed into its pty. What a live link's `watch:meta` reports for the session a viewer
-   * just joined (controller ruling R25): for a co-attached watcher that is the owner's pty size; for a
-   * watcher's OWN client it is the window size the client was spawned at and `syncWatcherClientSize`
-   * keeps it at — a client `watchSizeFor` cannot see (it is hidden from every persistKey lookup). A
-   * copy; null for a session this manager does not know, or one that has no size yet.
-   */
-  sessionSize(sessionId: string): { cols: number; rows: number } | null {
-    const session = this.sessions.get(sessionId)
-    const size = session?.backendSize ?? session?.appliedSize
-    return size ? { cols: size.cols, rows: size.rows } : null
-  }
-
-  /**
-   * The CURRENT size a client of a node's tmux window has, read from tmux rather than from memory:
-   * with no Session held there is nothing to remember it from. One `display-message` by exact target
-   * reads `#{window_width} #{window_height} #{status}`, and the status lines are ADDED to the height
-   * (`parseWindowSize`): a client is window + status rows tall, so a client spawned at the bare window
-   * height would make tmux shrink the window. With the production conf (`status off`) the two agree.
-   * Local, or over the ControlMaster for an SSH node (never the local tmux for a remote node: the
-   * caller passes the node's `sshRemote`, and a remote node with no master is not read at all).
-   * undefined on any failure, an exact-target miss (tmux answers exit 0 with empty formats) or a
-   * status value it does not know.
-   */
-  async readWindowSize(
-    persistKey: string,
-    sshRemote?: PtyCreateOptions['sshRemote']
-  ): Promise<{ cols: number; rows: number } | undefined> {
-    const target = sessionName(persistKey)
-    try {
-      if (sshRemote) {
-        const ssh = findSsh()
-        if (!ssh) return undefined
-        const { stdout } = await runAsync(ssh, remoteWindowSizeArgs(sshRemote.conn, sshRemote.controlPath, target), {
-          encoding: 'utf-8'
-        })
-        return parseWindowSize(stdout)
-      }
-      if (!this.tmuxPath) return undefined
-      const { stdout } = await runAsync(this.tmuxPath, localWindowSizeArgs(TMUX_SOCKET, target), {
-        encoding: 'utf-8',
-        timeout: PROBE_TIMEOUT_MS
-      })
-      return parseWindowSize(stdout)
-    } catch {
-      return undefined
-    }
-  }
-
-  /** `tmux -V` for the LOCAL binary, per binary path (a watcher client needs >= 3.2). Only a DEFINITE
-   *  answer — tmux printed a version, supported or not — is kept; a probe that failed (spawn error,
-   *  timeout) is dropped, so the next watcher join asks again. Concurrent joins share one probe. */
-  private watcherTmuxProbe: { path: string; ok: Promise<boolean> } | null = null
-  /** The refusal is logged once per app run, not once per viewer. */
-  private watcherTmuxRefusalLogged = false
-
-  private localTmuxSupportsWatcherClient(): Promise<boolean> {
-    const tmuxPath = this.tmuxPath
-    if (!tmuxPath) return Promise.resolve(false)
-    if (this.watcherTmuxProbe?.path === tmuxPath) return this.watcherTmuxProbe.ok
-    const probe: { path: string; ok: Promise<boolean> } = {
-      path: tmuxPath,
-      ok: this.confirmedProcessRun(tmuxPath, ['-V'], { timeout: PROBE_TIMEOUT_MS, encoding: 'utf-8' }).then(
-        (res) => {
-          const stdout = String((res as { stdout?: unknown })?.stdout ?? '')
-          const supported = supportsWatcherClient(parseTmuxVersion(stdout))
-          if (!supported && !this.watcherTmuxRefusalLogged) {
-            this.watcherTmuxRefusalLogged = true
-            const seen = stdout.trim().slice(0, 40) || 'unknown'
-            console.warn(
-              `[pty] live link watchers refused: the local tmux (${seen}) has no client flags; tmux 3.2 or newer is needed`
-            )
-          }
-          return supported
-        },
-        () => {
-          // Not an answer: forget this probe (unless a newer one replaced it) and refuse this join.
-          if (this.watcherTmuxProbe === probe) this.watcherTmuxProbe = null
-          return false
-        }
-      )
-    }
-    this.watcherTmuxProbe = probe
-    return probe.ok
-  }
-
-  /**
-   * The size a live link should report for a node: what its pty runs at now (the session host's
-   * authoritative size first, else the size pushed into the pty), or what it ran at when its last
-   * client was released. A copy; undefined when this process never ran the node.
-   */
-  watchSizeFor(persistKey: string): { cols: number; rows: number } | undefined {
-    const live = this.liveSessionForPersistKey(persistKey)
-    const size = live?.backendSize ?? live?.appliedSize ?? this.released.get(persistKey)?.size
-    return size ? { cols: size.cols, rows: size.rows } : undefined
   }
 
   /**
@@ -6537,11 +6290,10 @@ export class PtyManager {
    *
    * An SSH-project node has no LOCAL tmux session to target (its pty program is `ssh -t '<remote
    * attach>'`) — so if the node's LIVE session is registered with `sshRemote`, this runs the
-   * remote counterpart instead (`remoteTmuxPasteArgs`, over the project's ControlMaster),
-   * mirroring how `remoteSessionExists` reuses `findSsh()` + `runAsync`. A node with no live
-   * session at all (nothing mounted right now) still falls through to the local path and returns
-   * false there, same as before this change — reaching a currently-unmounted SSH node's remote
-   * session is not supported.
+   * remote counterpart instead (`remoteTmuxPasteArgs`, over the project's ControlMaster). A node
+   * with no live session at all (nothing mounted right now) still falls through to the local path
+   * and returns false there, same as before this change — reaching a currently-unmounted SSH
+   * node's remote session is not supported.
    *
    * ── DELIVERY: TMUX FRAMES THE PASTE, WE DO NOT ─────────────────────────────────────────────────
    *
@@ -6828,7 +6580,7 @@ export class PtyManager {
 
   /**
    * Type raw keys into a node's tmux pane by node id — no mounted terminal needed. Same stdin-only
-   * `source-file -` plan a live-link controller uses (bytes never ride argv; exact target
+   * `source-file -` plan of pane-input.ts (bytes never ride argv; exact target
    * `=nt-<id>:`), local or over the owning project's ControlMaster. Never rejects.
    */
   async sendPaneKeys(persistKey: string, data: string): Promise<PaneKeysResult> {
@@ -7986,6 +7738,7 @@ export class PtyManager {
       intent === 'delete'
         ? recordPendingRemoteKill({
             hostKey: plan.hostKey,
+            port: plan.port,
             session,
             reason,
             projectId: plan.projectId

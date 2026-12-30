@@ -34,6 +34,7 @@ import { ContextMenu } from '../components/ContextMenu'
 import { buildAndroidMenu, buildSimulatorMenu, type SimulatorMenuHandlers } from './simulatorMenu'
 import { NODE_MIN_SIZES } from '../lib/nodeSizing'
 import type { CanvasNode } from '../state/workspace'
+import { ContentGuardHost } from './useContentGuard'
 
 /**
  * The Simulator node: a live iOS simulator screen on the canvas (see @shared/simulator and
@@ -834,59 +835,61 @@ function SimulatorViewLive({ streamId: id, config, onConfig, label, className, s
           {statusText && <span className="run-bar__status">{statusText}</span>}
           {barExtras}
         </div>
-        <div
-          ref={screenRef}
-          className="sim-node__screen nodrag nowheel"
-          tabIndex={0}
-          onPointerDown={onPointerDown}
-          onPointerMove={onPointerMove}
-          onPointerUp={onPointerUp}
-          onPointerCancel={onPointerUp}
-          onWheel={onWheel}
-          onKeyDown={onKey(true)}
-          onKeyUp={onKey(false)}
-          onPaste={onPaste}
-          onDragOver={(e) => {
-            if (phase !== 'live') return
-            e.preventDefault()
-            setDropping(true)
-          }}
-          onDragLeave={() => setDropping(false)}
-          onDrop={onDrop}
-        >
-          <canvas ref={canvasRef} className="sim-node__frame" style={{ visibility: phase === 'live' ? 'visible' : 'hidden' }} />
-          {phase !== 'live' && (
-            <div className="sim-node__placeholder">
-              {!udid
-                ? `Pick a simulator above.${listError ? ` ${listError}` : ''}`
-                : device && !booted
-                  ? 'This simulator is shut down — Boot it to see its screen.'
-                  : phase === 'starting'
-                    ? plat === 'android'
-                      ? 'Connecting to the emulator…'
-                      : 'Connecting to the simulator… (the first time builds a small helper with Xcode)'
-                    : (message ?? '')}
-            </div>
-          )}
-          {phase === 'live' && message && <div className="sim-node__note">{message}</div>}
-          {phase === 'live' && inputHint && (
-            <div className="sim-node__hint" role="status">
-              <span>{INPUT_HELD_HINT}</span>
-              <button
-                className="sim-node__hint-close"
-                aria-label="Dismiss"
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={() => {
-                  unanswered.current = 0
-                  setInputHint(false)
-                }}
-              >
-                ×
-              </button>
-            </div>
-          )}
-          {dropping && <div className="sim-node__drop">Drop a .app to install · photos or videos to add</div>}
-        </div>
+        <ContentGuardHost>
+          <div
+            ref={screenRef}
+            className="sim-node__screen nodrag nowheel"
+            tabIndex={0}
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerUp}
+            onPointerCancel={onPointerUp}
+            onWheel={onWheel}
+            onKeyDown={onKey(true)}
+            onKeyUp={onKey(false)}
+            onPaste={onPaste}
+            onDragOver={(e) => {
+              if (phase !== 'live') return
+              e.preventDefault()
+              setDropping(true)
+            }}
+            onDragLeave={() => setDropping(false)}
+            onDrop={onDrop}
+          >
+            <canvas ref={canvasRef} className="sim-node__frame" style={{ visibility: phase === 'live' ? 'visible' : 'hidden' }} />
+            {phase !== 'live' && (
+              <div className="sim-node__placeholder">
+                {!udid
+                  ? `Pick a simulator above.${listError ? ` ${listError}` : ''}`
+                  : device && !booted
+                    ? 'This simulator is shut down — Boot it to see its screen.'
+                    : phase === 'starting'
+                      ? plat === 'android'
+                        ? 'Connecting to the emulator…'
+                        : 'Connecting to the simulator… (the first time builds a small helper with Xcode)'
+                      : (message ?? '')}
+              </div>
+            )}
+            {phase === 'live' && message && <div className="sim-node__note">{message}</div>}
+            {phase === 'live' && inputHint && (
+              <div className="sim-node__hint" role="status">
+                <span>{INPUT_HELD_HINT}</span>
+                <button
+                  className="sim-node__hint-close"
+                  aria-label="Dismiss"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={() => {
+                    unanswered.current = 0
+                    setInputHint(false)
+                  }}
+                >
+                  ×
+                </button>
+              </div>
+            )}
+            {dropping && <div className="sim-node__drop">Drop a .app to install · photos or videos to add</div>}
+          </div>
+        </ContentGuardHost>
         {toast && <div className={`sim-node__toast${toast.error ? ' sim-node__toast--error' : ''}`}>{toast.text}</div>}
         {prompt && <SimPrompt spec={prompt} onClose={() => setPrompt(null)} />}
         {confirm && (

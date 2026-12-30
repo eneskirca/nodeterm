@@ -4,7 +4,7 @@ import {
   remotePaneOwnerCombinedArgs,
   remoteTmuxPtyArgs
 } from './control-master'
-import { COMBINED_PANE_MARKER, PANE_OWNER_FMT, PS_FOREGROUND_FLAGS } from '../agents/pane-owner'
+import { COMBINED_PANE_MARKER, PANE_OWNER_FMT, PS_FOREGROUND_FLAGS, REMOTE_PANE_OWNER_FMT } from '../agents/pane-owner'
 import { accountTmuxEnvArgs } from '../claude-accounts-core'
 import { remoteTmuxPathPrologue } from '../../shared/ssh'
 
@@ -166,7 +166,8 @@ describe('remoteTmuxPtyArgs: an attacker-controlled node id is DATA, never comma
     // and the command still carries exactly one tmux invocation with the expected shape (the
     // PATH prologue + tmux-missing fallback now precede it, so the head is indexOf, not slice).
     const t = argv.lastIndexOf('tmux') // the guard's `command -v tmux` also carries the word
-    expect(argv.slice(t, t + 3)).toEqual(['tmux', '-L', 'node-terminal'])
+    // The socket is the probed one (`sessionSocketProbe`), a shell word — never a spliced name.
+    expect(argv.slice(t, t + 3)).toEqual(['tmux', '-L', '"$_nts"'])
     expect(argv.filter((a) => a === 'new-session')).toHaveLength(1)
     expect(argv).toContain('nt-n1')
   })
@@ -257,8 +258,9 @@ describe('remotePaneOwnerCombinedArgs: one script, every splice accounted for', 
     // The CONSTANT, not a copy of it — "verbatim" is the property under test, so it is compared
     // against the thing the local leg actually sends, quoted so the remote shell hands tmux the
     // string rather than parsing its metacharacters ({, }, |).
-    expect(script).toContain(`display-message -p -t '=nt-n1:' '${PANE_OWNER_FMT}'`)
-    expect(PANE_OWNER_FMT).toMatch(/[{}|]/)
+    expect(script).toContain(`display-message -p -t '=nt-n1:' '${REMOTE_PANE_OWNER_FMT}'`)
+    expect(REMOTE_PANE_OWNER_FMT.startsWith(`${PANE_OWNER_FMT}|`)).toBe(true)
+    expect(REMOTE_PANE_OWNER_FMT).toMatch(/[{}|]/)
   })
 
   it('expands the reply-derived tty only QUOTED, behind a /dev/* guard, with the shared ps flags', () => {

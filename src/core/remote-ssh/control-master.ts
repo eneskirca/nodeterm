@@ -21,9 +21,9 @@ import {
 import { sanitizePasteText } from '../paste-injection'
 import { typedInputScript } from '../typed-input'
 import { canControlCanvas } from '../../shared/agents/config'
-import { COMBINED_PANE_MARKER, PANE_OWNER_FMT, PS_FOREGROUND_FLAGS } from '../agents/pane-owner'
-import { VISIBLE_CAPTURE_FORMAT, capturePaneTarget } from '../watch-link/capture-route'
-import { WATCHER_CLIENT_FLAGS, WINDOW_SIZE_FORMAT } from '../watch-link/watcher-client'
+import { COMBINED_PANE_MARKER, PS_FOREGROUND_FLAGS, REMOTE_PANE_OWNER_FMT } from '../agents/pane-owner'
+import { VISIBLE_CAPTURE_FORMAT, capturePaneTarget } from '../capture-route'
+import type { KillAnswer } from '../pending-remote-kills'
 // Dependency-free (no node-pty): safe to import from these pure builders.
 
 /**
@@ -44,11 +44,14 @@ import { WATCHER_CLIENT_FLAGS, WINDOW_SIZE_FORMAT } from '../watch-link/watcher-
 export const RMT_TMUX_SOCKET: string = TMUX_SOCKET
 
 /**
- * The socket the SSH path used BEFORE the unification. Nothing is spawned here any more; the sweeps
- * (session memory, dev ports), the reaper and the by-name kill still list it so sessions an older
- * build left there stay visible as orphans and reapable/killable instead of leaking. A session
- * still living here is NOT re-attached — the node cold-restores onto `TMUX_SOCKET` exactly as after
- * a host reboot, and the old one shows up in the session-memory panel as an orphan.
+ * The socket the SSH path used BEFORE the unification. Nothing is CREATED here any more, but a
+ * session an older build left here is ADOPTED in place — re-attached, written to, captured and
+ * killed on this socket — for as long as it lives (`sessionSocketProbe`, which is also where the
+ * incident that forced this is written down). The first-merged unification did the opposite: it
+ * cold-restored the node onto `TMUX_SOCKET` "exactly as after a host reboot" and left the original
+ * running as an orphan. A reboot ends the old process; an upgrade does not, so that turned every
+ * upgrade into a duplicated, half-resumed canvas. The sweeps (session memory, dev ports), the
+ * reaper and the by-name kill still list this socket for what no node claims.
  */
 export const LEGACY_RMT_TMUX_SOCKET = 'nodeterm-rmt'
 
@@ -58,11 +61,61 @@ export const LEGACY_RMT_TMUX_SOCKET = 'nodeterm-rmt'
  * `command not found` on any host whose ssh exec-channel PATH misses the install dir — most
  * visibly macOS with Homebrew's tmux in `/opt/homebrew/bin`. The prologue is one assignment, so
  * the command's own exit code (what `probeSaysAbsent` and every caller reads) is unchanged.
- * Exported for the live link's pane-input builders (`watch-link/pane-input.ts`), which build their
- * remote commands beside their local twins rather than here.
+ * Exported for the pane-input builders (`pane-input.ts`), which build their remote commands beside
+ * their local twins rather than here.
  */
 export function tmuxCmd(body: string): string {
   return `${remoteTmuxPathPrologue()}${body}`
+}
+
+/** The shell variable `sessionSocketProbe` sets, as the word a builder splices after `tmux -L`. */
+export const SESSION_SOCKET_REF = '"$_nts"'
+
+/**
+ * WHICH SOCKET HOLDS THIS SESSION, decided on the host, in the same shell line that then uses it.
+ *
+ * The unification (2026-11) moved every SSH spawn onto `RMT_TMUX_SOCKET` and, as first merged,
+ * simply stopped looking at `LEGACY_RMT_TMUX_SOCKET`. A session living there was therefore
+ * invisible on the first launch after the upgrade: `new-session -A` on the new socket found nothing
+ * and CREATED a second `nt-<id>`, the node cold-restored, and the original — a live agent CLI with
+ * its conversation — kept running detached beside it. Measured on the reporting host (2026-11-15):
+ * 27 nodes respawned in one second, 13 of them into a bare `claude` with no `--resume`, while all
+ * 27 originals (and 45 more) sat on the legacy socket holding RAM.
+ *
+ * tmux cannot move a session between servers, so the session is ADOPTED where it is: when the
+ * unified socket does not hold the name and the legacy one does, every command about that session
+ * targets the legacy socket. Nothing is ever CREATED there by choice — a name neither socket holds
+ * resolves to the unified one — so the legacy server only drains as its sessions end.
+ *
+ * Stateless on purpose. The desktop could remember "this node is on the legacy socket", but most
+ * commands here run for nodes it holds no live session for (after an app restart, for a backgrounded
+ * project), and a remembered answer outlives the session it was about. Asking costs one host-local
+ * `has-session` (two when the unified socket misses) inside an ssh exec we were making anyway.
+ *
+ * The unified socket WINS when both hold the name: that is what the first-merged build left behind
+ * on every host it ran against, and the pane the user has been typing into since is the new one.
+ *
+ * `</dev/null` because several callers ride a payload on the ssh child's stdin (`load-buffer -`);
+ * the probe must never be the one that reads it. The exact `=name` target is double-quoted — under
+ * zsh a bare leading `=` is a command lookup — and the id is spliced only when it is the
+ * `[A-Za-z0-9._-]` shape `sessionName()` produces; anything else gets the unified socket and no
+ * probe, so a hostile id never reaches a shell line through here.
+ */
+export function sessionSocketProbe(sessionId: string): string {
+  if (!/^[A-Za-z0-9._-]+$/.test(sessionId)) return `_nts=${RMT_TMUX_SOCKET}; `
+  const t = `"=${sessionId}"`
+  return (
+    `_nts=${RMT_TMUX_SOCKET}; ` +
+    `tmux -L ${RMT_TMUX_SOCKET} has-session -t ${t} </dev/null >/dev/null 2>&1 || ` +
+    `{ tmux -L ${LEGACY_RMT_TMUX_SOCKET} has-session -t ${t} </dev/null >/dev/null 2>&1 && _nts=${LEGACY_RMT_TMUX_SOCKET}; }; `
+  )
+}
+
+/** `tmuxCmd` for a command about ONE session: PATH prologue, the socket probe, then the body —
+ *  which names the socket as `SESSION_SOCKET_REF`. The body stays last, so its exit code is the
+ *  command's, exactly as with `tmuxCmd`. */
+export function sessionTmuxCmd(sessionId: string, body: string): string {
+  return tmuxCmd(`${sessionSocketProbe(sessionId)}${body}`)
 }
 
 /**
@@ -312,7 +365,17 @@ export function remoteListSessionsArgs(conn: SshConnection, controlPath: string)
   return childArgs(
     conn,
     controlPath,
-    tmuxCmd(`tmux -L ${RMT_TMUX_SOCKET} list-sessions -F '#{session_name}'`)
+    tmuxCmd(
+      // Both sockets, one exec: a session still on the legacy socket is ADOPTED
+      // (`sessionSocketProbe`), so it must also read as PRESENT here — this list is what decides
+      // warm vs cold, and "cold" types `claude --resume` into the pane. The exit code stays the
+      // unified socket's own (1 = no server = evidence of absence), except that a legacy server
+      // that listed something turns that 1 into 0: the host does hold sessions.
+      `a=$(tmux -L ${RMT_TMUX_SOCKET} list-sessions -F '#{session_name}'); r=$?; ` +
+        `b=$(tmux -L ${LEGACY_RMT_TMUX_SOCKET} list-sessions -F '#{session_name}' 2>/dev/null); ` +
+        `[ -n "$b" ] && [ "$r" = 1 ] && r=0; ` +
+        `printf '%s\\n%s\\n' "$a" "$b"; exit $r`
+    )
   )
 }
 
@@ -365,7 +428,7 @@ export function remoteTmuxPasteArgs(
   enter: boolean
 ): string[] {
   assertPasteTarget(sessionId, buffer)
-  const tmux = `tmux -L ${RMT_TMUX_SOCKET}`
+  const tmux = `tmux -L ${SESSION_SOCKET_REF}`
   // EXACT target (`exactPaneTarget`): a bare name prefix-matches a longer session on a miss.
   // Quoted for the remote shell where it is a word of its own (zsh expands a leading `=`); inside
   // the single-quoted `if-shell` body tmux's own lexer reads it.
@@ -376,7 +439,7 @@ export function remoteTmuxPasteArgs(
     `if-shell -F -t ${t} '#{pane_in_mode}' 'send-keys -t ${pane} -X cancel' ';' ` +
     `paste-buffer -d -p -r -b ${buffer} -t ${t}`
   if (enter) cmd += ` ';' send-keys -t ${t} Enter`
-  return childArgs(conn, controlPath, tmuxCmd(cmd))
+  return childArgs(conn, controlPath, sessionTmuxCmd(sessionId, cmd))
 }
 
 /**
@@ -404,7 +467,12 @@ export function remoteTypedArgs(
   return childArgs(
     conn,
     controlPath,
-    tmuxCmd(`sh -c ${posixQuote(typedInputScript('tmux', RMT_TMUX_SOCKET, sessionId, buffer))}`)
+    // The script runs under its own `sh`, which does not see this line's variables: hand the probed
+    // socket over as that process's environment.
+    sessionTmuxCmd(
+      sessionId,
+      `_nts="$_nts" sh -c ${posixQuote(typedInputScript('tmux', SESSION_SOCKET_REF, sessionId, buffer))}`
+    )
   )
 }
 
@@ -435,7 +503,7 @@ export function remoteTmuxEnterArgs(
   return childArgs(
     conn,
     controlPath,
-    tmuxCmd(`tmux -L ${RMT_TMUX_SOCKET} send-keys -t ${posixQuote(exactPaneTarget(sessionId))} ${keys}`)
+    sessionTmuxCmd(sessionId, `tmux -L ${SESSION_SOCKET_REF} send-keys -t ${posixQuote(exactPaneTarget(sessionId))} ${keys}`)
   )
 }
 
@@ -443,10 +511,19 @@ export function remoteTmuxEnterArgs(
 export function remoteDeleteBufferArgs(
   conn: SshConnection,
   controlPath: string,
-  buffer: string
+  buffer: string,
+  /** The session the paste was for — the buffer lives on THAT session's server
+   *  (`sessionSocketProbe`). Omitted = the unified socket. */
+  sessionId?: string
 ): string[] {
   assertPasteBuffer(buffer)
-  return childArgs(conn, controlPath, tmuxCmd(`tmux -L ${RMT_TMUX_SOCKET} delete-buffer -b ${buffer}`))
+  return childArgs(
+    conn,
+    controlPath,
+    sessionId === undefined
+      ? tmuxCmd(`tmux -L ${RMT_TMUX_SOCKET} delete-buffer -b ${buffer}`)
+      : sessionTmuxCmd(sessionId, `tmux -L ${SESSION_SOCKET_REF} delete-buffer -b ${buffer}`)
+  )
 }
 
 /**
@@ -471,7 +548,7 @@ export function remotePasteDelivery(
   return {
     args: remoteTmuxPasteArgs(conn, controlPath, sessionId, buffer, enter),
     body,
-    cleanup: remoteDeleteBufferArgs(conn, controlPath, buffer)
+    cleanup: remoteDeleteBufferArgs(conn, controlPath, buffer, sessionId)
   }
 }
 /**
@@ -485,6 +562,21 @@ export function remotePasteDelivery(
  */
 export function probeSaysAbsent(err: unknown): boolean {
   return (err as { code?: unknown } | null)?.code === 1
+}
+/**
+ * Did the HOST turn this ssh child away because its connection already carries all the sessions it
+ * allows (`MaxSessions`), and the child's own fallback login did not get through either?
+ *
+ * Different from no answer, and safer: the command never reached a shell and never will, while one
+ * that timed out may still land when the link thaws. Matched on the two sentences the transports
+ * write (OpenSSH's mux client; `native-mux.ts` on Windows) AND ssh's own 255: a refused child whose
+ * fallback login worked prints the same line and then exits with the remote command's status.
+ */
+export function sshSessionRefused(code: unknown, stderr: unknown): boolean {
+  return (
+    code === 255 &&
+    /Session open refused by peer|the server refused more sessions/.test(String(stderr ?? ''))
+  )
 }
 /**
  * Every tmux socket a nodeterm session can be living on, on ONE machine — used when we are asked to
@@ -547,10 +639,17 @@ export function remoteTmuxKillArgs(
   conn: SshConnection,
   controlPath: string,
   sessionId: string,
-  socket: string = RMT_TMUX_SOCKET
+  socket?: string
 ): string[] {
   // Quoted: on a zsh login shell an unquoted word starting with `=` is a command-path lookup.
-  return childArgs(conn, controlPath, tmuxCmd(`tmux -L ${socket} kill-session -t ${posixQuote(exactTarget(sessionId))}`))
+  const kill = (word: string): string => `tmux -L ${word} kill-session -t ${posixQuote(exactTarget(sessionId))}`
+  // No socket named = "this node's session, wherever it lives": the one the probe resolves, so an
+  // ADOPTED legacy session ends with its node instead of leaking as an orphan.
+  return childArgs(
+    conn,
+    controlPath,
+    socket === undefined ? sessionTmuxCmd(sessionId, kill(SESSION_SOCKET_REF)) : tmuxCmd(kill(socket))
+  )
 }
 
 /**
@@ -570,17 +669,156 @@ export function remoteTmuxKillEverySocketArgs(
 ): string[][] {
   return KILL_TMUX_SOCKETS.map((socket) => remoteTmuxKillArgs(conn, controlPath, sessionId, socket))
 }
+
+/**
+ * Exit statuses of the OWED kill line (`remoteTmuxKillOwedArgs`) that are not tmux's own 0 and 1.
+ * Chosen clear of everything else a kill child can end with: the shell's 2/126/127, the runner's
+ * 124 for "no exit status", 128+n for a signal and ssh's 255.
+ *
+ * - `SPARED`: the host looked and left the session running, because it was started, or somebody
+ *   attached to it, after the request was made. An ANSWER: the request is void.
+ * - `UNREAD`: the host could not say when the session was started or last attached to (tmux
+ *   printed nothing, or something that is not a time). Not an answer: nothing was ended and the
+ *   request stands.
+ */
+export const REMOTE_KILL_SPARED_EXIT = 96
+export const REMOTE_KILL_UNREAD_EXIT = 97
+
+/**
+ * How much older than the request a session must be before an owed kill ends it, in seconds.
+ *
+ * tmux stamps a session in whole seconds and `date +%s` answers in whole seconds, so two readings
+ * one second apart can be 0.1 s or 1.9 s apart; and the age below is taken before the line travels,
+ * so it is short by the time the line spent on the way. Both errors point the same, wrong, way: a
+ * session started (or attached to) just AFTER the request reads as older than it. The margin
+ * absorbs them. Its price is the opposite case: a session started or attached to in the last few
+ * seconds before a request that could not be delivered is left running. That one is visible in the
+ * session-memory panel; live work ended under somebody is not recoverable.
+ */
+export const REMOTE_KILL_AGE_MARGIN_S = 5
+
+/**
+ * `kill-session` for a kill that is OWED (core/pending-remote-kills.ts): it ends the session only
+ * when the session is older than the request, judged on the HOST (issue #1420).
+ *
+ * WHY. A request that could not be delivered is paid at some later connect, and an SSH project's
+ * file lives on the host, so every computer that opens it uses the same `nt-<id>` names. End a
+ * project's sessions on one computer while the host is unreachable, go on working from another, and
+ * the first one's next connect used to end the session the second had since started. A request is
+ * about the session that existed when it was made, never about a later one of the same name.
+ *
+ * `ageSeconds` is how long ago the request was recorded, measured on THIS machine with its own
+ * clock at both ends. The host compares it with the session's age by ITS clock (`session_created`
+ * against `date +%s`), so a clock difference between the two machines cancels out. Measured on tmux
+ * 3.4 and 3.7b: `session_created` is the creation second, `new-session -A` on an existing session
+ * leaves it alone, a session created again gets a new one.
+ *
+ * **Entered counts like started** (`session_last_attached`). The request usually finds the old
+ * session still there, since that is why it is owed, and the other computer then attaches to it
+ * instead of creating one: `session_created` alone would call that session old and end it under
+ * them. Measured on both builds: the value is empty for a session nobody attached to, and the
+ * second of the attach after `new-session -A` or `attach`.
+ *
+ * The same test is what keeps this machine's own respawn alive. A kill that timed out on a frozen
+ * link is still in the connection's buffer and reaches the host when the link thaws, side by side
+ * with the terminal that has started again. Measured over a real sshd, 40 runs a line, terminals
+ * closed by the kill: the undated kill 12, 7 and 0 in three passes (it is a race, and the machine's
+ * load decides it); a line that only compared `session_created` 37 and 40, because it runs longer
+ * and the terminal always attached first; with the attach compared in the shell alone 3, each an
+ * attach that landed between the read and the kill; this line 0. Hence the last step is ONE tmux
+ * command.
+ *
+ * The line, in order, and what each exit means to `remoteKillAnswer`:
+ *  1. `has-session` fails → its own status (1 = no such session: settled).
+ *  2. `session_created` or the host's clock is not a plain number, `session_last_attached` is
+ *     neither empty nor a number, or `session_id` is neither empty nor `$<digits>` →
+ *     `REMOTE_KILL_UNREAD_EXIT`. `display-message` answers a target it cannot resolve with an EMPTY
+ *     line and exit 0 (measured, both builds), which is why absence is asked first and an empty
+ *     answer never kills.
+ *  3. the session was started, or last attached to, less than the request's age plus the margin
+ *     ago → `REMOTE_KILL_SPARED_EXIT`.
+ *  4. `if-shell -F`, on the session's ID: tmux ends it only if nobody attached since the read in
+ *     step 2, and evaluates that and the kill in one go, so no attach fits in between. The ID
+ *     (not the name) also means a session created under the name meanwhile is never the target.
+ *     Still there afterwards → `REMOTE_KILL_SPARED_EXIT`, gone → 0.
+ *  5. a tmux that cannot do step 4 (no `#{==:}`, no `session_id`, or an `if-shell` that fails)
+ *     gets the plain `kill-session` on the exact name instead, and its status. There the read and
+ *     the kill are two commands, and an attach that lands between them is still ended.
+ *
+ * Targets are exact and single-quoted like every other kill here (`exactTarget`); the pane-shaped
+ * read needs the trailing colon (`=name:`), without it the answer is empty (same measurement).
+ * Plain POSIX sh with no word splitting, so it reads the same under a zsh login shell.
+ */
+export function remoteTmuxKillOwedArgs(
+  conn: SshConnection,
+  controlPath: string,
+  sessionId: string,
+  ageSeconds: number
+): string[] {
+  // A request that cannot be dated must never be sent as if it were made just now: that would end
+  // whatever is there. Throwing is the safe side, the caller reads it as "no answer".
+  if (!Number.isFinite(ageSeconds) || ageSeconds < 0) throw new Error('an owed kill needs the age of its request')
+  // Whole seconds: this number is spliced into a shell test.
+  const olderThan = Math.floor(ageSeconds) + REMOTE_KILL_AGE_MARGIN_S
+  const exact = posixQuote(exactTarget(sessionId))
+  const unread = `exit ${REMOTE_KILL_UNREAD_EXIT}`
+  const notANumber = `''|0*|*[!0-9]*) ${unread};;`
+  // The socket that holds the session, like the plain kill: an adopted legacy session ends there.
+  const tmux = `tmux -L ${SESSION_SOCKET_REF}`
+  return childArgs(
+    conn,
+    controlPath,
+    sessionTmuxCmd(
+      sessionId,
+      `${tmux} has-session -t ${exact} || exit $?; ` +
+        // The clock is read BEFORE the session: whatever happens to it after that reads as newer.
+        `_n=$(date +%s); ` +
+        `_v=$(${tmux} display-message -p -t ${posixQuote(`=${sessionId}:`)} '#{session_created} #{session_last_attached} #{session_id}'); ` +
+        // Three fields, split on the two spaces by expansion and not by word splitting (zsh does
+        // not split `$_v`). The middle one is empty for a session nobody ever attached to.
+        `_i=\${_v##* }; _v=\${_v% *}; _c=\${_v%% *}; _a=\${_v#* }; ` +
+        `case "$_c" in ${notANumber} esac; ` +
+        `case "$_n" in ${notANumber} esac; ` +
+        `case "$_a" in *[!0-9]*) ${unread};; esac; ` +
+        `case "$_i" in ''|\\$[0-9]*) ;; *) ${unread};; esac; ` +
+        `case "\${_i#?}" in *[!0-9]*) ${unread};; esac; ` +
+        `[ "$((_n - _c))" -gt ${olderThan} ] && [ "$((_n - \${_a:-0}))" -gt ${olderThan} ] || exit ${REMOTE_KILL_SPARED_EXIT}; ` +
+        // Nothing of the session's NAME goes into the command tmux parses: only the id, which the
+        // line above has just proved to be `$` and digits.
+        `if [ -n "$_i" ] && [ "$(${tmux} display-message -p '#{==:a,a}' 2>/dev/null)" = 1 ]; then ` +
+        `if ${tmux} if-shell -F -t "\${_i}:" "#{==:#{session_last_attached},\${_a}}" "kill-session -t '\${_i}'" 2>/dev/null; then ` +
+        `${tmux} has-session -t "\${_i}" 2>/dev/null && exit ${REMOTE_KILL_SPARED_EXIT}; exit 0; ` +
+        `fi; ` +
+        `${tmux} has-session -t "\${_i}" 2>/dev/null || exit 0; ` +
+        `fi; ` +
+        `${tmux} kill-session -t ${exact}`
+    )
+  )
+}
+
+/**
+ * What a kill child's exit status says about the session (`KillAnswer`). tmux's own 0 (killed) and
+ * 1 ("can't find session", "no server running") are the only proof that it is gone; the owed line's
+ * `REMOTE_KILL_SPARED_EXIT` is the host's answer that it was left alone on purpose. Everything else
+ * is no answer at all, except a refusal, which keeps its own name so a respawn waiting on this kill
+ * holds back (`sshSessionRefused`).
+ */
+export function remoteKillAnswer(code: unknown, refused: boolean): KillAnswer {
+  if (code === 0 || code === 1) return true
+  if (code === REMOTE_KILL_SPARED_EXIT) return 'spared'
+  return refused ? 'refused' : false
+}
 export function remoteCapturePaneArgs(conn: SshConnection, controlPath: string, sessionId: string, full: boolean): string[] {
   return childArgs(
     conn,
     controlPath,
-    tmuxCmd(`tmux -L ${RMT_TMUX_SOCKET} capture-pane -p -e -t ${posixQuote(exactPaneTarget(sessionId))} -S ${full ? '-' : '-200'}`)
+    sessionTmuxCmd(sessionId, `tmux -L ${SESSION_SOCKET_REF} capture-pane -p -e -t ${posixQuote(exactPaneTarget(sessionId))} -S ${full ? '-' : '-200'}`)
   )
 }
 /**
- * The VISIBLE screen of a remote session, with SGR, and nothing above it — a live link's keyframe
- * must never carry history, and `remoteCapturePaneArgs` always adds `-S`. The cursor line rides the
- * SAME tmux invocation (see `watch-link/capture-route.ts` for why, and for the measured exact-target
+ * The VISIBLE screen of a remote session, with SGR, and nothing above it — the phone's resume
+ * repaint must never carry history, and `remoteCapturePaneArgs` always adds `-S`. The cursor line rides the
+ * SAME tmux invocation (see `capture-route.ts` for why, and for the measured exact-target
  * spelling). Every piece that the REMOTE shell would otherwise read is single-quoted: tmux's `;`
  * separator (bare, it would end the tmux command and run `display-message` as a shell command), the
  * `=name:` target and the `#{…}` format. Proven under a real /bin/sh in capture-visible.realsh.test.ts.
@@ -590,45 +828,10 @@ export function remoteCaptureVisibleArgs(conn: SshConnection, controlPath: strin
   return childArgs(
     conn,
     controlPath,
-    tmuxCmd(
-      `tmux -L ${RMT_TMUX_SOCKET} capture-pane -p -e -t ${target} ';' ` +
+    sessionTmuxCmd(
+      sessionId,
+      `tmux -L ${SESSION_SOCKET_REF} capture-pane -p -e -t ${target} ';' ` +
         `display-message -p -t ${target} ${posixQuote(VISIBLE_CAPTURE_FORMAT)}`
-    )
-  )
-}
-/**
- * A live link watcher's OWN client on the host, for a node no Session is held for: a tty-allocating
- * ssh child (`-t`, like `remoteTmuxPtyArgs`) running `attach-session -E -f ignore-size,read-only` on
- * the exact target — never creating, never touching the session env, and out of the window's sizing
- * while an unflagged client is attached anywhere on the server (tmux honours `ignore-size` only then;
- * the caller spawns it at the window's current size and keeps it synced — `watch-link/watcher-client.ts`). Deliberately NOT wrapped like the owner's
- * interactive command: a host without tmux gets a failed command, never a plain login shell — a
- * watcher must not get a shell. An old remote tmux (< 3.2) rejects `-f` with a usage error: the
- * command fails and nothing attaches. Proven under a real /bin/sh in watcher-attach.realsh.test.ts
- * and on a real tty in watcher-client.realtty.test.ts.
- */
-export function remoteTmuxWatcherArgs(conn: SshConnection, controlPath: string, sessionId: string): string[] {
-  return [
-    '-t',
-    ...childArgs(
-      conn,
-      controlPath,
-      tmuxCmd(
-        `tmux -L ${RMT_TMUX_SOCKET} attach-session -E -f ${posixQuote(WATCHER_CLIENT_FLAGS)} ` +
-          `-t ${posixQuote(capturePaneTarget(sessionId))}`
-      )
-    )
-  ]
-}
-
-/** The REMOTE window size of exactly this session, so a watcher's client is spawned at it. */
-export function remoteWindowSizeArgs(conn: SshConnection, controlPath: string, sessionId: string): string[] {
-  return childArgs(
-    conn,
-    controlPath,
-    tmuxCmd(
-      `tmux -L ${RMT_TMUX_SOCKET} display-message -p -t ${posixQuote(capturePaneTarget(sessionId))} ` +
-        posixQuote(WINDOW_SIZE_FORMAT)
     )
   )
 }
@@ -653,8 +856,9 @@ export function remoteSessionAgeArgs(conn: SshConnection, controlPath: string, s
   return childArgs(
     conn,
     controlPath,
-    tmuxCmd(
-      `printf '%s %s\n' "$(tmux -L ${RMT_TMUX_SOCKET} display-message -p -t '=${sessionId}:' '#{session_created}')" "$(date +%s)"`
+    sessionTmuxCmd(
+      sessionId,
+      `printf '%s %s\n' "$(tmux -L ${SESSION_SOCKET_REF} display-message -p -t '=${sessionId}:' '#{session_created}')" "$(date +%s)"`
     )
   )
 }
@@ -685,7 +889,7 @@ export function remotePaneCommandArgs(conn: SshConnection, controlPath: string, 
   return childArgs(
     conn,
     controlPath,
-    tmuxCmd(`tmux -L ${RMT_TMUX_SOCKET} display-message -p -t ${posixQuote(exactPaneTarget(sessionId))} '#{pane_current_command}'`)
+    sessionTmuxCmd(sessionId, `tmux -L ${SESSION_SOCKET_REF} display-message -p -t ${posixQuote(exactPaneTarget(sessionId))} '#{pane_current_command}'`)
   )
 }
 
@@ -705,7 +909,7 @@ export function remoteSendKeyArgs(
   return childArgs(
     conn,
     controlPath,
-    tmuxCmd(`tmux -L ${RMT_TMUX_SOCKET} send-keys -t ${posixQuote(exactPaneTarget(sessionId))} ${keyArgs.join(' ')}`)
+    sessionTmuxCmd(sessionId, `tmux -L ${SESSION_SOCKET_REF} send-keys -t ${posixQuote(exactPaneTarget(sessionId))} ${keyArgs.join(' ')}`)
   )
 }
 
@@ -714,7 +918,7 @@ export function remotePaneCwdArgs(conn: SshConnection, controlPath: string, sess
   return childArgs(
     conn,
     controlPath,
-    tmuxCmd(`tmux -L ${RMT_TMUX_SOCKET} display-message -p -t ${posixQuote(exactPaneTarget(sessionId))} '#{pane_current_path}'`)
+    sessionTmuxCmd(sessionId, `tmux -L ${SESSION_SOCKET_REF} display-message -p -t ${posixQuote(exactPaneTarget(sessionId))} '#{pane_current_path}'`)
   )
 }
 
@@ -727,7 +931,7 @@ export function remotePaneProcessArgs(
   return childArgs(
     conn,
     controlPath,
-    tmuxCmd(`tmux -L ${RMT_TMUX_SOCKET} display-message -p -t ${posixQuote(exactPaneTarget(sessionId))} '#{pane_pid}|#{pane_current_command}'`)
+    sessionTmuxCmd(sessionId, `tmux -L ${SESSION_SOCKET_REF} display-message -p -t ${posixQuote(exactPaneTarget(sessionId))} '#{pane_pid}|#{pane_current_command}'`)
   )
 }
 
@@ -794,7 +998,7 @@ export function remotePaneOwnerCombinedArgs(
   assertPasteTarget(sessionId)
   const ps = PS_FOREGROUND_FLAGS.join(' ')
   const script =
-    `o=$(${tmuxCmd(`tmux -L ${RMT_TMUX_SOCKET} display-message -p -t ${posixQuote(exactPaneTarget(sessionId))} '${PANE_OWNER_FMT}'`)}) || exit 9; ` +
+    `o=$(${sessionTmuxCmd(sessionId, `tmux -L ${SESSION_SOCKET_REF} display-message -p -t ${posixQuote(exactPaneTarget(sessionId))} '${REMOTE_PANE_OWNER_FMT}'`)}) || exit 9; ` +
     `printf '%s\\n' "${COMBINED_PANE_MARKER.trimEnd()} $o"; ` +
     'tty=${o#*|}; tty=${tty%%|*}; ' +
     `case "$tty" in /dev/*) ps ${ps} -t "$tty" 2>/dev/null || : ;; esac`
@@ -825,7 +1029,7 @@ export function remotePaneCursorArgs(
   return childArgs(
     conn,
     controlPath,
-    tmuxCmd(`tmux -L ${RMT_TMUX_SOCKET} display-message -p -t ${posixQuote(exactPaneTarget(sessionId))} '#{cursor_x} #{cursor_y} #{cursor_flag}'`)
+    sessionTmuxCmd(sessionId, `tmux -L ${SESSION_SOCKET_REF} display-message -p -t ${posixQuote(exactPaneTarget(sessionId))} '#{cursor_x} #{cursor_y} #{cursor_flag}'`)
   )
 }
 export function tmuxProbeArgs(conn: SshConnection, controlPath: string): string[] {
@@ -1056,7 +1260,7 @@ export function remoteTmuxPtyArgs(
   confPath?: string,
   sessionEnv?: RemoteSessionEnv
 ): string[] {
-  let cmd = remoteTmuxCommand({ sessionId, remoteCwd, program, programArgs, socket: RMT_TMUX_SOCKET, confPath })
+  let cmd = remoteTmuxCommand({ sessionId, remoteCwd, program, programArgs, socket: SESSION_SOCKET_REF, confPath })
   if (extraEnv.length)
     // The replacement is a FUNCTION, not a string. This is load-bearing and not a style choice:
     // in a STRING replacement `$'`, `` $` ``, `$&` and `$$` are expansion patterns, and `$'`
@@ -1072,7 +1276,7 @@ export function remoteTmuxPtyArgs(
   // The PATH prologue goes at the very FRONT of the composed line: the session-env prologue's own
   // tmux calls (start-server / show-options) and the `command -v tmux` guard must resolve the
   // binary the same way new-session does.
-  return ['-t', ...childArgs(conn, controlPath, tmuxCmd(cmd))]
+  return ['-t', ...childArgs(conn, controlPath, sessionTmuxCmd(sessionId, cmd))]
 }
 
 /** What a tmux-less remote loses, told to the user IN the pane. English + apostrophe-free: each
@@ -1124,7 +1328,7 @@ export interface RemoteSessionEnv {
  *  upload. The `rm -f` runs unconditionally so a late-landing file cannot linger at rest. */
 function remoteSessionEnvPrologue(sessionEnv: RemoteSessionEnv, confPath?: string): string {
   const f = posixQuote(sessionEnv.file)
-  const t = `tmux -L ${RMT_TMUX_SOCKET}`
+  const t = `tmux -L ${SESSION_SOCKET_REF}`
   const parts: string[] = []
   // Names only ever come from isSafeEnvName-shaped keys, but this builder is exported territory —
   // re-filter at the splice point, the same idiom every other remote builder here uses.

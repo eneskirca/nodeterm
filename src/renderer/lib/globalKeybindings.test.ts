@@ -141,6 +141,29 @@ describe('dispatchGlobalKeydown', () => {
     expect(dispatchGlobalKeydown(ev({ metaKey: true, key: 'k' }), d)).toBe(true)
     expect(fit).toHaveBeenCalled()
   })
+  it('a chord the user gave to Fit all runs over a focused terminal under app-first only (#1399)', () => {
+    // The built-in Shift+1 cannot work there (it types `!`), so a rebound chord is the only
+    // single keystroke that reaches the overview from a terminal. terminal-first reserves it for the shell.
+    for (const isMac of [true, false]) {
+      const chord = { metaKey: isMac, ctrlKey: !isMac, shiftKey: true, key: 'o' }
+      const fit = vi.fn(() => true)
+      const over = (terminalFirst: boolean) => deps({
+        isMac,
+        activeElement: xtermEl,
+        terminalFirst: () => terminalFirst,
+        overrides: () => ({ 'canvas.fitAll': ['Cmd+Shift+O'] }),
+        handlers: { 'canvas.fitAll': fit }
+      })
+      const reserved = ev(chord)
+      expect(dispatchGlobalKeydown(reserved, over(true))).toBe(false)
+      expect(reserved.defaultPrevented).toBe(false)
+      expect(fit).not.toHaveBeenCalled()
+      const claimed = ev(chord)
+      expect(dispatchGlobalKeydown(claimed, over(false))).toBe(true)
+      expect(claimed.defaultPrevented).toBe(true)
+      expect(fit).toHaveBeenCalledTimes(1)
+    }
+  })
   it('terminal-first: trailing gestures are not offered while a terminal has focus', () => {
     // The registry half of terminal-first lives in the resolver; the gestures never went
     // through it, so without this gate Cmd+0 would still zoom the canvas out from under a

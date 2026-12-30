@@ -94,9 +94,7 @@ const GOLDEN_TEMPLATES = [
   'Quits this CLI and resumes the same session as ${variant.label}.',
   'Restarts the terminal session and resumes this conversation with ${model.id}.',
   'Switch ${claude.length} Claude sessions',
-  'Switch model (${currentModel})',
-  'System account (${hostKey})',
-  'System account (${onlyHost})'
+  'Switch model (${currentModel})'
 ]
 
 const GOLDEN_HIDE_IDS = [

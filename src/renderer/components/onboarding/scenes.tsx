@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { useReducedMotion } from '../../lib/useReducedMotion'
 import type { AgentId } from '@shared/agents/config'
 import { AgentIcon } from '../../lib/agentIcons'
 import { IconTerminal, IconNote, IconEditor } from '../icons'
@@ -7,7 +8,7 @@ import { AgentMascot } from '../../nodes/AgentMascot'
 /**
  * Animated scenes for the first-run setup tour (OnboardingFlow). All motion is CSS-only
  * (keyframes in styles.css, `.onb-*`) so there are no new dependencies; every scene loops
- * and respects `prefers-reduced-motion` (styles.css freezes them to their final frame).
+ * and follows the app’s Reduce Motion setting.
  * Where a scene depicts real UI (context menu, terminal node, kanban columns) it reuses
  * the app's OWN classes (`ctx-menu`/`ctx-item`, `term-node__status`, kanban column look)
  * so the tour never drifts from what the user actually gets.
@@ -179,18 +180,16 @@ const KANBAN_CARDS = [
  *  on a timer (transition-driven, so a JS toggle is enough — no per-card keyframes). The
  *  stage is centered in the scene and the columns mirror the real board's column panels. */
 export function SceneKanban({ pulseKey }: { pulseKey?: number }) {
-  const [board, setBoard] = useState(false)
-  const reduced = useRef(
-    typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches
-  )
+  const reduced = useReducedMotion()
+  const [board, setBoard] = useState(reduced)
   useEffect(() => {
-    if (reduced.current) {
+    if (reduced) {
       setBoard(true) // static: show the board form
       return
     }
     const t = setInterval(() => setBoard((b) => !b), 2600)
     return () => clearInterval(t)
-  }, [])
+  }, [reduced])
   // an external pulse (the user pressing ⌘⇧B for real) flips the scene too — the animation
   // answers their keystroke, which is the whole point of the try-it interaction
   const lastPulse = useRef(pulseKey)
@@ -247,18 +246,16 @@ export function SceneChatView({
   keys: string[]
   pulseKey?: number
 }) {
-  const [chat, setChat] = useState(false)
-  const reduced = useRef(
-    typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches
-  )
+  const reduced = useReducedMotion()
+  const [chat, setChat] = useState(reduced)
   useEffect(() => {
-    if (reduced.current) {
+    if (reduced) {
       setChat(true) // static: show the chat face — the thing this step introduces
       return
     }
     const t = setInterval(() => setChat((c) => !c), 2800)
     return () => clearInterval(t)
-  }, [])
+  }, [reduced])
   // the user pressing the real chord flips the scene too — the animation answers their keystroke
   const lastPulse = useRef(pulseKey)
   useEffect(() => {

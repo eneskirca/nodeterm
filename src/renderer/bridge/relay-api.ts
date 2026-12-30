@@ -46,6 +46,7 @@ import {
   RpcClient,
   buildHostedApi,
   buildRealApi,
+  buildSeatApi,
   buildFilesApi,
   buildAgentApi,
   buildCanvasApi,
@@ -213,10 +214,6 @@ export function buildRelayApi(
     boardDispatch: stub.boardDispatch,
     stationOutcome: stub.stationOutcome,
     stationHandover: stub.stationHandover,
-    // Live links publish THIS machine's terminals; a relay tab shows another machine's, so it takes
-    // the inert stub (create answers `unsupported`). Never the local preload's real member, which
-    // `...local` would otherwise hand it: that would offer to publish a node id this core does not run.
-    watchLink: stub.watchLink,
     // Share with team drives THIS machine's ssh for one of THIS machine's SSH projects; a relay
     // tab's projects are the host's, so `...local` would aim a host project id at the local ssh
     // manager. The stub answers E_UNSUPPORTED instead.
@@ -246,7 +243,13 @@ export function buildRelayApi(
     // The hosted team verbs — ONLY on a tab joined by a hosted team's code. A Team Access relay
     // tab's host answers none of them, so there the key is absent altogether (never `undefined`),
     // and every `api.hosted` check in the renderer takes its old path.
-    ...(hosted ? buildHostedApi(client) : {})
+    ...(hosted ? buildHostedApi(client) : {}),
+
+    // The other kind of relay tab: a SEAT on a desktop host (Team Access). Its host nudges it when
+    // the host's tab bar changes, so the seat's tabs can follow (issue #1507, lib/seatTabFollow.ts).
+    // A subscription only — nothing is sent. Absent on a hosted tab, whose tabs follow the team's
+    // shared set (`hosted.onSharedChanged`); an older host simply never sends the event.
+    ...(hosted ? {} : buildSeatApi(client))
   } satisfies NodeTerminalApi
 
   return {

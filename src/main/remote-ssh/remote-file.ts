@@ -6,8 +6,11 @@ import {
   parseTranscriptWindow,
   transcriptPageCommand,
   parseTranscriptPage,
+  transcriptSizesCommand,
+  parseTranscriptSizes,
   type TranscriptWindow,
-  type TranscriptPage
+  type TranscriptPage,
+  type TranscriptSize
 } from '../../core/remote-ssh/transcript-window'
 import { childArgs } from '../../core/remote-ssh/control-master'
 import { posixQuote, type SshConnection } from '../../shared/ssh'
@@ -50,16 +53,51 @@ export class ContextReadError extends Error {
   }
 }
 
+/** How one read stands in its master's exec queue. `background` marks a POLL — a read nobody is
+ *  waiting on, which must not stand in front of one somebody is (`SshChildPriority`). */
+export interface RemoteRunOptions {
+  background?: boolean
+}
+export type RemoteRunner = (args: string[], opts?: RemoteRunOptions) => Promise<{ code: number; stdout: string }>
+
+/** The context poller's reads: one a second per live session for as long as the app runs. */
+const POLL: RemoteRunOptions = { background: true }
+
 /** Reads over the project's ControlMaster. Legacy methods fail open; context reads throw. */
 export class RemoteFile {
-  constructor(private run: (args: string[]) => Promise<{ code: number; stdout: string }>) {}
+  constructor(private run: RemoteRunner) {}
 
   /** Strict snapshot read for the context poller: failure must trigger backoff, not look idle. */
   async readContextWindow(ref: RemoteFileRef, offset: number | null, cap: number): Promise<TranscriptWindow> {
-    const command = transcriptWindowCommand(ref.path, offset, cap)
+    const stdout = await this.runPoll(ref.conn, ref.controlPath, transcriptWindowCommand(ref.path, offset, cap))
+    try {
+      return parseTranscriptWindow(stdout, cap)
+    } catch {
+      throw new ContextReadError('malformed reply')
+    }
+  }
+
+  /**
+   * The current size of MANY transcripts on one connection, in ONE round trip (see
+   * `transcriptSizesCommand` for why the idle poll is batched). STRICT like `readContextWindow`: a
+   * probe that failed or cannot be parsed throws, so the poller falls back to per-transcript reads
+   * instead of taking a broken probe for "nothing changed".
+   */
+  async readSizes(conn: SshConnection, controlPath: string, paths: readonly string[]): Promise<TranscriptSize[]> {
+    const stdout = await this.runPoll(conn, controlPath, transcriptSizesCommand(paths))
+    try {
+      return parseTranscriptSizes(stdout, paths.length)
+    } catch {
+      throw new ContextReadError('malformed reply')
+    }
+  }
+
+  /** One of the context poller's commands: background in the exec queue, and a failure is an error
+   *  with a loggable reason, never an empty answer. */
+  private async runPoll(conn: SshConnection, controlPath: string, command: string): Promise<string> {
     let result: { code: number; stdout: string }
     try {
-      result = await this.run(childArgs(ref.conn, ref.controlPath, command))
+      result = await this.run(childArgs(conn, controlPath, command), POLL)
     } catch {
       throw new ContextReadError('runner error')
     }
@@ -70,11 +108,7 @@ export class RemoteFile {
       throw new ContextReadError(typeof code === 'string' && /^[A-Z0-9_]{1,64}$/.test(code) ? code : 'runner error')
     }
     if (code !== 0) throw new ContextReadError(`exit ${code}`)
-    try {
-      return parseTranscriptWindow(result.stdout, cap)
-    } catch {
-      throw new ContextReadError('malformed reply')
-    }
+    return result.stdout
   }
 
   /**
@@ -128,4 +162,29 @@ export class RemoteFile {
       return ''
     }
   }
+}
+
+/** What `remoteFileOver` needs of the SSH-project manager: its runner. */
+export interface RemoteFileHost {
+  sshRun(
+    args: string[],
+    stdin?: string,
+    opts?: { timeoutMs?: number; background?: boolean }
+  ): Promise<{ code: number; stdout: string }>
+}
+
+/**
+ * The RemoteFile main reads through: bound to the SSH-project manager's own ssh runner, so reads
+ * reuse the live master. The manager is resolved on every read — it is created after this reader —
+ * and a read before it exists fails open with a non-zero code (RemoteFile maps that to empty).
+ *
+ * This is also where a read's queue class reaches the runner: a poll is passed on as background,
+ * everything else exactly as it always was (one argument).
+ */
+export function remoteFileOver(manager: () => RemoteFileHost | null | undefined): RemoteFile {
+  return new RemoteFile((args, opts) => {
+    const host = manager()
+    if (!host) return Promise.resolve({ code: 1, stdout: '' })
+    return opts?.background ? host.sshRun(args, undefined, { background: true }) : host.sshRun(args)
+  })
 }

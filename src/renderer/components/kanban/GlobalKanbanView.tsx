@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { BridgeLink, CanvasNodeState, ProjectKanban } from '@shared/types'
-import { AGENT_CONFIG, BUILTIN_AGENT_IDS, type AgentId } from '@shared/agents/config'
+import { AGENT_CONFIG, BUILTIN_AGENT_IDS } from '@shared/agents/config'
 import { useProjects } from '../../state/projects'
 import { useSettings } from '../../state/settings'
 import { useBoardWallpaperStyle } from '../../state/wallpaper'
@@ -12,16 +12,13 @@ import {
 } from '../../lib/kanban'
 import { KanbanColumn, type KanbanLane } from './KanbanColumn'
 import { SessionCard } from './SessionCard'
-import { projectSessionSource } from '../LiveLinkChip'
 import { toKanbanSessionState } from '../../canvas/toKanbanSessionState'
-import { createAgentNode, createBrowserNode, createStickyNode, createTerminalNode, flowToNodeStates, resolveNewNodeAccount } from '../../state/workspace'
 import { markCanvasCovered } from '../../lib/canvasCovered'
 import { showCanvas, useViewMode } from '../../state/viewMode'
 import { KanbanScopeSwitch } from './KanbanScopeSwitch'
 import { agentStatusForProject, sessionForProject, useSessionRegistryVersion } from '../../session/session'
 import { ProjectSessionScope } from '../../session/owning-project'
 import { isHostedReadOnly } from '../../state/hostedTeams'
-import { activePermissionMode } from '../../state/permissionMode'
 import { CardModal } from './CardModal'
 import { ContextMenu, type MenuItem } from '../ContextMenu'
 import { IconAgent, IconNote, IconTerminal, IconWeb } from '../icons'
@@ -125,6 +122,9 @@ const Swimlane = memo(function Swimlane({
   // The card face's Ports chip, for the active project's lane only: the dev-port scanner covers the
   // project on the canvas and nothing else, so a background lane would show a stale or empty list.
   const portsRemote = useProjects((s) => !!s.getProject(projectId)?.ssh)
+  // A relay / team lane's cards show no subagent chip (SessionCard's `relayProject`). A lane is a
+  // project the store holds, where this is `isRemoteProjectId`'s answer.
+  const relayProject = useProjects((s) => !!s.getProject(projectId)?.remote)
   const cardPorts = useMemo(
     () => (projectId === activePortsProjectId ? { projectId, remote: portsRemote } : undefined),
     [projectId, activePortsProjectId, portsRemote]
@@ -163,8 +163,6 @@ const Swimlane = memo(function Swimlane({
     return teamsRef.current
   }, [liveTeams, ropes, nodes])
   const travel = useCallback((nodeId: string) => onOpenNode(nodeId, projectId), [onOpenNode, projectId])
-  // Which machine this lane's nodes run on: only a local lane shows this machine's LIVE chips (R57).
-  const liveLinkSource = projectSessionSource(projectId)
   // The agent-status store of the session this LANE's project belongs to — a lane is not the
   // active project, and a team lane's cards read its relay session's store (they share node ids
   // with the handed-off SSH project, whose entries are the default store's).
@@ -304,11 +302,11 @@ const Swimlane = memo(function Swimlane({
           team={teams.get(s.id) ?? NO_STATIONS}
           onTravel={travel}
           columnCategory={category}
-          liveLinkSource={liveLinkSource}
           ports={cardPorts}
           onOpenPort={openPort}
           onRunQueued={runQueued}
           statusStore={statusStore}
+          relayProject={relayProject}
         />
       ))
     }]

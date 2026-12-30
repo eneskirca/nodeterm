@@ -1,10 +1,8 @@
 import { memo, useState } from 'react'
+import { sshHostKey } from '@shared/ssh'
 import type { KanbanCardMeta, KanbanColumnCategory, KanbanLabel, KanbanPriority } from '@shared/types'
 import { useAgentStatus, type AgentStatusSession } from '../../state/agentStatus'
 import { AccountChip, useAccountChip } from '../AccountChip'
-import { LiveLinkChip, showsLiveLinks } from '../LiveLinkChip'
-import type { SessionSource } from '../../session/session'
-import { useWatchLinks } from '../../state/watchLinks'
 import { ContextMeter } from '../ContextMeter'
 import { transcriptSessionFor } from '../../lib/transcriptSession'
 import { isRemoteSessionNode } from '@shared/worktree'
@@ -23,6 +21,7 @@ import type { TeamStation } from '../../lib/teamProgress'
 import { cardShowsOverdue, sessionNameRepeatsTitle } from '../../lib/cardRedundancy'
 import { PortsChip } from '../PortsChip'
 import { QueuedLaunchChip } from './QueuedLaunchChip'
+import { SubagentChip } from './SubagentChip'
 import type { SelectMods } from '../../lib/cardSelection'
 
 const PRIO_COLOR = Object.fromEntries(PRIORITIES.map((p) => [p.id, p.color])) as Record<KanbanPriority, string>
@@ -53,10 +52,6 @@ interface SessionCardProps {
   onTravel?: (nodeId: string) => void
   /** The lifecycle category of the column the card sits in (lib/cardRedundancy reads it). */
   columnCategory?: KanbanColumnCategory
-  /** The session the board's PROJECT belongs to (`projectSessionSource`). Only a local one shows
-   *  this machine's LIVE chip, or counts a link as card detail — a relay tab's node with the same
-   *  id is another machine's terminal (R57). */
-  liveLinkSource: SessionSource | null
   /** The card's project, when the dev-port scanner covers it (the project on the canvas). Absent =
    *  no Ports chip: the scanner scans the active project only, so an Omni lane of a background
    *  project would only ever show a stale or empty list. A stable object per board (memo). */
@@ -72,6 +67,12 @@ interface SessionCardProps {
    *  project's too, so the default store would show that project's state on this card. Absent =
    *  the default store. A stable reference per board (SessionCard is memoized). */
   statusStore?: AgentStatusSession['store']
+  /** The card's project is a relay / team tab (`project.remote`): no subagent chip. The subagent
+   *  card store is THIS machine's and keyed by node id, while a team tab's node ids are the host's
+   *  (after Share with team the handed-off SSH project holds the same ids), so a chip there would
+   *  count another project's cards. The sessions sidebar and the card modal's list gate the same
+   *  way. A boolean, so the memo holds. */
+  relayProject?: boolean
   /** This card is part of the board's multi-selection. */
   selected?: boolean
   /** Every click is offered to the board's selection first (⌘/Ctrl-click, Shift-click, or any
@@ -82,8 +83,8 @@ interface SessionCardProps {
 
 export const SessionCard = memo(function SessionCard({
   session, meta, labels = [], onOpen, onDragStart, onDragEnd, onDropAt, onContext, pulls,
-  pullFreshness = 'fresh', onOpenIssue, team, onTravel, columnCategory, liveLinkSource, ports, onOpenPort, onRunQueued,
-  statusStore, selected = false, onSelectClick
+  pullFreshness = 'fresh', onOpenIssue, team, onTravel, columnCategory, ports, onOpenPort, onRunQueued,
+  statusStore, relayProject = false, selected = false, onSelectClick
 }: SessionCardProps) {
   // THIS card's agent status, subscribed per card rather than threaded down from the board.
   // KanbanView used to hold `useAgentStatus((s) => s.byId)` and pass the map through the column:
@@ -97,7 +98,12 @@ export const SessionCard = memo(function SessionCard({
   // The board is the canvas's other view of the same node (CONTRIBUTING), so the card carries the
   // node header's account chip from the same helper — created-with account, else what the session
   // was observed running as.
-  const accountChip = useAccountChip(session.spawn.accountId, status?.account, statusStore)
+  const accountChip = useAccountChip(
+    session.spawn.accountId,
+    status?.account,
+    statusStore,
+    session.spawn.ssh ? sshHostKey(session.spawn.ssh) : undefined
+  )
   // Local drag state only styles THIS card (ghost look) — the drag payload lives in KanbanView.
   const [dragging, setDragging] = useState(false)
   // Which edge a drag is hovering over → shows the drop line (top = before, bottom = after).
@@ -122,16 +128,10 @@ export const SessionCard = memo(function SessionCard({
     ? status.session
     : undefined
   const priority = meta?.priority
-  // A live link counts as detail: "this terminal is being broadcast" must show on the card whatever
-  // else it has to say (a primitive selector — see LiveLinkChip).
-  const showLive = showsLiveLinks(liveLinkSource)
-  const hasLiveLink = useWatchLinks(
-    (s) => showLive && session.kind === 'terminal' && (s.byNode[session.id]?.length ?? 0) > 0
-  )
   // The account chip counts as detail in its own right: a card whose only thing to say is "this
   // one is on the other Claude login" is exactly the card that must say it.
   const hasDetail =
-    !!status?.sessionId || !!sessionName || !!accountChip || hasLiveLink || stickyPreview.includes('\n')
+    !!status?.sessionId || !!sessionName || !!accountChip || stickyPreview.includes('\n')
   return (
     <div
       className={`kanban-card kanban-card--session${dragging ? ' kanban-card--dragging' : ''}${
@@ -181,34 +181,46 @@ export const SessionCard = memo(function SessionCard({
       }}
       title="Open card"
     >
+      {/* The top row has two parts (issue #1493). `kanban-card__main` holds what GIVES WAY: the
+          title, and the chips in one cluster that drops below the title when it no longer fits
+          beside it. The status badge and the unread dot are the row's own children, after it, and
+          never shrink — so a card with every chip still says RUNNING / NEEDS YOU in full. A chip
+          added here goes INSIDE `kanban-card__chips`; at the row's level it would push the badge
+          off the card again. */}
       <div className="kanban-card__row">
-        <span className="kanban-card__nodedot" style={{ background: session.color }} />
-        <NodeIconView icon={session.icon} size={14} className="kanban-card__icon" />
-        <span className="kanban-card__title">{session.title}</span>
-        {session.kind === 'terminal' && onOpenIssue && (
-          <IssueRefChip issueRef={session.issueRef} onOpen={onOpenIssue} />
-        )}
-        {session.kind === 'terminal' && team && team.length > 0 && onTravel && (
-          <TeamProgressChip stations={team} onTravel={onTravel} statusStore={statusStore} />
-        )}
-        {session.kind === 'terminal' && session.pendingLaunch && (
-          <QueuedLaunchChip
-            nodeId={session.id}
-            pending={session.pendingLaunch}
-            firstOpen={session.launchFirstOpen}
-            onRun={onRunQueued ? () => onRunQueued(session.id) : undefined}
-          />
-        )}
-        {/* The canvas node header's Ports chip — one component, so the two views of a session
-            cannot disagree. It stops its own clicks, so opening it never opens the card. */}
-        {session.kind === 'terminal' && ports && onOpenPort && (
-          <PortsChip
-            nodeId={session.id}
-            projectId={ports.projectId}
-            remote={ports.remote}
-            onOpenUrl={(url) => onOpenPort(session.id, url)}
-          />
-        )}
+        <div className="kanban-card__main">
+          <span className="kanban-card__nodedot" style={{ background: session.color }} />
+          <NodeIconView icon={session.icon} size={14} className="kanban-card__icon" />
+          <span className="kanban-card__title">{session.title}</span>
+          {session.kind === 'terminal' && (
+            <span className="kanban-card__chips">
+              {onOpenIssue && <IssueRefChip issueRef={session.issueRef} onOpen={onOpenIssue} />}
+              {team && team.length > 0 && onTravel && (
+                <TeamProgressChip stations={team} onTravel={onTravel} statusStore={statusStore} />
+              )}
+              {/* The node's subagent cards, counted (nothing while it has none); the modal lists them. */}
+              {!relayProject && <SubagentChip nodeId={session.id} />}
+              {session.pendingLaunch && (
+                <QueuedLaunchChip
+                  nodeId={session.id}
+                  pending={session.pendingLaunch}
+                  firstOpen={session.launchFirstOpen}
+                  onRun={onRunQueued ? () => onRunQueued(session.id) : undefined}
+                />
+              )}
+              {/* The canvas node header's Ports chip — one component, so the two views of a session
+                  cannot disagree. It stops its own clicks, so opening it never opens the card. */}
+              {ports && onOpenPort && (
+                <PortsChip
+                  nodeId={session.id}
+                  projectId={ports.projectId}
+                  remote={ports.remote}
+                  onOpenUrl={(url) => onOpenPort(session.id, url)}
+                />
+              )}
+            </span>
+          )}
+        </div>
         {session.kind === 'sticky' && <span className="kanban-card__kind">note</span>}
         {session.kind === 'browser' && <span className="kanban-card__kind">web</span>}
         {badge === 'dropped' && (
@@ -287,7 +299,6 @@ export const SessionCard = memo(function SessionCard({
             <>
               <ContextMeter sessionId={cardTranscript.sessionId ?? null} fromLaunchId={cardTranscript.fallback} nodeId={session.id} remote={isRemoteSessionNode(session.spawn)} agentId={session.agentId ?? session.spawn.agentId ?? status?.agentId} />
               <AccountChip chip={accountChip} />
-              <LiveLinkChip nodeId={session.id} source={liveLinkSource} className="kanban-card__live" />
               {sessionName && (
                 <span className="kanban-card__session" title={sessionName}>
                   {sessionName}

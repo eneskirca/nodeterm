@@ -110,6 +110,35 @@ Retargeting the reaper is a separate change with separate risk (it would start k
 user is looking at). This feature adds **sight**, not policy: it shows the 31 GB and lets a human
 decide. The one thing it shares with the reaper is `readMemInfo` (§3).
 
+### The count cap covers only this instance's own sessions (2026-12)
+
+Desktop SSH projects spawn on the host's own `node-terminal` socket, so a nodeterm server on that
+host sees them. Measured on a 64 GB Linux host with healthy memory: the server's count cap reaped 71
+of a desktop's sessions on two days, the queued stations first (an idle shell is the longest-silent
+session there is). The cap now neither counts nor takes a session that belongs to another nodeterm;
+memory and pty pressure still reap any idle detached one.
+
+`ownershipFormat` decides, from two values the existing `list-windows` can already read at no extra
+cost (a tmux format falls through to the session environment): an `SSH_CONNECTION` that is not our
+own (tmux sets or clears it on every create and attach, so it covers SSH plain terminals, which
+carry no `-e`), or a `NODETERM_HOOK_ENDPOINT` that is not our own (a second instance on the same
+machine). No evidence means ours. tmux itself makes the comparison and prints only `1` or `0`: the
+values are free text, so printing them let a newline forge a row (and an attached session be killed),
+a `|` hide its own session from the sweep, and a process without a UTF-8 locale misread its own
+non-ASCII path as somebody else's.
+
+- **Desktop**: unchanged for a single-user machine; it now also spares a local server's and a
+  phone's sessions.
+- **Server Edition**: the same rule, from the same core default; neither shell wires anything. A
+  server started by hand from a desktop's SSH terminal carries the same `SSH_CONNECTION` as that
+  desktop, so that desktop's plain terminals count as its own. Run the server as a service.
+- **Legacy `nodeterm-rmt` leftovers**: sessions that arrived over SSH and that nobody will re-attach
+  are no longer cleaned while memory is healthy, only under pressure.
+- **Mobile**: no change in the apps. A session last viewed by a phone over SSH is spared by the cap.
+- **Windows session host**: unchanged; its listing carries no owner, so every session is ours.
+- **macOS as an SSH host**: there is no memory term there, so only pty pressure reaps a foreign
+  session.
+
 
 ### The reaper does not cull on a byte watermark on macOS either
 
@@ -177,14 +206,35 @@ assumption — a hard-coded 4096 under-reports **4×** on a 16 KiB-page arm64 ke
 64 KiB-page enterprise arm64 builds (it would print 40 MB for a 640 MB session). Do not "optimise"
 this back to `statm`.
 
-Non-Linux (and an unreadable `/proc`) falls through to one `ps -eo pid,ppid,rss` call, through the
-same injectable seam as tmux — nothing in `session-memory.ts` reaches a subprocess around it.
+Non-Linux (and an unreadable `/proc`) falls through to one `ps -eo pid,ppid,rss,comm` call, through
+the same injectable seam as tmux — nothing in `session-memory.ts` reaches a subprocess around it.
 
 `rollupTree` walks each pane pid's descendants with a `seen` guard (a table captured while pids are
 recycling can present a cyclic ppid chain, and a sweep that hangs is worse than one that
 under-reports). **`childCount` counts EVERY descendant**, the agent CLI included: `pane_pid` is the
-pane's *shell*, so a claude session with two MCP servers reports **3**. The panel therefore says
-"child processes", never "MCP" — a plain `npm run dev` has children too.
+pane's *shell*, so a claude session with two MCP servers reports **3**.
+
+A row's number is that whole tree. The line under it is how the tree splits: `claude 538 MB · 14
+other processes 1.2 GB`, two parts that add up to the row. It names the LARGEST process in the tree,
+which is usually the agent CLI and is what a reader wants either way when a total looks high. It says
+"processes", never "MCP": a plain `npm run dev` has them too.
+
+### Comparing the panel with other tools
+
+The panel reports its measure (`metric`) and the time of the reading. A row is a tree SUM, so compare
+it with a sum in the same measure, on the same processes:
+
+| Session of 7 processes, measured on a Mac | |
+|---|---|
+| The panel | 751 MB |
+| `footprint -p <pid> -p <pid> …` for all seven, "Summary Footprint" | 751 MB, 620 MB of it compressed or swapped |
+| `footprint <claude pid>` alone | 232 MB |
+| `ps` rss, summed | 148 MB |
+
+`rss` leaves compressed pages out, and an idle process is mostly compressed: one idle MCP `node`
+measured 242 MB of footprint and 4 MB of rss. A panel figure far above `ps` is therefore normal on
+macOS. An SSH host is the exception: it is read with `ps`, so its rows are rss on a macOS host too,
+and the panel says so.
 
 `list-panes -a` emits one line per **pane**, so the first pane of a session wins in both legs (same
 key, same order) — one session is one row.
@@ -509,7 +559,10 @@ own `×` use.
   `workspaceStore.sshProjectIdForNode` plus that project's ControlMaster, see `core/remote-end.ts`)
   now answers without a live client, and an undelivered kill is recorded
   (`core/pending-remote-kills.ts`) and settled on that host's next connect instead of being
-  swallowed. `planSessionKill` stays for the panel's ORPHAN rows, which no project claims.
+  swallowed. `planSessionKill` stays for the panel's ORPHAN rows, which no project claims. Their
+  kill (`sshProject.killSessions`) is owed the same way since issue #1420: a row ended while the
+  master is down, or over a link that did not answer, is recorded and paid on that host's next
+  connect instead of coming back on the next refresh unexplained.
 
 ## 10. Device checklist
 
@@ -600,9 +653,10 @@ Layout and theming (argued from CSS only)
 18. fitView / goToNode must no longer tuck nodes under the pill.
 
 Rows, travel and the panel itself
-19. A `claude` node with 2 MCP servers must read `+3 child processes`, not +2: `pane_pid` is the
-    pane's SHELL, so the count includes the agent CLI itself. This is the ONLY item that can
-    falsify the "reports 3" claim made twice above; everything else about the sub-line is arithmetic.
+19. A `claude` node with 2 MCP servers must read `claude … · 3 other processes …`: `pane_pid` is the
+    pane's SHELL, so the tree is 4 processes and the 3 others are the shell and both servers. This is
+    the ONLY item that can falsify the "reports 3" claim above; the rest of the sub-line is arithmetic.
+    The two sizes on it must add up to the row's number, give or take rounding.
 20. Travel to a row whose node lives in a CLOSED project: the tab must REOPEN and the camera land on
     the node. This is the likeliest thing on the list to be wrong — the load and the focus happen in
     the same tick, and `travelToNode` (not `focusNodeById`) is what handles it.

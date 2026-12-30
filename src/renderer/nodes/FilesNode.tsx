@@ -58,6 +58,7 @@ import { canUseLocalShell, downloadRoute } from '../lib/download'
 import { osRevealLabel } from '../lib/osReveal'
 import { ROW_DOWNLOAD_TITLE, useDownloads, type RowDownloadState } from '../lib/useDownloads'
 import { DownloadStrip } from '../components/DownloadStrip'
+import { ContentGuardHost } from './useContentGuard'
 
 /**
  * Shown when the parent listing could not be read either. It deliberately names BOTH possible
@@ -554,54 +555,56 @@ export function FilesNode({ id, data, selected }: NodeProps<CanvasNode>) {
             }}
           />
 
-          <div
-            ref={listRef}
-            className="files-node__list nodrag nowheel"
-            tabIndex={0}
-            onKeyDown={onListKeyDown}
-            onContextMenu={(e) => openMenu(e, null)}
-          >
-            {/* Four distinct states, kept distinct. "Still loading", "could not read", "the
-                folder is empty" and "your filter matches nothing" are different facts, and
-                collapsing any of them into a blank pane is exactly the failure this repo's
-                house rules call out. */}
-            {entries === null ? (
-              <div className="files-node__empty">Loading…</div>
-            ) : error ? (
-              <div className="files-node__empty files-node__empty--error">{error}</div>
-            ) : entries.length === 0 ? (
-              <div className="files-node__empty">This folder is empty.</div>
-            ) : shown.length === 0 ? (
-              <div className="files-node__empty">Nothing matches “{query.trim()}”.</div>
-            ) : (
-              shown.map((entry) => (
-                <div
-                  key={entry.name}
-                  ref={(el) => {
-                    if (el) rowRefs.current.set(entry.name, el)
-                    else rowRefs.current.delete(entry.name)
-                  }}
-                  className={`files-node__row${entry.ignored ? ' is-ignored' : ''}${
-                    entry.name === selectedName ? ' is-selected' : ''
-                  }`}
-                  title={childPath(cwd, entry.name)}
-                  // Click selects, double-click opens (a folder navigates into itself) — the
-                  // desktop file-manager contract, and what makes the keyboard usable: a single
-                  // click that opened could never leave a selection for the arrows to move.
-                  onClick={() => select(entry.name)}
-                  onDoubleClick={() => open(entry)}
-                  onContextMenu={(e) => {
-                    select(entry.name)
-                    openMenu(e, entry)
-                  }}
-                >
-                  <EntryGlyph dir={entry.dir} />
-                  <span className="files-node__name">{entry.name}</span>
-                  <RowDownloadMark state={rowDl[childPath(cwd, entry.name)]} />
-                </div>
-              ))
-            )}
-          </div>
+          <ContentGuardHost>
+            <div
+              ref={listRef}
+              className="files-node__list nodrag nowheel"
+              tabIndex={0}
+              onKeyDown={onListKeyDown}
+              onContextMenu={(e) => openMenu(e, null)}
+            >
+              {/* Four distinct states, kept distinct. "Still loading", "could not read", "the
+                  folder is empty" and "your filter matches nothing" are different facts, and
+                  collapsing any of them into a blank pane is exactly the failure this repo's
+                  house rules call out. */}
+              {entries === null ? (
+                <div className="files-node__empty">Loading…</div>
+              ) : error ? (
+                <div className="files-node__empty files-node__empty--error">{error}</div>
+              ) : entries.length === 0 ? (
+                <div className="files-node__empty">This folder is empty.</div>
+              ) : shown.length === 0 ? (
+                <div className="files-node__empty">Nothing matches “{query.trim()}”.</div>
+              ) : (
+                shown.map((entry) => (
+                  <div
+                    key={entry.name}
+                    ref={(el) => {
+                      if (el) rowRefs.current.set(entry.name, el)
+                      else rowRefs.current.delete(entry.name)
+                    }}
+                    className={`files-node__row${entry.ignored ? ' is-ignored' : ''}${
+                      entry.name === selectedName ? ' is-selected' : ''
+                    }`}
+                    title={childPath(cwd, entry.name)}
+                    // Click selects, double-click opens (a folder navigates into itself) — the
+                    // desktop file-manager contract, and what makes the keyboard usable: a single
+                    // click that opened could never leave a selection for the arrows to move.
+                    onClick={() => select(entry.name)}
+                    onDoubleClick={() => open(entry)}
+                    onContextMenu={(e) => {
+                      select(entry.name)
+                      openMenu(e, entry)
+                    }}
+                  >
+                    <EntryGlyph dir={entry.dir} />
+                    <span className="files-node__name">{entry.name}</span>
+                    <RowDownloadMark state={rowDl[childPath(cwd, entry.name)]} />
+                  </div>
+                ))
+              )}
+            </div>
+          </ContentGuardHost>
 
           {/* Where a finished scp pull can be revealed, and where a failure says why — the row's
               own mark only flashes ✓ / !. */}
