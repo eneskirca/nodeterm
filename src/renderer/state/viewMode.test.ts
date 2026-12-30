@@ -169,24 +169,24 @@ describe('Omni is a scope of the kanban side, not a third view', () => {
 })
 
 describe('kanbanLayout toggle (vertical vs horizontal)', () => {
-  beforeEach(() => useViewMode.setState({ kanbanLayout: 'vertical' }))
-  it('defaults to vertical and flips between vertical and horizontal', () => {
-    expect(useViewMode.getState().kanbanLayout).toBe('vertical')
-    useViewMode.getState().toggleKanbanLayout()
+  beforeEach(() => useViewMode.setState({ kanbanLayout: parseKanbanLayout(null) }))
+  it('defaults to horizontal and flips between horizontal and vertical', () => {
     expect(useViewMode.getState().kanbanLayout).toBe('horizontal')
     useViewMode.getState().toggleKanbanLayout()
     expect(useViewMode.getState().kanbanLayout).toBe('vertical')
+    useViewMode.getState().toggleKanbanLayout()
+    expect(useViewMode.getState().kanbanLayout).toBe('horizontal')
   })
   it('is saved per machine, and a value it does not know reads as the default', () => {
     const saved = new Map<string, string>()
     vi.stubGlobal('localStorage', { getItem: (k: string) => saved.get(k) ?? null, setItem: (k: string, v: string) => void saved.set(k, v) })
-    useViewMode.getState().setKanbanLayout('horizontal')
-    expect(saved.get(KANBAN_LAYOUT_KEY)).toBe('horizontal')
-    useViewMode.getState().toggleKanbanLayout()
+    useViewMode.getState().setKanbanLayout('vertical')
     expect(saved.get(KANBAN_LAYOUT_KEY)).toBe('vertical')
+    useViewMode.getState().toggleKanbanLayout()
+    expect(saved.get(KANBAN_LAYOUT_KEY)).toBe('horizontal')
     vi.unstubAllGlobals()
-    expect(parseKanbanLayout('horizontal')).toBe('horizontal')
-    for (const raw of [null, '', 'Horizontal', 'grid', '{}']) expect(parseKanbanLayout(raw)).toBe('vertical')
+    expect(parseKanbanLayout('vertical')).toBe('vertical')
+    for (const raw of [null, '', 'Vertical', 'grid', '{}']) expect(parseKanbanLayout(raw)).toBe('horizontal')
   })
 })
 

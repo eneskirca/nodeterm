@@ -53,8 +53,8 @@ interface ViewModeState {
    *  board. Omni is a scope of the kanban side, not a third view — see `toggleBoardView`. */
   globalKanban: boolean
   setGlobalKanban(on: boolean): void
-  /** Column layout orientation on Kanban boards: 'vertical' (default, fits window width without
-   *  horizontal scroll) or 'horizontal' (classic side-by-side scrolling columns). */
+  /** Column layout orientation on Kanban boards: 'horizontal' (default: the classic side-by-side
+   *  scrolling columns) or 'vertical' (stacked columns that fit the window width, opt-in). */
   kanbanLayout: KanbanLayout
   setKanbanLayout(layout: KanbanLayout): void
   toggleKanbanLayout(): void
@@ -117,7 +117,7 @@ function saveGlobalKanban(v: boolean): void {
 /** The stored layout; anything but the exact other value (absent, hand-edited, a newer build's)
  *  reads as the default. Exported for tests. */
 export function parseKanbanLayout(raw: string | null): KanbanLayout {
-  return raw === 'horizontal' ? 'horizontal' : 'vertical'
+  return raw === 'vertical' ? 'vertical' : 'horizontal'
 }
 function readKanbanLayout(): KanbanLayout {
   try { return parseKanbanLayout(readLocal(KANBAN_LAYOUT_KEY)) } catch { return parseKanbanLayout(null) }
