@@ -1,0 +1,46 @@
+# TEMPORARY diagnostic — deleted before this PR is merged.
+#
+# Question: `scripts/release-notes.mjs` excludes PRs labelled `no-release-notes` correctly when run
+# by hand, but the v0.5.5 publish job included #1552 (labelled since 2026-12-28) in the body, with
+# no warning and no fallback — so the lookup SUCCEEDED and answered a list without it. The only
+# thing that differs is the token. This runs the generator's exact lookup under the publish job's
+# permissions, then again with `pull-requests: read` added, and prints both answers.
+name: Diagnose release-notes exclusion
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/diagnose-exclusion.yml'
+jobs:
+  as-publish-has-it:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - name: The generator's lookup, verbatim
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "--- raw listing (number + whether it carries .pull_request) ---"
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/issues?labels=no-release-notes&state=all&per_page=100" \
+            --jq '.[] | "\(.number) pull_request=\(if .pull_request then "yes" else "no" end)"' || echo "LOOKUP FAILED rc=$?"
+          echo "--- what excludedPrs() would return ---"
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/issues?labels=no-release-notes&state=all&per_page=100" \
+            --jq '.[] | select(.pull_request) | .number' || echo "LOOKUP FAILED rc=$?"
+  with-pull-requests-read:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - name: The same lookup, with pull-requests read
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "--- raw listing ---"
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/issues?labels=no-release-notes&state=all&per_page=100" \
+            --jq '.[] | "\(.number) pull_request=\(if .pull_request then "yes" else "no" end)"' || echo "LOOKUP FAILED rc=$?"
+          echo "--- what excludedPrs() would return ---"
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/issues?labels=no-release-notes&state=all&per_page=100" \
+            --jq '.[] | select(.pull_request) | .number' || echo "LOOKUP FAILED rc=$?"
