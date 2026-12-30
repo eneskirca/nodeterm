@@ -283,6 +283,25 @@ describe('NodePromptBar', () => {
     })
   })
 
+  // After a real click the row button kept the keyboard, and the next Enter typed "into the
+  // terminal" sent the prompt a second time. A cancelled press is what keeps focus where it was.
+  it('a pointer press on any of its buttons does not take the keyboard', () => {
+    record('n1', 'build the exporter', 'proceed')
+    mount()
+    const pressed = (sel: string): boolean => {
+      const el = host.querySelector(sel)
+      if (!el) throw new Error(`not found: ${sel}`)
+      const press = new MouseEvent('mousedown', { bubbles: true, cancelable: true })
+      act(() => {
+        el.dispatchEvent(press)
+      })
+      return press.defaultPrevented
+    }
+    expect(pressed('.prompt-bar__send')).toBe(true)
+    expect(pressed('.prompt-bar__toggle')).toBe(true)
+    expect(pressed('.prompt-bar__remove')).toBe(true)
+  })
+
   // Node ids come from project.json, which is hand-editable and git-shared, and the id charset
   // admits these names. A bare `byId[id]` answers a member of Object.prototype for each of them.
   describe('a node id that names a member of Object.prototype', () => {

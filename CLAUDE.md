@@ -5137,6 +5137,9 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
     owns the keyboard). The first revision refused `blocked` only and asked "is it a shell?", so a
     click answered a Codex approval. Each refusal is a `nodeterm:toast`, never silent. There is no
     confirm: one click sends.
+  - **A pointer click never takes the keyboard** (`keepKeyboard` on all three buttons). The row
+    button kept focus after its click, and the next Enter meant for the terminal sent the prompt
+    again (measured in a real browser: one click, one Enter, two deliveries).
   - **Local sessions only** (`relayStatusGates(source).promptBar`, both mounts, pinned in
     `nodes/prompt-bar-gate.source.test.ts`). The store is this machine's and the resend goes to this
     machine's core; a team tab's node ids equal this machine's whenever both opened the same

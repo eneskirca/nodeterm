@@ -9,6 +9,14 @@ import { useSettings } from '../state/settings'
 const NO_PROMPTS: readonly NodePrompt[] = []
 const SENT_FLASH_MS = 1500
 
+/**
+ * A pointer click on the bar must not take the keyboard. A row button that kept focus after its
+ * click re-sent its prompt on the next Enter the person typed, meaning it for the terminal
+ * (measured in a real browser: one click, one Enter, two deliveries). Cancelling the press keeps
+ * focus where it was; a keyboard user still reaches every button with Tab and activates it on purpose.
+ */
+const keepKeyboard = (e: React.MouseEvent): void => e.preventDefault()
+
 const toastError = (message: string): void => {
   window.dispatchEvent(new CustomEvent('nodeterm:toast', { detail: { kind: 'error', message } }))
 }
@@ -110,6 +118,7 @@ export function NodePromptBar({ nodeId, agentId }: { nodeId: string; agentId?: s
               type="button"
               className={`prompt-bar__send${p.partial ? ' prompt-bar__send--partial' : ''}`}
               title={`${p.partial ? 'Too long to send again' : 'Click to send this prompt again'}\n\n${p.text}\n${new Date(p.at).toLocaleString()}`}
+              onMouseDown={keepKeyboard}
               onClick={() => void resend(p)}
             >
               {p.text}
@@ -125,6 +134,7 @@ export function NodePromptBar({ nodeId, agentId }: { nodeId: string; agentId?: s
                 className="prompt-bar__toggle"
                 aria-expanded={expanded}
                 title={expanded ? 'Show only the latest prompt' : `Show all ${count} prompts`}
+                onMouseDown={keepKeyboard}
                 onClick={() => setExpanded(nodeId, !expanded)}
               >
                 {expanded ? '▴' : `+${count - 1}`}
@@ -135,6 +145,7 @@ export function NodePromptBar({ nodeId, agentId }: { nodeId: string; agentId?: s
               className="prompt-bar__remove"
               aria-label={`Remove prompt: ${p.text.slice(0, 60)}`}
               title="Remove this prompt"
+              onMouseDown={keepKeyboard}
               onClick={() => remove(nodeId, p.id)}
             >
               ×
