@@ -38,6 +38,7 @@ describe('rememberPrompt', () => {
     ['an agent message frame', '--- NODETERM MESSAGE abc123 ---\nreply-to: n1'],
     ['nodeterm title sync', '/rename Fix login'],
     ['Branch conversation', '/branch'],
+    ['the Remote Control button', '/remote-control'],
     ['an exit line', '/exit'],
     ['an upper-case housekeeping command', '/Compact now']
   ])('drops %s', (_label, text) => {

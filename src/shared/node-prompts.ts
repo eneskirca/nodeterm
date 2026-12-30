@@ -47,13 +47,15 @@ const INJECTED_BLOCK =
 const NODETERM_INJECTED = /^(\[nodeterm\]\s|--- NODETERM MESSAGE\b)/
 
 /**
- * Slash commands that steer the CLI rather than say what the work is. `/rename` and `/branch` are
- * typed by nodeterm itself (title sync, Branch conversation). `/loop`, `/schedule` and `/cron` are
+ * Slash commands that steer the CLI rather than say what the work is. `/rename`, `/branch` and
+ * `/remote-control` are typed by nodeterm itself (title sync, Branch conversation, the Remote
+ * Control button — a row for that one would TOGGLE it again on a click). `/loop`, `/schedule` and `/cron` are
  * deliberately NOT here — they carry the task — and neither is `/init` or a custom skill.
  */
 const HOUSEKEEPING_COMMANDS = new Set([
   'rename',
   'branch',
+  'remote-control',
   'exit',
   'quit',
   'clear',
