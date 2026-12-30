@@ -15,8 +15,11 @@ function makeMgr(over: Partial<ConstructorParameters<typeof SshProjectManager>[0
   const spawnMaster = vi.fn(() => ({ kill: vi.fn(), on: vi.fn(), pid: () => 4242 }))
   const run = vi.fn(async (args: string[]) => {
     const j = args.join(' ')
-    // Anything that is NOT the `-O check` is part of the post-master setup chain.
-    if (!j.includes('-O')) setupCalls.push(j)
+    // Anything that is NOT the `-O check` is part of the post-master setup chain. `-O` is matched
+    // as an argv ELEMENT, never in the joined line: the line carries the control socket path, which
+    // sits under the test run's randomly named home directory, and one name in 62 starts with `O`
+    // (`…/ntvh-Oxxxxx/…`) and would make every call look like a `-O check`.
+    if (!args.includes('-O')) setupCalls.push(j)
     if (j.includes('$HOME')) return { code: 0, stdout: '/home/u' }
     if (j.includes('%{http_code}')) return { code: 0, stdout: '204' }
     return { code: 0, stdout: '' }
@@ -48,7 +51,7 @@ describe('early ControlMaster publication (PR 1 part A)', () => {
       spawnMaster,
       run: vi.fn(async (args: string[]) => {
         const j = args.join(' ')
-        if (!j.includes('-O')) setupCalls++
+        if (!args.includes('-O')) setupCalls++
         if (j.includes('$HOME')) return { code: 0, stdout: '/home/u' }
         if (j.includes('%{http_code}')) return { code: 0, stdout: '204' }
         return { code: 0, stdout: '' }
@@ -188,7 +191,7 @@ describe('background pre-warm (PR 1 part B)', () => {
       spawnMaster: vi.fn(() => ({ kill: vi.fn(), on: vi.fn(), pid: () => 3 })),
       run: vi.fn(async (args: string[]) => {
         const j = args.join(' ')
-        if (j.includes('-O') && !answer) return { code: 1, stdout: '' }
+        if (args.includes('-O') && !answer) return { code: 1, stdout: '' }
         if (j.includes('$HOME')) return { code: 0, stdout: '/home/u' }
         if (j.includes('%{http_code}')) return { code: 0, stdout: '204' }
         return { code: 0, stdout: '' }
@@ -225,7 +228,7 @@ describe('background pre-warm (PR 1 part B)', () => {
       spawnMaster: vi.fn(() => ({ kill: vi.fn(), on: vi.fn(), pid: () => 31337 })),
       run: vi.fn(async (args: string[]) => {
         const j = args.join(' ')
-        if (j.includes('-O') && !answer) return { code: 1, stdout: '' }
+        if (args.includes('-O') && !answer) return { code: 1, stdout: '' }
         if (j.includes('$HOME')) return { code: 0, stdout: '/home/u' }
         if (j.includes('%{http_code}')) return { code: 0, stdout: '204' }
         return { code: 0, stdout: '' }

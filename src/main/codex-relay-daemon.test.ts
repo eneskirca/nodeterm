@@ -836,6 +836,31 @@ describe('relay self-spawn + token transport (probe U6, GC 6 argv-spy)', () => {
     return out
   }
 
+  // The app-server answers from the login it started with, so a re-login on the host is read from
+  // the credential file next to its socket. No app-server runs here: only the file can answer.
+  it('account-read names the login on disk, and reports a logout', () => {
+    const out = bundle()
+    const home = mkdtempSync(path.join(tmpdir(), 'nt-relay-home-'))
+    const read = (): { status: number | null; stdout: string } =>
+      spawnSync(
+        process.execPath,
+        [out, 'account-read', path.join(home, 'app-server-control', 'app-server-control.sock')],
+        { env: { ...process.env, HOME: home }, encoding: 'utf8', timeout: 15_000 }
+      )
+    const jwt = ['h', Buffer.from('{"email":"b@example.com"}').toString('base64url'), 's'].join('.')
+    try {
+      expect(read()).toMatchObject({ status: 0, stdout: '{"email":null}\n' })
+      writeFileSync(path.join(home, 'auth.json'), JSON.stringify({ tokens: { id_token: jwt } }))
+      expect(read()).toMatchObject({ status: 0, stdout: '{"email":"b@example.com"}\n' })
+      // A credential that names nobody falls through to the app-server, which is not there.
+      writeFileSync(path.join(home, 'auth.json'), '{"tokens":{}}')
+      expect(read().status).toBe(69)
+    } finally {
+      rmSync(out, { force: true })
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
   it('sources the node token from env, never argv, and mints a header-only control token', () => {
     const out = bundle()
     const home = mkdtempSync(path.join(tmpdir(), 'nt-relay-home-'))

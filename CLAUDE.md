@@ -430,7 +430,16 @@ Persistence has two layers:
   `localExec`, `localSettings` (the #510 rule). The renderer contract is untouched: `workspace.load()/save()` still
   speak an assembled v2-shaped `Workspace`; all fan-out lives in `core/workspace-store.ts` +
   pure `core/workspace-files.ts`. v2 files migrate on first save (backup `workspace.v2.bak`,
-  one-time renderer note). Outside edits (git pull/sync) are detected by
+  one-time renderer note). **A renderer save speaks only for the projects its client was handed**
+  (`knownBySender`, issue #1468 — several Server Edition tabs share one store): every other entry is
+  kept (`withUnspokenProjects`), read on a SCRATCH store so this store's `lastWritten`/`revs` — what
+  `isSelfWrite` and the folder leg's skip compare against — never move under an unprocessed outside
+  edit, and its folder file is not written. An entry the index ON DISK no longer names (file gone,
+  unparsable, an older copy) is kept from the store's own index, never dropped: dropping it let the
+  partial-delete sweep remove its data file. A plain in-process `store.save()` still deletes what
+  it omits, so code that edits a copy it loaded EARLIER and saves the whole copy (canvas control's
+  verbs, `headless-node-factory.ts` `castAndSave`) passes `{ keepOmitted: true }`: a tab may have
+  created a project since. Outside edits (git pull/sync) are detected by
   `core/workspace-watcher.ts` → silent reload, or a Reload/Keep-mine conflict bar when dirty; they
   ride `workspace:external-change`, and so do the phone's `appendRemoteNode` and the SSH
   reconcile, which really are "another device". The exception is a project a hosted Server Edition
@@ -1083,8 +1092,8 @@ Lifecycle, by intent:
   ignore", which are not the same fact: tmux's own exit 1 ("can't find session", `probeSaysAbsent`)
   is an ANSWER, while ssh's 255 / a 127 / a spawn error is a NON-answer with the session still
   running. A non-answer — and a node whose project has no master at all — is **recorded**
-  (`core/pending-remote-kills.ts`, atomic JSON under userData, keyed by `user@host` because several
-  projects share one host's tmux server) and settled the next time that host connects
+  (`core/pending-remote-kills.ts`, atomic JSON under userData, keyed by `user@host` plus the port
+  because several projects share one host's tmux server) and settled the next time that host connects
   (`SshProjectManager.settleOwedKills`, hung on the shared connect attempt so the REUSE branch pays
   too; an entry is dropped only on tmux exit 0 or 1). The delete itself is **never refused** over an
   unreachable host: the node is going, and a refusal strands it on the canvas with the same session
@@ -1095,6 +1104,61 @@ Lifecycle, by intent:
   node has since RESPAWNED under the same name — ending live work hours after the action that
   queued it, with nothing on screen connecting the two. A recycle still ATTEMPTS the remote kill;
   it just records nothing when it cannot land, exactly as before.
+  **A debt never outlives a respawn of its own name** (issue #1420). A debt can belong to a node
+  that still exists ("close project and end its sessions" keeps the nodes and its destroy is a
+  `delete`; an undo brings a deleted node back), so a remote spawn settles its own name FIRST
+  (`settleOwedKillBeforeSpawn` → `claimPendingRemoteKill`): old session ended, then the freshness
+  read (cache invalidated, so the node cold-starts), then the new one; no answer from the host
+  VOIDS the entry. Drain and spawn share one in-flight payment per `(host, name)`, and an owed
+  name is refused both EARLY joins (`remoteSessionConfirmed`, the relay's `still-connecting`). The
+  phone's attach never passes through `spawnNew`: `prepareRelayAttach` settles on its own.
+  That kill goes through the one `sshChildGate` (core, shared with main's runner), and its 6 s start
+  when it leaves the queue: sent all at once by a reopened project (measured, stock sshd, 40 nodes),
+  6 were refused and 6 nodes came back on their OLD sessions. **A REFUSED kill is not silence**
+  (`sshSessionRefused` → `KillAnswer` `'refused'`): it never ran and never will, so the entry is
+  KEPT and the node does NOT start (`unavailable: 'end-refused'`, Try again); only silence voids.
+  **A debt is written BEFORE its kill is sent, never after** (`requestRemoteKill`): a late write
+  lands after a respawn already settled the name, and ends that new session at a later connect.
+  (The node delete still writes late; every spawn waits on `ending` first.) A caller whose nodes
+  stay and may be live here passes `recordUndelivered: false`; a JOIN settles nothing.
+  **`SshProjectManager.killSessions` owes too** — it used to `return` with no master and discard
+  every exit status, so close-and-end, a project delete and the panel's kill read as done. The
+  host is the one the scope was last dialed at (`dialedHosts`) or the persisted endpoint
+  (`initSshProject`'s `savedProjects`); an unknown host records nothing rather than guess. It dials nothing itself.
+  **The manager's runner never invents an exit status** (`sshRunExitCode`): a child killed on
+  timeout has `code: null`, the old `?? 1` made that tmux's "can't find session", and
+  `settleOwedKills` then deleted every debt it drained over a hung link.
+  **A debt is PAID WITH ITS AGE** (`remoteTmuxKillOwedArgs`, issue #1420). An SSH project's file
+  lives on the host, so every computer names the same `nt-<id>`: a request made here while the host
+  was unreachable used to end, at this machine's next connect, the session another computer had
+  since started. The drain and the claim send how long ago the request was recorded (`at`, taken
+  when the kill leaves the queue) and the HOST compares it with `#{session_created}` by its own
+  clock, so clock skew cancels. Only a session older than the request by `REMOTE_KILL_AGE_MARGIN_S`
+  is ended. Newer = `'spared'` (exit 96): the entry is dropped, the session stays, a claim's node
+  attaches to it. Gone or absent = settled. A start time the host cannot read (exit 97) = no answer:
+  kept by the drain, voided by a claim like any silence. Absence is asked FIRST (`has-session`),
+  because `display-message -t '=name:'` answers a missing session with an empty line and exit 0. A
+  kill sent the moment it is asked for carries no age: it IS the request. An entry dated in the
+  future is dropped unsent, so `at` must stay a real `Date.now()`.
+  **Entered counts like started, and the last step is ONE tmux command.** The same line compares
+  `#{session_last_attached}` (empty = never), because the other computer usually ATTACHES to the
+  session that was still there, and because a kill that timed out on a frozen link still lands at
+  the thaw, together with the terminal that started again. Measured over a real sshd, 40 runs a
+  line, terminals closed: undated kill 0 to 12 (by load), start-only test 37 to 40 (it runs longer,
+  so the terminal always attached first), attach test in shell alone 3, this line 0. So the kill is
+  `if-shell -F` on the session's id ("nobody attached since my read"), with the plain kill as the
+  fallback for a tmux without it. The undated kill keeps the race (a refresh repairs it) and must
+  not get this test: a node deleted seconds after it was opened would be left running.
+  **The debt's key carries the PORT** (`RemoteKillHost`, built only by `remoteKillHost(conn)`, 22
+  when the connection names none). `user@host` alone is several machines when each container or VM
+  sits behind its own forwarded port, and a request for one was paid to whichever connected next.
+  Every writer and asker passes the port: the drain, `killSessions` (live conn, else the persisted
+  endpoint, else the one last dialed), the node delete (`RemoteNodeOwner.port`), the claim and the
+  relay's owed check. An entry WITHOUT a port predates this and stays owed on every port of its
+  host; the in-flight and "paid a moment ago" marks match by the same rule (`owedAt`), never by an
+  exact key. `sshHostKey` stays portless on purpose (it scopes accounts to a remote `$HOME`). Not
+  in the key, by decision: a jump host (free-form extra options) and what an ssh config alias
+  resolves to (the alias is compared as typed).
 - **A remote node is NEVER spawned locally** (`PtyCreateOptions.requireRemote`). `sshRemote` says
   "here is the master to run over"; `requireRemote` says "and if there isn't one, spawn NOTHING".
   Without it, a create with no `sshRemote` falls through to core's local tmux/plain-shell branches
@@ -1337,10 +1401,24 @@ Lifecycle, by intent:
 - **Agent hibernation ("Eco", 2026-08-12, OPT-IN default off)** → `settings.agentHibernationEnabled`
   (+ `agentHibernationIdleMinutes`, default 30; Settings → Agents): a 60 s renderer sweep
   (`Canvas`) exits the CLI of up to **2** agent nodes per pass that are hook-idle in state `done`,
-  fully offscreen (`isNodeWatched` — an open kanban card modal counts as watched), local, idle ≥
-  window, non-recurring, without live subagents (`planHibernation` +
-  `lib/hibernationCandidates.ts`, both pure/tested). tmux + shell survive; node shows a clickable
-  SLEEPING chip; wake (view / chip / modal open) verifies a SHELL owns the pane
+  fully offscreen (`isNodeWatched` — an open kanban card modal counts as watched), local or an
+  SSH-project node whose master is `connected` with a verified, not-lost hook tunnel
+  (`sshReadyForEco` over `useSshConn.statusByProject` / `hookTunnelLostByProject`; relay tabs never)
+  and whose `lastEventAt` postdates the connection's last return to ready
+  (`readySinceByProject`, stamped on every transition into `connected` and every lost→verified
+  tunnel edge — a `done` from before a blind window is no idle proof; the store flag goes up at
+  the FIRST failed tunnel probe, `SshProjectStatusEvent.hookTunnelSuspect` from main, one strike
+  before the banner and with no banner, because a loss the repair heals at once is never reported
+  as lost yet drops the hook events posted across it), idle ≥ window,
+  non-recurring, without live subagents, not cooling down from a refused exit
+  (`HIBERNATE_REFUSAL_COOLDOWN_MS`, in-memory per sweep effect, so repeatable refusals cannot hold
+  both batch slots) (`planHibernation` + `lib/hibernationCandidates.ts`, both pure/tested). An SSH
+  exit also refuses when the remote `#{session_attached}` (carried by the remote pane-owner read,
+  `REMOTE_PANE_OWNER_FMT`) shows a client besides the node's own painter — a phone attached over
+  its own SSH is invisible to `isNodeWatched` — or cannot be read. tmux + shell survive; node shows
+  a clickable SLEEPING chip; an SSH wake writes nothing while the master is known gone
+  (`disconnected` / `reconnecting` / `error`, `sshReadyToWake`), keeps the chip, and is re-asked when
+  the scope turns `connected` again; wake (view / chip / modal open) verifies a SHELL owns the pane
   (`isShellCommand` OR the persisted `hibernatedPane` the exit settled on — xonsh/elvish users) before
   the KILL_LINE'd, echo-verified `withPermissionMode(resumeCommand(...))`. Sweep/wake/menu-restart
   share ONE `guardConcurrentRestart` set. Load-bearing rules a refactor must not undo:
@@ -1649,6 +1727,60 @@ Two additive changes, and the rules that keep them safe:
     attempt in flight. `closeProject` is non-destructive, so a closed tab is the user saying "not
     now".
 
+### A big SSH project at the host's session limit: four rules behind one late launch
+
+Measured 2026-12-26 on an SSH project with 86 terminals (host raised to `MaxSessions 64`): right-click
+→ New Claude Code opened the terminal at once and typed the launch line about **30 s** later (two
+runs: 30 s and 33 s; shell prompt at 4.8 s, Claude's UI 0.7 s after the line). Four things stacked.
+Each has its own rule now, and each rule is only safe for the reason written beside it.
+
+1. **The master was full** (63 pty channels on a 64-session connection). A terminal holds a session
+   channel for life, so from then on EVERY exec child is told `Session open refused by peer`, cannot
+   become the master either (`ControlSocket … already exists, disabling multiplexing`) and performs
+   a full login of its own: 5,289 `no more sessions` lines in 20 minutes, ~285 logins a minute.
+   **Rule (`core/remote-ssh/overflow-master.ts`, `SshOverflow`):** after a refusal, later exec
+   children name a second control path (`<id>.x.sock`); OpenSSH makes the first of them that
+   path's persistent master and the rest mux over it. Real sshd (`MaxSessions 10`, master holding
+   10 sessions), the real runner: 20 commands went from **20 logins / 4.1 s** to **2 logins / 0.6 s**,
+   and a burst of 12 cost no login at all. It only decides which path an argv names, and four
+   limits keep every failure at what a full master already did: it is entered only on PROOF that a
+   child can log in by itself (refused, yet came back with its own status — a password host never
+   proves that and never moves); never when the path would not fit `sun_path` (ssh treats a too-long
+   `ControlPath` as fatal, not as "connect directly"); a child that got no answer or ssh's own 255
+   on that path sends the rest back to the primary for `OVERFLOW_BACKOFF_MS`; and such a 255 is
+   reported `refused`, exactly what the same child reads as on the full primary (a refused kill
+   keeps its debt — moving a child must not change that answer). One child re-asks the primary
+   every `OVERFLOW_HOLD_MS`. Only plain exec children move — never the master, `-O …`, the
+   `ControlMaster=no` liveness round trip, a terminal, or scp. The runner turns an `-O exit` for a
+   master into one for its overflow too, so no exit site has to know it exists. OpenSSH only.
+2. **Idle transcript polls were most of the traffic**: 82 tracked sessions, one exec each, asked
+   for 8.2 execs/s and got ~4.1/s. **Rule (`main/remote-context-tail.ts`):** idle sessions on one
+   connection share ONE size probe (`transcriptSizesCommand` — generated shell, run under a real
+   `/bin/sh` in its test) and only a file that grew gets its own read. The probe never moves an
+   offset; a failed, short or malformed reply falls back to the per-session reads; `absent` and
+   `unknown` are different answers; a hot session, a failing one and a lone one keep their own read.
+3. **The exec gate was strict FIFO**, so one thing the user was waiting on queued behind ~9 s of
+   polls. **Rule (`ssh-child-gate.ts`):** a child is `interactive` (the default) or `background`.
+   Background work has its own line, at most `limit − SSH_CHILD_INTERACTIVE_RESERVE` slots, and is
+   overtaken for at most `SSH_CHILD_BACKGROUND_MAX_WAIT_MS` — after that it is served in arrival
+   order, so a busy user cannot starve the context meter. **A poll is tagged at its source**
+   (`RemoteFile.runPoll` → `remoteFileOver`), not at each call site; a new periodic remote read owes
+   the same tag, and anything a person is waiting for stays interactive.
+4. **The launch barrier's save needs no network but still waited for it**: it is `localOnly`, yet
+   it queues on the FIFO `saveChain` behind ordinary saves, each awaiting a mirror read + write.
+   (Read from the code and seen as project.json round trips ~10 s apart; not timed in isolation.)
+   **Rule (`WorkspaceStore.localSaveWaiting`):** while a local-only save is queued, a network leg
+   that has NOT started stands aside — the remaining projects of an ordinary save, the write after
+   a mirror's rescue read, a poll — and the mirror is owed (`unmirrored`), which is the state a
+   dropped write and every local-only save already leave; the next ordinary save or the 15 s poll
+   pays it. A leg already on the wire is never abandoned, the rescued nodes are still announced,
+   an unreconciled entry is still read before it is ever written, and the connect-time reconcile
+   never stands aside.
+
+Not measured: the end-to-end delay on a desktop build with all four in place.
+**Surfaces:** desktop only. The Server Edition has no SSH-project manager (the gate and the store
+rule are in core and inert there); the mobile companion does not go through any of it.
+
 ### When a freshness verdict was a GUESS: the late cold-start check
 
 The cold-restore section above states the rule that makes the remote freshness read safe: only
@@ -1810,6 +1942,8 @@ tmux's own paste-through on the outer terminal (`tty_start_tty`, gated on the ou
 pane running `sleep 30`. It never toggled across pane switches, window switches, re-attach or
 co-attach. A constant is not a signal — so `term.modes.bracketedPasteMode` cannot stand in for the
 pane's state, however tempting the symmetry with `mouseTrackingMode` looks.
+(It IS what decides whether xterm frames a USER paste, which is why an emulator that missed that
+one attach-time enable pasted unframed — see "Seeding a fresh xterm", issue #1480.)
 
 **That paragraph is about a tmux CLIENT, and the SESSION HOST is the opposite case** (issue #686).
 On Windows there is no tmux, so nothing sits between the pane's app and the host's headless
@@ -1909,6 +2043,28 @@ seed** — the cases are:
   behavior (nothing re-applied), never a guess. The recycle banner ("session restarted by another
   user") is written AFTER the joiner's seed paint for the same reason — written before the alt
   switch, it sat in a buffer nobody could see.
+
+**Bracketed paste is the fourth thing a fresh or reset emulator loses, and the one that breaks
+INPUT** (issue #1480). xterm frames a USER paste (`ESC[200~ … ESC[201~`) only while its own
+`bracketedPasteMode` is set — one rule for the paste chord, the context menu, a dropped file's path
+and `term.paste`, in `TerminalNode` and `ModalTerminal` alike — and tmux enables that mode on a
+client ONCE, at attach. An emulator that misses the enable pastes raw text, and every newline is an
+Enter to the agent in the pane. Three places lost it, and each has its own guard:
+(1) **the attach bytes were flushed at nobody** — a session id reaches the client only in
+`create()`'s answer, `flush` runs on an 8 ms timer regardless, and a warm local reattach awaits the
+stale-cwd probe AFTER the spawn (observed once in the first 12 reattaches measured, none in ~200
+after: rare, load-dependent, and certain when the probe outlasts the attach — the whole first chunk
+goes, the alternate-screen switch and the first paint with it). `holdOutputForCreate` buffers a real tmux
+client's output until the create answers; **never add an `await` between `spawnSession` and the
+answer without that hold covering it** (not for the session host: its attach is seeded from
+`ready.screen`, and held bytes would paint twice). (2) **a joiner** is told by
+`PtyCreateResult.coAttachPaste`, which is NOT tmux-gated like its neighbours: core reads the mode
+off the stream itself (`core/paste-mode-tracker.ts`), so a plain shell's joiner frames exactly when
+the shell asked and never otherwise. Write join-time modes through `coAttachModesSeq`, the one
+function both xterm owners call. (3) **`repaintResync`'s reset** carries the mode over (read off
+the emulator just before `reset()`), for every backend. None of this says what the PANE's app
+asked for — tmux decides that and strips the frame itself; programmatic writes still go through
+`paste-buffer -p`. Real-tmux proof: `test/acceptance/paste-framing.realtmux.test.ts`.
 
 xterm's own `scrollback` (`xtermScrollback(settings.tmuxScrollback)`, floored at 1000, capped at
 `XTERM_SCROLLBACK_MAX` = 10000) is kept for the sessions tmux does *not* back (a plain shell when
@@ -2032,6 +2188,17 @@ number: change the table in that one module, never in one emulator.
   class the same way and no per-element opt-out can reach it); hoisting it to the whole NODE would
   additionally take wheel-zoom-to-cursor away over every node, which is exactly where a
   `wheelZoom` user aims.
+- **Every node body that takes the wheel has the terminal's hover guard** (issue #1390):
+  `nodes/useHoverDwell.ts` owns the timing for all of them (`panHoverDelay`, click to focus, the
+  zoom-modifier wait) and `ContentGuardHost` (`nodes/useContentGuard.tsx`) puts the overlay over
+  everything that is not a terminal. An embedded page is another document, so its wheel never reaches
+  the canvas and only an element in front of it can let a pan through. A new `nowheel` surface in a
+  node goes inside a `ContentGuardHost`, and no ANCESTOR of the host may be `nowheel` / `nodrag`, or
+  the guard's own wheel and drag are swallowed (`useContentGuard.test.tsx` checks every node kind).
+  Exceptions: the ⌘M view of a terminal has no guard. `BrowserSurface` gets it only through
+  `guardWheel`: the kanban card modal shows the same surface with no canvas to pan. A click on the
+  guard lowers it; content in our own document also receives the click, an embedded page only the
+  keyboard focus.
 - **FitAddon reads the host's computed size, not its content rect.** The absolute, inset
   canvas host uses `box-sizing: content-box` so its padding is excluded from that size
   (#671). Its outer hit/plate rect still fills the body. The board modal instead keeps
@@ -2961,6 +3128,16 @@ its agent status" under Hosted team relay.
   the shared mapping. Desktop and Server Edition use the same core handler; relay tabs deliberately
   do not apply this machine's gateway to another core. Mobile needs a settings/model-picker surface
   before it can expose the feature.
+  **A canvas-control `--model` (and a spawn-team role's `model`) is refused at open time ONLY on a
+  confident negative** (issue #519, `renderer/lib/modelRefusal.ts`): an agent in
+  `GATEWAY_LIST_AUTHORITATIVE` (claude, copilot; NOT codex, which ignores the `OPENAI_BASE_URL` we
+  emit, measured on 0.163.0) launching through the gateway (not subscription mode, not a relay tab
+  or SSH project, no project agent env, no global or project launch override), a finished non-empty
+  wildcard-free discovery read OF THE CURRENT saved settings (`useModelGateway.forKey`), and an id
+  absent from it AND from a fresh re-read (provider prefix, case and a one-sided snapshot date
+  tolerated; claude's own aliases always pass). Every other case passes through, as before. Never widen it to a guessed
+  list: a false refusal blocks an orchestrator, a pass-through costs one failed turn. Server
+  Edition's headless control has no catalogue and passes through.
 - **Grok** (`@xai-official/grok` 1.0.0, builtin since 2026-08) — in `AGENT_HOOK_TARGETS`,
   `RESUMABLE_AGENTS`, `RENAME_CAPABLE`, `PERMISSION_MODE_CAPABLE`, `CANVAS_CONTROL_CAPABLE`,
   `CONTEXT_LINK_CAPABLE`, `CHAT_CAPABLE`, `TRANSFER_SOURCE_CAPABLE`, `USAGE_CAPABLE`,
@@ -3959,6 +4136,42 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   foreground on that pty and reads as foreign; a node whose TUI attaches to a daemon-hosted session
   gets no hook events at all (they were never posted under its id). Mobile: N/A (the mirror simply
   stops receiving foreign events).
+- **An agent CLI started inside ANOTHER built-in agent's node does not speak for it** (issue
+  #1525; `core/agents/nested-agent-origin.ts`). The route decides the agent, so `/hook/codex` never
+  reached the claude gate above: a Claude node's claude ran `codex exec` (a Codex review), codex
+  inherited the pane's env, and its `codex.sh` posts turned the working Claude node into `done` with
+  codex's thread id until claude's next event (reproduced on v0.5.3; one field session stayed that
+  way for hours, cause unknown). The child also inherits the pane's
+  `NODETERM_AGENT_ID` — the one durable statement of the node's agent (`buildPtyEnv`,
+  `remoteHookEnvArgs`; tmux keeps it across app restarts, unlike any in-memory map) — and every
+  NON-claude managed script now posts it as `nodeterm_agent_id`. The hook server drops the event
+  before either listener when the route agent and that label are both BUILT-IN agents and differ.
+  Never judged: claude events (the pane-origin gate owns them, and Cursor legitimately runs
+  `claude.sh` in its own node), a `custom:<uuid>` label (a custom agent on the codex harness posts to
+  `/hook/codex`), and an absent or malformed label (older script, plain terminal, older pane) — fail
+  open. Under the shared app-server the thread-identity prelude re-exports the RECORD's agent, so a
+  rebound hook reports its real node's agent even when the daemon inherited a Claude pane's env.
+  claude's script is byte-identical. **Typed by hand is not nested**: when
+  the label names another built-in agent, the script also posts the tty and foreground flag of the
+  agent that ran the hook (first non-shell ancestor; codex starts hooks in a new session, so the
+  hook's own tty is empty), and one in the foreground of the node's pane is delivered through the
+  same pane-origin gate. MEASURED on codex-cli 0.163.0, Linux: typed in the pane = `+` on the pane
+  tty, under claude's Bash tool = tty `?`. Known residuals: where `ps` cannot answer (Git Bash,
+  BusyBox) or the hook is a shared daemon's child, a hand-typed agent still reads as nested; a
+  nested agent with the SAME label (`codex exec` in a Codex node that runs codex with its own env)
+  or inside a custom-agent or plain-terminal node is not caught; opencode's plugin posts
+  on its own and does not send the label. Desktop local + SSH and Server Edition share the script
+  and the hook server (no shell wiring); Mobile: N/A.
+  **The label must never be INHERITED** (`core/agents/pane-agent-env.ts`): the shared tmux server's
+  global env is the env of the client that started it, and the local client carries the hook env,
+  so a server a Claude node started handed `NODETERM_AGENT_ID=claude` — and the canvas-control grant
+  and the permission wait — to every later plain terminal (measured on tmux 3.7c,
+  `pane-agent-env.realtmux.test.ts`). A codex typed into that terminal was then dropped by the rule
+  above. Every session PtyManager creates, local tmux and SSH alike, now names all three on `-e`,
+  EMPTY when the node has none (`withClearedPaneAgentEnv`), the way `NODETERM_NODE_ID` has always
+  been named; `buildPtyEnv` also deletes the three from the app's own inherited env. `-e`, not
+  update-environment: it holds on a server an older build started, on the remote conf, and on the
+  host socket an SSH project shares with a nodeterm running on that host.
 - **Per-node hook identity** (`src/core/agents/node-auth-*.ts`, `node-token-*.ts`,
   `node-identity-policy.ts` — full write-up in **`docs/node-identity.md`**) — the shared bearer proves
   "a session on this machine", never *which* session, so every node also gets a capability derived
@@ -4273,6 +4486,15 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
     on an entry whose state is already unknown), so the store's in-place fast path must not take it:
     it replaces the entry (the row loses `restored` and re-sorts at once) without stamping
     `lastEventAt` (an unknown state is not an idle clock).
+  - **A remembered `done` is said on the row, never acted on (#1523).** `lastSeen.known` is the last
+    event's state, or a `done` kept across stateless events (`nextLastSeen`; only `done` is carried, because
+    `waitingBeforeRestart` reads the same row field). A row with no live state and `known ?? state`
+    of `done` stays under **Unknown** and shows "Last known: Done" as text on its meta line, in both
+    grouping modes (`showsLastKnownDone`; not on an unread row, whose check already says finished).
+    `SessionEnd` clears it. **Do not move the row to Idle:** the value is a guess that nothing
+    expires. A session that woke while the app was closed and stopped at an approval sends no hook
+    until someone answers, so Idle would hide it for as long as nobody looks. For the same reason
+    `sessionStatusGroup` takes no remembered state and no gate may read `known`.
   - **Eco never reads it** (so `idleKnown` and `planHibernation` are unchanged). Even a proven-idle
     prompt after boot would not be enough: the background-task stamp and the subagent cards Eco
     also needs are transient and cannot be rebuilt after a restart, and `/exit` kills both
@@ -4305,6 +4527,20 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   - Surfaces: Desktop full; Server Edition per browser profile (localStorage, like `unread`); relay
     tabs keep a keyless store and persist nothing; kanban has no clock-ordered view, so nothing to
     wire there; Mobile N/A (its own state).
+  - **A session whose background subagents still work reads Running (#1502): sidebar only.**
+    Claude's `Stop` ends the parent's turn while its async subagents run, so its own state says
+    `done` (or nothing, after a reload replays the cards). `toRow` lifts such a row to `working`
+    when the sidebar's lookup (`fanoutWorksFor` over `useAgentNodes`) holds a `working` card of
+    this node AND this session, and only a READ row: `waiting`/`blocked` stay attention, an unread
+    result stays under Unread, an unknown row last seen waiting/blocked is left alone, and so is
+    one whose CLI is known gone (`dropped`/`hibernated`/`paused`/`sessionEnded`). A lifted
+    row has NO clock (its clocks describe the finished turn): no age, last in Running. It is
+    released by whatever ends or drops the card: the subagent's end, `SessionEnd` or node removal
+    (`clearForParent`), and for an end that never arrives `sweepStaleWorking`, 20 min after the
+    card's last streamed chunk. Relay tabs are excluded (no cards in this store). The canvas badge,
+    the kanban badge and its Running chip (`cardBadge`), the notch and the status mirror the phone
+    reads still show the session's OWN state; lifting one of them needs the same decay first.
+    Tests: `sessionList.test.ts`, `SessionsSidebar.fanout.test.tsx`.
 - **Session name ⇄ node title** — **two lists, because the two directions are separate facts**:
   `TITLE_READ_CAPABLE` (`canReadTitle` — claude, **codex**, grok, **gemini**) is the READ leg,
   `RENAME_CAPABLE` (`canRename` — claude, grok) the WRITE leg, and **read ⊇ write** is an invariant
@@ -4334,7 +4570,10 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
     `customTitle` (the `/rename` name) else the latest `ai-title`'s `aiTitle` (auto name). Exposed
     over `pty.readSessionName`. `TerminalNode` polls it (~4 s) **only once this node's own sessionId
     is known** and **while the title still auto-tracks** (`data.titleAuto`, default true on agent
-    nodes), and adopts it as the `title`. `term.onTitleChange` now feeds the `session` chip only.
+    nodes), and adopts it as the `title`. `term.onTitleChange` now feeds the `session` chip only,
+    through `sessionNameFromTitle` (`lib/sessionTitle.ts`): the CLI animates a spinner in its title
+    (`◐ name` / `◑ name` / `✳ name`), and an uncleaned frame is a new `session` value, so each one
+    rewrote the whole `nodeterm.agentStatus` table (loop items included).
     **A poll of an unchanged transcript reads no bytes**: the local read is gated on the resolved
     path's (size, mtime) (`titleCache`, bounded at 500, a failed tail read never cached), and the
     remote one (`main/remote-title-reader.ts`) on the remote context tail's `offsetFor` for the SAME
@@ -5139,6 +5378,22 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   card's file on the host; Mobile N/A (no subagent cards). `src/shared/chat-fixtures/claude/` is a
   new fixture directory the iOS repo's copy will see, with nothing to implement there (the phone
   never sets `subagentFile`).
+  **Both lists are bounded (issue #1479, 2026-12).** One row per card with no cap left the card
+  modal's terminal 0px tall after thirty calls, and one session's rows pushed the others out of the
+  sidebar. Now the rows sit in a capped list with its own scroll (`.card-subagents__list` 132px,
+  `.ss-subagents__list` 139px) under a row that folds it; the modal also offers "Clear finished"
+  (`clearFinishedForParent`, the turn boundary's own clear: pinned cards stay). Rules: (1) the card
+  modal's terminal comes first: `.kanban-modal__body` is `flex: 1 1 200px` and `.card-subagents`
+  shrinks a thousand times faster down to its fold row, so a section added above the body must not
+  be able to take those 200px either (cap it, or let it shrink); (2) the modal's fold is decided
+  when the card opens (folded unless one is working) and never follows the state, because every
+  height change there resizes the live terminal; the sidebar's long list (more than
+  `SIDEBAR_FOLD_ABOVE` rows; shorter ones are drawn as before) does follow it; (3) a click is the
+  person's choice per node and surface for the app run (`state/subagentFold.ts`); (4) a capped
+  list opens at its first working row from layout offsets, never `scrollIntoView` (it scrolls the
+  sidebar too) and never `getBoundingClientRect` (the modal mounts mid `kanban-pop` scale).
+  The heights are held by a real-browser test (`scripts/subagent-list-layout.test.ts`, skipped
+  without Chrome); jsdom holds the structure and the CSS rules (`SubagentRows.test.tsx`).
   **Device checklist** (jsdom only so far): (a) the 480 × 560 chat card in dark, light and Liquid
   Glass; (b) a wheel over the thread scrolls it, not the canvas; (c) "Add to chat" from a card's
   thread into the parent, both legs; (d) a working subagent's thread grows in the open card; (e) an
@@ -6348,6 +6603,17 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
     `clearEnv` (a one-shot recycle flag, never a launch option).
   - **Why release the client.** An invisible client would fight the viewer's window size and
     keep the session "attached" for the reaper forever.
+  - **The Enter of a releasing launch is the tmux server's (#1498).** A client released right
+    after its Enter write loses that Enter: the pty write is asynchronous and the release closes
+    the client's terminal at once (measured through a real `PtyManager`, with other panes printing:
+    71 of 120 launches answered `delivered` with the line unsubmitted). So a launch with
+    `release: true` holds the delivery's final Enter, sends it with `sendPaneKeys` once that
+    attempt's echo verified, and releases only after tmux answered; a refused answer is `cancelled`
+    (the node keeps Run now). An unverified line, or `unsupported-backend` (Zellij, the session
+    host), keeps the client's Enter and waits `ENTER_FORWARD_MAX_MS` for output after it. **Every
+    releasing caller must hand the launcher `sendPaneKeys`** (it is optional in the deps): desktop
+    main passes the `PtyManager`, the Server Edition's `team resume` names it;
+    `headless-launch-wiring.test.ts` pins both.
   - **No persistent backend** (tmux or session-host): releasing a plain shell would kill it, so the
     start fails `not-persistent`. In the normal case that happens before any spawn
     (`persistentSpawnAvailable`). In the race where the backend goes away between that probe and
@@ -6900,6 +7166,16 @@ bridges enter live state only via `appendBridgeEdges`) and the server
     transcript view, `chat.readTranscript`). The **usage indicator** is per account (`claude-usage.ts`: scoped Keychain
     service only for managed accounts, then their credentials file; popover lists a row per account with **System**
     first). **Remote (SSH host) accounts are included** — see **Remote usage** below.
+    An access token lives ~8 h and only Claude Code renews it; the usage endpoint answers an expired
+    one with a 429, so it is never sent (`ClaudeUsage.loginExpired`). The popover's ⟳
+    (`usage:refresh`, never a poll) has the CLI renew an expired LOCAL managed/linked login
+    (`usage/claude-login-renewal.ts`); the system login is never touched. So `usage:refresh` STARTS
+    A PROCESS on the machine that owns the account: it stays host-only for every relay peer
+    (`usage:` in `HOST_ONLY_CHANNEL_PREFIXES`, pinned by `test/server/usage-refresh-relay-peer.test.ts`)
+    and is sent by the refresh button alone, never by a poll, a mount or a project switch. Measured
+    on 2.1.358 (not logged in): that run fires the account's `SessionStart`/`SessionEnd` hooks (the
+    managed script exits at its `NODETERM_NODE_ID` gate, which is why the child's env drops
+    `NODETERM_*`) and leaves one small transcript under `projects/<slug of the account dir>/`.
   - **Pickers** — New Claude exposes an account **submenu** (pane menu; flat entries in
     the dock; palette commands; TabBar sets the **per-project default**). A **local** project
     lists local accounts, an **SSH** project lists only accounts whose `host` matches its
@@ -7029,6 +7305,27 @@ bridges enter live state only via `appendBridgeEdges`) and the server
   tier is asked — the app-server fallback reads the same account's limits, so falling through
   after a 429 spent the budget twice. The service holds each account row's last good numbers
   (`holdLastGoodProvider`). The SSH Codex reader has no cooldown yet.
+
+- **The system account's email has one source in the renderer** (`state/systemAccount.ts`, issue
+  #1539), fed by every system usage snapshot. Never read it off a snapshot or a one-time fetch: it
+  once stayed on the previous login until a restart. A snapshot with no email clears it only when
+  `unavailable` (no usable login); `ok`/`error` without one keep it. In core, a cached read is
+  served only while `loginKey` (email + organization in the identity file) still matches, checked
+  on demand: `usage.fetch`, window focus, opening Settings → Accounts or the popover. No file poll.
+- **The system CODEX email is read on demand, from the login on disk first** (`state/systemCodexAccount.ts`,
+  `core/codex-login-on-disk.ts`). Nothing pushes it, so Settings → Accounts, the account pickers and
+  (this machine only) window focus ask again; a host is asked at most once per 30 s. Never name a
+  Codex login from `account/read` alone: the app-server answers with the login it started with, and
+  it outlives the app. The SSH leg applies the same rule on the host (relay `account-read`).
+  `{ email: null }` is an answer and clears the label; `null` is a failed read and keeps it.
+  Pickers name the login through `systemCodexDisplayFor` only: this machine's typed label
+  (`settings.systemCodexAccountLabel`), then its email; an SSH host shows its own email or
+  `System account (<host>)`, never this machine's label.
+- **A managed account's saved email follows its live login** (`state/managedAccountEmail.ts`, both
+  providers): every per-account Claude usage read, plus opening Settings → Accounts. A label follows
+  only while it is generated or equals the old email. Merge onto the current list, match id AND
+  host, skip pending accounts, and write nothing when nothing changed. A Codex usage row carries the
+  saved email, so it is not a live source.
 
 - **Remote usage** (SSH hosts, `src/core/usage/remote-claude-usage.ts`) — the source behind the
   SSH scope above. v1 excluded remote accounts, which left a user whose Claude only ever runs on a
@@ -7332,6 +7629,22 @@ about which machine they describe. Reading + parsing is `core/session-memory.ts`
   past a grace window, so on that host its kill list was **EMPTY** — 60 `nt-` sessions, 50 attached,
   0 eligible — while 31 GB sat there. An open canvas is attached, and attached is untouchable.
   Retargeting it is a separate change with separate risk; this feature adds **sight**, not policy.
+- **The reaper's COUNT cap covers only sessions this instance owns (2026-12); only memory or pty
+  pressure may reap another nodeterm's.** The socket is shared, and a desktop's sessions on its SSH
+  host all read "detached" when the laptop sleeps, queued stations silent the longest. Ownership is
+  `ownershipFormat` (`session-budget.ts`): a session-env `SSH_CONNECTION` or
+  `NODETERM_HOOK_ENDPOINT` that is not ours; no evidence = ours. **tmux compares and prints only
+  `1`/`0`; never put an environment VALUE in the listing**: a newline in one forged a row and got an
+  ATTACHED session killed, and a C locale rewrote our own non-ASCII path. **Keep `#{l:.}` the LAST
+  column**: tmux ≥3.7 cuts a row whose formatting passes 100 ms, and inside the comparison that reads
+  as a well-formed "ours"; a row without the marker, or with a non-digit number, hides its whole
+  session from the plan and from the kill-time re-check. Keep `SSH_CONNECTION` in both
+  confs' `update-environment`, keep the hook endpoint on every local `-e`, and keep the rule a core
+  default (no shell wires it). Desktop and Server Edition alike; the Windows session host has no
+  owner column, so all of its sessions count; mobile needs no change. Two accepted limits: a server
+  started by hand from a desktop's SSH terminal shares its `SSH_CONNECTION`, so that desktop's plain
+  terminals count as ours (run it as a service); and SSH leftovers on `nodeterm-rmt` go only under
+  pressure.
 - **`ok:false` is not `ok:true` with no rows** — the rule the whole feature exists to honour, and
   every layer preserves it. A sweep fails (no tmux, unreadable process table, **no socket answered**,
   a missing or out-of-order marker in the SSH reply, a rejected call) ⇒ `ok:false` and no rows; the
@@ -7484,8 +7797,10 @@ about which machine they describe. Reading + parsing is `core/session-memory.ts`
   kill; and the unheld branch is not rare — an ordinary node-× on a node never mounted in this
   process takes it, which is the norm after an app restart — so project deletion and every ordinary
   × stay narrow rather than inheriting the panel's blast radius. The sweep and the reaper keep their own copies of
-  the socket list **on purpose**: for them the ORDER decides first-wins de-duplication, for a kill
-  it means nothing.
+  the socket list **on purpose**: for the sweep the ORDER decides first-wins de-duplication, for a
+  kill it means nothing. The reaper never de-duplicates: one `nt-<id>` can live on both sockets (an
+  older build's SSH session on `nodeterm-rmt`, the same canvas opened locally on `node-terminal`), and
+  each is judged by its own row and killed on its own socket (`ReapPlan.picked` holds rows, never names).
 - **The generated SSH shell is tested under a real `/bin/sh`** (`session-memory-remote.test.ts`
   against a fake host tree, same discipline as `remote-claude-usage.test.ts` and
   `canvas-control-shim.test.ts`) — and it is not ceremony: the plan's own script said `echo ##MEM`,
@@ -8624,6 +8939,9 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
   the viewport and casts it to the team session — so it refuses while the kanban board is up and
   while focus is in a text surface (input/textarea/contenteditable/Monaco/xterm, where Shift+1 is
   just the `!` key), and on auto-repeat (both actions animate; a held chord would restart the tween).
+  From inside a terminal the direct key is a chord the user records for the registry command
+  `canvas.fitAll`: it ships unbound and is `allowInTerminal` for that reason (issue #1399), so it
+  fires under app-first and stays with the shell under terminal-first.
   Desktop ⌘0 does NOT arrive as a keydown: the default menu's `resetZoom` accelerator wins, so
   `main/index.ts` intercepts it in `before-input-event` and forwards `app:zoom-actual-size`, which
   re-asks the same refusals. Server Edition needs no intercept (no menu; Chrome/Firefox hand ⌘0 to
@@ -8644,6 +8962,14 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
   forwarded desktop ⌘0 (resolved from focus via `data-font-zoom-node` on the xterm host) dispatch
   `nodeterm:terminal-font-zoom`; Canvas applies it (`nextTerminalFontSizeOverride`, `markDirty`).
   The toolbar / dock +/− buttons stay CANVAS zoom (they have no focused terminal to act on).
+  **The ⌘M faces zoom with it** (`terminal/useMarkdownFontZoom.ts`): with the setting on, ⌘+ / ⌘−
+  / ⌘0 in the chat view or the output view (canvas node AND card modal) step the SAME
+  `data.terminalFontSize` through the same event — before, the xterm was covered and blurred there,
+  so the chord did nothing, and a card modal's chat could not be enlarged at all. The face scales
+  `--md-font-size` by `override / settings.fontSize` (`scaledMarkdownFontSize`, clamped to the
+  Markdown range) and sets NO style for a node without an override, so an untouched node stays on
+  the global Markdown size exactly. The face root carries `FONT_ZOOM_NODE_ATTR`, so the forwarded
+  desktop ⌘0 resolves the node from the composer's focus too.
   Two review fixes: main forwards ⌘0 WITH `{meta, control}` and the renderer resets only on the
   platform chord (`forwardedResetMatches` — a mac Ctrl+0 keeps its old meaning); and under
   `terminalGpuRendering: 'shared'` a node whose size differs from the global one is held OFF the
@@ -8681,6 +9007,20 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
   losing the centre. The free-rect solve (`solveFitFrame` / `solveFitPadding`) stays where it earns
   its keep: `fitAll`, which fits EVERY node and would otherwise tuck them under the dock.
   Unknowable size or no pane ⇒ the camera **stands still**.
+  **A travel never derives its destination from a mid-flight read (issue #1401).** The animated
+  `setViewport` interpolates with a curve that pulls the zoom OUT while it pans, even between two
+  viewports of the same zoom, so for those 300ms `getZoom()` / `getViewport().zoom` is a value
+  nobody chose. A travel that KEEPS the zoom (`focusZoomToNode` off, the minimap click) used to read
+  it, so a second travel started mid-flight (fast ⌘←/→, or simply a minimap double-click: its first
+  click pans, its second goes to the node) kept the pulled-out zoom for good. Travel therefore flies
+  through `lib/cameraFlight` (`cameraFlight.flyTo`, via `flyToNodeFocus` / `flyToPoint` in
+  lib/nodeFocus) and asks `cameraFlight.restingZoom()` for the zoom to keep: the destination of the
+  flight in the air, else the live zoom. **Never call `getZoom()` in Canvas to build a destination**
+  (canvas-wiring.test pins that there is no such call). The flight recognises its own frames by the
+  `ease` it hands the engine, and `onMove` must keep calling `cameraFlight.noteMove()` FIRST: that
+  is how it learns a wheel, a pinch or another command took the camera and stops answering for a
+  zoom the user has left. Other animated commands (fit view, zoom in/out/presets, layout restore)
+  are strangers to it by design: while one of them flies, the zoom to keep is the live one.
   **ONE exception, and it is not a walk-back of that rule (issue #743): a MAXIMIZED node**
   (`isMaximized` — `data.premaxRect`, the flag `maximizeNodeToRect` writes and
   `restoreMaximizedNode` clears) is framed against the same rectangle `maximizeTargetRect` placed
@@ -8847,6 +9187,12 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
   xterm had it, i.e. the OLD node. Selection follows the swap so leaving focus mode lands on the
   node the user was in. An edge with nowhere to go is a CLAIMED no-op in both modes — declining
   would hand ⌘→ to the terminal, which is not "nothing".
+- **Minimap in focus mode** (`canvas/FocusMinimap.tsx`) — the SAME `MinimapDock` + map, mounted on the
+  focus surface while the canvas one is unmounted. The pane is display:none there, so its camera means
+  nothing: `frameNodeId` puts the viewport rectangle on the focused node, and a click swaps to that
+  terminal through `swapFocusedNode` (the one swap ⌘+arrow uses). Opaque for 1.5 s after a landing,
+  faint at rest. Its two z-indexes are deliberate: above xterm's link layer (which takes the clicks
+  otherwise), below the ⌘M views at rest because the chat composer's controls share that corner.
 - **Command palette** (`CommandPalette.tsx`): ⌘/Ctrl+K; `Canvas.buildCommands` (create,
   switch project, jump to node by title/tag, open file…).
 - **Explorer** (`ExplorerPanel.tsx`, 🗂 / ⌘⇧E): lazy file tree of the active project `cwd`
@@ -9630,6 +9976,19 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
     share ONE rule, `cardBadge`, so a chip cannot select cards whose badge says something else. They
     narrow session cards only (like local labels); they AND with the label filter and OR within
     themselves.
+  - **The card's top row: the status badge never gives way** (issue #1493). `SessionCard`'s row is
+    `[kanban-card__main][kind][badge][unread]`. The badge and the unread dot are the row's own
+    children and never shrink; everything that gives way lives in `kanban-card__main` (the title,
+    96px floor) and its `kanban-card__chips` cluster, which drops below the title when it does not
+    fit beside it and may run on under the badge up to the row's width (`100cqw`; the row is a size
+    container, so a child of the row must not be `position: fixed` — the chips' menus and dialogs
+    are portals). **A new chip goes INSIDE `kanban-card__chips`, never at the row's level**: as a
+    row child that cannot shrink it pushes the badge past the card's edge again (that row was one
+    unshrinkable line, and a coordinator with a subagent and two ports showed no RUNNING / NEEDS YOU
+    at all). `SessionCard.badge-layout.test.tsx` pins the structure with the real chips,
+    `styles.kanban.test.ts` the rules; jsdom measures no layout, so a change here is checked in a
+    real browser at the 288px column with every chip on. Both boards draw this one component; the
+    canvas node header is a separate layout and was not changed.
   - **Board-log folding is a VIEW** (`lib/boardLogCollapse.ts`, `BoardLogFeed`): consecutive events
     by the same author (name AND colour) of the same type within two minutes of the run's NEWEST row
     render as one "×N" row that expands in place; the jsonl is never rewritten. The window is
@@ -9798,6 +10157,15 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
   `dialog.showErrorBox` for a locked keyring is app-modal, unparented, and raised from the relay
   RECONNECT TIMER; the honest fix routes it to a non-modal in-app surface and owes a macOS check
   that a sheet on a background window does not activate.
+- **No window call may change the app's process type on macOS** (issue #1470). In Electron,
+  `win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })` is not a window-only call: it
+  runs `Browser::DockHide()` and turns the WHOLE APP into a UI element (no Dock tile, no menu bar,
+  no ⌘Tab entry) unless `skipTransformProcessType: true` is passed. The Notch HUD made that call on
+  every launch and the tile was won back with `app.dock.show()`; a hide-then-show pair is what put
+  the app in the Dock twice (#1305), and `app.dock.isVisible()` cannot see a hide from the same
+  run-loop turn, so the repair cannot be trusted. The HUD is a `type: 'panel'` window (joins every
+  Space and full-screen Spaces by its window class) and passes the flag; `notch-hud.dock.test.ts`
+  fails if the hide comes back. `dock-presence.ts` is a net, not the mechanism.
 - **Window geometry is REMEMBERED** (`main/window-state.ts`, `<userData>/window-state.json`) — size,
   position and maximized state, restored at the next launch. Before this the window opened at a
   hard-coded 1400x900 every time, on every platform, so a user who works maximized re-maximized it
@@ -10109,7 +10477,8 @@ still means working and solid means done; the driven rope keeps its clay colour 
 **Reduce Motion covered none of them** — `main` with the OS setting emulated measured 62 % + 22 %.
 It is now enforced by scan: `styles.reduced-motion.test.ts` requires every REPEATING animation in
 styles.css (infinite, or an iteration count ≥ 2) to be stopped by a
-`@media (prefers-reduced-motion: reduce)` rule that names it, or to be listed in its `EXEMPT` map
+`@scope (:root[data-nt-reduce-motion='on'])` rule that names it (the attribute is
+`settings.reduceMotion` On / System / Off resolved against the OS), or to be listed in its `EXEMPT` map
 with a reason (progress spinners, dead CSS, and four setup-tour scenes that are a stated known
 gap), and checks xyflow's edge rule separately because it lives in the vendor sheet.
 
@@ -11184,7 +11553,12 @@ calls `CPU_ZERO`, `CPU_SET_S`, `pthread_getaffinity_np` and `getcpu` without eve
 `_GNU_SOURCE` (upstream ggml gets it from its CMake build, which node-gyp does not use), and GCC 14
 promoted implicit function declarations from a warning to an error, so a bare `npm install` fails
 in smart-whisper's own install script before our `postinstall` ever runs. Measured on Fedora 44 /
-GCC 16.2.1: `CFLAGS=-D_GNU_SOURCE npm install` builds both native modules clean. Two Fedora runtime
+GCC 16.2.1: `CFLAGS=-D_GNU_SOURCE npm install` builds both native modules clean. **The flag is needed only when
+npm runs smart-whisper's own install script** (a fresh `node_modules`, or a smart-whisper upgrade).
+Our own rebuild (`postinstall` / `npm run rebuild`) gets the define from the fourth patch in
+`scripts/patch-smart-whisper.mjs` (marker `NODETERM-PATCH(smart-whisper-gnu-source)`, `cflags_c` in
+both gyp targets); measured on Ubuntu 26.04 / GCC 15.2. No root script can patch the package before
+its own install script compiles it, so do not drop the flag from the README. Two Fedora runtime
 packages are needed on top: **`libxcrypt-compat`** (fpm's bundled Ruby links `libcrypt.so.1`, which
 Fedora's glibc dropped, and without it BOTH the deb and the rpm target fail), and **`fuse-libs`**
 for anyone running the AppImage, whose default runtime is still the FUSE2 one. Switching
@@ -11375,7 +11749,20 @@ Rules a refactor must not undo (pure + tested: `shared/update-gate.ts`, `rendere
 - The mandatory policy is re-read every 6 h (one 60 s retry after an empty/failed first read); release
   highlights come from the feed's `releaseNotes` or `/v1/check` `update.notes` + `latestVersion`.
 Server Edition: no updater (stubs; `onInstalling`/`onFlushRequest` are documented no-ops). Mobile: N/A.
-The "auto-download off" setting is NOT here — that is PR #956's.
+**`settings.autoInstallUpdates`** (Settings → Updates, default ON, issue #898; desktop only, the row
+is hidden in the Server Edition) switches self-install off: the feed is still checked and the card
+shows the Download link (`manual: true`). Only a literal `false` counts (`installsItself`);
+`UpdaterHandle.setAutoInstallUpdates` applies a change live. Rules that must hold:
+- Off means NO download on any path: `autoDownload` and the gate's explicit `downloadUpdate()` for a
+  release newer than the staged one. A download already running finishes and is offered as usual.
+- **On macOS `autoInstallOnAppQuit` stays ON even while the setting is off.** There it is the
+  hand-off of a finished download to Squirrel.Mac, which `restartToUpdate` waits for; clearing it
+  under a running download leaves "Restart to update" on Preparing… until it times out. So on macOS
+  such a download still installs on quit (the Settings text says so); NSIS/AppImage re-read the flag.
+- A flip re-announces the version (`gate.reannounce()`), and `updates.getStaged()` also answers a
+  manual announcement (`manual: true`), because the gate says each version once.
+- A MANDATORY update that must be downloaded by hand (setting off, .deb/.rpm, Windows beta) keeps the
+  non-dismissible `required` card with a Download link, whichever of policy / update arrives first.
 
 **Backend check feed** (`src/core/check.ts`, successor to the static `announcements.json`): the
 **main process** calls `GET https://api.nodeterm.dev/v1/check?deviceId=&version=&os=&arch=&channel=stable&plan=`
@@ -11491,7 +11878,8 @@ directory", exit 1) and the `&&` chain never publishes. `mkdir -p --`, `mv -f --
 fine (their `--` comes before any operand). That spelling shipped from v0.3.3 (fbc65ad8) for the
 hook endpoint and node tokens, so `setup()` returned null on every macOS SSH host — no status
 hooks, canvas control or context link there. The real-shell tests put a non-permuting chmod
-(`POSIXLY_CORRECT=1` GNU chmod) first on PATH for every mode-bearing caller.
+(`installBsdChmod`, `src/main/bsd-chmod.test-stand-in.ts`) first on PATH for every mode-bearing
+caller. A `POSIXLY_CORRECT=1` wrapper is not enough: Ubuntu 26.04's uutils chmod ignores it.
 **Canvas control and context link install as ONE chain** (`RemoteHooks.installAgentTools`): they
 merge different blocks into the same AGENTS.md / GEMINI.md, and the transaction lets only one of two
 racing writers publish a snapshot — fired side by side they lost 16–19 of 48 blocks over 8 fresh

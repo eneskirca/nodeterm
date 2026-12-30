@@ -102,6 +102,16 @@ describe('usage failure copy', () => {
     expect(usageFailureText({ rateLimited: true }, 'on this host')).toBe(text)
   })
 
+  it('says what an expired login needs instead of blaming the endpoint', () => {
+    expect(usageFailureText({ loginExpired: 'renewable', rateLimited: true })).toBe('Login expired — press refresh to renew it.')
+    expect(usageFailureText({ loginExpired: 'sign-in' })).toBe('Login expired and could not be renewed — sign in to this account again.')
+    expect(usageFailureText({ loginExpired: 'outdated-cli' })).toBe('Login expired — renewing it needs Claude Code 2.1 or newer.')
+    expect(usageFailureText({ loginExpired: 'no-cli' })).toBe('Login expired — renewing it needs Claude Code, which could not be started here.')
+    expect(usageFailureText({ loginExpired: 'system' })).toBe('Login expired — it renews the next time Claude Code runs.')
+    expect(heldUsageText({ status: 'error', limits: [limit], updatedAt: Date.now() - 12 * 60_000, loginExpired: 'renewable' }))
+      .toBe('Login expired — press refresh to renew it. Showing numbers from 12m ago.')
+  })
+
   it('explains kept numbers only when a failed read kept some', () => {
     const now = Date.now()
     expect(heldUsageText({ status: 'ok', limits: [limit], updatedAt: now })).toBeNull()

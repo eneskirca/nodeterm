@@ -101,8 +101,24 @@ describe('station hand-over holds across a restart', () => {
     const a = new StationHandoverTracker(() => {}, () => 1, f)
     a.markHandedOver('st1', 1)
     await f.flush()
-    const b = new StationHandoverTracker(() => {}, () => 2, new DurableFactFile(HANDOVER_FACT, { userDataDir: dir }))
+    // Loading re-saves what it restored, on the file's debounce timer. Left armed, that write lands
+    // after the file-end sweep of `testTmpDir` and puts the directory back: one leftover directory
+    // is what the temp sandbox's leak guard fails a whole run on. So the second file's timer is
+    // held here, and `dispose()` writes the pending save while the directory still exists.
+    let armed = 0
+    const second = new DurableFactFile(HANDOVER_FACT, {
+      userDataDir: dir,
+      schedule: () => {
+        armed++
+        return () => {
+          armed--
+        }
+      }
+    })
+    const b = new StationHandoverTracker(() => {}, () => 2, second)
     b.loadFromDisk()
+    second.dispose()
+    expect(armed).toBe(0)
     expect(b.isHandedOver('st1')).toBe(true)
   })
 })

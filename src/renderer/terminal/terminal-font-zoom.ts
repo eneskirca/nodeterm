@@ -28,6 +28,8 @@
  * happen in one handler instead of three.
  */
 
+import { MARKDOWN_FONT_SIZE_MAX, MARKDOWN_FONT_SIZE_MIN } from '@shared/markdown-font'
+
 /** The same range the Settings → Terminal font-size field advertises (its min/max). */
 export const TERMINAL_FONT_SIZE_MIN = 8
 export const TERMINAL_FONT_SIZE_MAX = 28
@@ -270,4 +272,30 @@ export function requestTerminalFontZoom(nodeId: string, action: TerminalFontZoom
   window.dispatchEvent(
     new CustomEvent<TerminalFontZoomRequest>(TERMINAL_FONT_ZOOM_EVENT, { detail: { nodeId, action } })
   )
+}
+
+/**
+ * PURE. The Markdown size (px) the node's ⌘M faces — the chat view and the output view — render
+ * at, or `undefined` to leave the global `--md-font-size` alone.
+ *
+ * The ⌘M faces have no font of their own: they read the global Markdown size (Settings →
+ * Appearance). With no node override they must stay EXACTLY on it (`undefined`, so no inline style
+ * and nothing re-renders differently from before). With an override, the node's one size — the
+ * terminal's ⌘+ / ⌘− step, shared by both faces — scales the Markdown size too, so zooming in the
+ * chat view of a kanban card (which has no canvas camera to zoom) does what it does in the terminal.
+ *
+ * @param markdownSize   the resolved global Markdown size (`resolveMarkdownFontSize`)
+ * @param terminalGlobal the global terminal font size (`settings.fontSize`)
+ * @param override       the node's `data.terminalFontSize` (unvalidated: comes off node data)
+ */
+export function scaledMarkdownFontSize(
+  markdownSize: number,
+  terminalGlobal: number,
+  override: unknown
+): number | undefined {
+  const size = normalizeTerminalFontSize(override)
+  if (size === undefined || !Number.isFinite(terminalGlobal) || terminalGlobal <= 0) return undefined
+  // A ratio, so a step reads as zoom: the chat keeps its proportion to the terminal it describes.
+  const scaled = Math.round((markdownSize * size) / terminalGlobal)
+  return Math.min(MARKDOWN_FONT_SIZE_MAX, Math.max(MARKDOWN_FONT_SIZE_MIN, scaled))
 }

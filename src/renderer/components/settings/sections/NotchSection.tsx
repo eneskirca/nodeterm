@@ -78,7 +78,7 @@ export function NotchSection({ isActive }: { isActive: boolean }): React.JSX.Ele
       <SearchableRow {...ROWS.enabled}>
         <FieldRow
           label="Show the notch HUD"
-          description="Extends the notch into a black capsule while agents work: a walking mascot per busy agent, a red dot when one needs you, a green blob when one has finished and you haven't looked yet."
+          description="Extends the notch into a black capsule while agents work: a walking mascot per busy agent, a red dot when one needs you, a green blob when one has finished and you haven't looked yet. With several displays it stays on the one with the notch."
           control={
             <Switch
               checked={notchHud}

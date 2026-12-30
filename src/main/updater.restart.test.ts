@@ -411,3 +411,155 @@ describe('a renderer that loads after the announcement can ask for it', () => {
     expect(ipcHandle[IPC.appGetStagedUpdate]?.()).toEqual({ version: '1.1.0', notes: '- one' })
   })
 })
+
+/**
+ * `settings.autoInstallUpdates` (issue #898) against the rules above. The double below ends a
+ * download the way electron-updater's MacUpdater does: it dispatches `update-downloaded`, then hands
+ * the zip to Squirrel.Mac ONLY while `autoInstallOnAppQuit` is on. Without that hand-off the native
+ * updater never reports the update installable.
+ */
+describe('automatic updates switched off / on at runtime', () => {
+  const finishMacDownload = (version: string): void => {
+    autoUpdater.emit('update-downloaded', { version })
+    if (autoUpdater.autoInstallOnAppQuit) nativeUpdater.emit('update-downloaded')
+  }
+
+  it('macOS, switched off mid-download: the finished update can still be restarted into', async () => {
+    release('darwin')
+    const u = initUpdater(hooks())
+    autoUpdater.emit('update-available', { version: '1.1.0' })
+    u.setAutoInstallUpdates(false)
+    finishMacDownload('1.1.0')
+    restart()
+    await flushMicrotasks()
+    expect(autoUpdater.quitAndInstall).toHaveBeenCalledTimes(1)
+  })
+
+  it('AppImage / NSIS, switched off mid-download: not installed on quit, Restart still works', async () => {
+    release('win32')
+    const u = initUpdater(hooks())
+    autoUpdater.emit('update-available', { version: '1.1.0' })
+    u.setAutoInstallUpdates(false)
+    autoUpdater.emit('update-downloaded', { version: '1.1.0' })
+    expect(autoUpdater.autoInstallOnAppQuit).toBe(false)
+    restart()
+    await flushMicrotasks()
+    expect(autoUpdater.quitAndInstall).toHaveBeenCalledTimes(1)
+  })
+
+  it('off with an update already staged: a NEWER release is not downloaded', () => {
+    release('darwin')
+    const u = initUpdater(hooks())
+    finishMacDownload('1.1.0')
+    u.setAutoInstallUpdates(false)
+    autoUpdater.emit('update-available', { version: '1.2.0' })
+    expect(autoUpdater.downloadUpdate).not.toHaveBeenCalled()
+    // Back on: the check it starts fetches that newer release.
+    u.setAutoInstallUpdates(true)
+    autoUpdater.emit('update-available', { version: '1.2.0' })
+    expect(autoUpdater.downloadUpdate).toHaveBeenCalledTimes(1)
+  })
+
+  it('off and on again with an update staged does not re-download the staged one', () => {
+    release('darwin')
+    const u = initUpdater(hooks())
+    finishMacDownload('1.1.0')
+    u.setAutoInstallUpdates(false)
+    u.setAutoInstallUpdates(true)
+    expect(autoUpdater.autoDownload).toBe(false)
+  })
+
+  it('AppImage / NSIS: a download that finished while off gets its install-on-quit back with the switch', () => {
+    // BaseUpdater registers its quit handler when a download ends, and only while the flag is on;
+    // handing it the (cached) download again is what registers it.
+    release('win32')
+    const u = initUpdater(hooks())
+    autoUpdater.emit('update-available', { version: '1.1.0' })
+    u.setAutoInstallUpdates(false)
+    autoUpdater.emit('update-downloaded', { version: '1.1.0' })
+    u.setAutoInstallUpdates(true)
+    expect(autoUpdater.autoInstallOnAppQuit).toBe(true)
+    autoUpdater.emit('update-available', { version: '1.1.0' })
+    expect(autoUpdater.downloadUpdate).toHaveBeenCalledTimes(1)
+  })
+
+  it('a flip re-announces the version, so the card and the title-bar button change with it', () => {
+    release('darwin')
+    const u = initUpdater({ ...hooks(), autoInstallUpdates: false })
+    autoUpdater.emit('update-available', { version: '1.1.0' })
+    u.setAutoInstallUpdates(true)
+    autoUpdater.emit('update-available', { version: '1.1.0' })
+    u.setAutoInstallUpdates(false)
+    autoUpdater.emit('update-available', { version: '1.1.0' })
+    expect(of(IPC.appUpdateAvailable).map((s) => (s.payload as { manual: boolean }).manual)).toEqual([true, false, true])
+  })
+
+  it('a renderer that loads after the one-time announcement can ask for the manual update', () => {
+    release('darwin')
+    initUpdater({ ...hooks(), autoInstallUpdates: false })
+    const ask = (): unknown => ipcHandle[IPC.appGetStagedUpdate]?.()
+    expect(ask()).toBeNull()
+    autoUpdater.emit('update-available', { version: '1.1.0' })
+    expect(ask()).toEqual({ version: '1.1.0', notes: '', manual: true })
+  })
+
+  it('a user check answered by the Download card does not turn a later background failure into a card', () => {
+    release('darwin')
+    initUpdater({ ...hooks(), autoInstallUpdates: false })
+    check()
+    autoUpdater.emit('update-available', { version: '1.1.0' })
+    autoUpdater.emit('error', new Error('offline')) // the next 6h check
+    expect(of(IPC.appUpdateError)).toHaveLength(0)
+  })
+
+  /** Everything the option can influence: the two flags, and every call made to the updater. */
+  const trace = (autoInstallUpdates: unknown, present: boolean): unknown[] => {
+    ;(autoUpdater as EventEmitter).removeAllListeners()
+    nativeUpdater.removeAllListeners()
+    autoUpdater.checkForUpdates.mockClear()
+    autoUpdater.downloadUpdate.mockClear()
+    sent.length = 0
+    release('darwin')
+    const u = initUpdater(present ? { ...hooks(), autoInstallUpdates } : hooks())
+    const out: unknown[] = []
+    const snap = (): void => {
+      out.push([
+        autoUpdater.autoDownload,
+        autoUpdater.autoInstallOnAppQuit,
+        autoUpdater.checkForUpdates.mock.calls.length,
+        autoUpdater.downloadUpdate.mock.calls.length,
+        JSON.stringify(sent)
+      ])
+    }
+    snap()
+    if (present) u.setAutoInstallUpdates(autoInstallUpdates) // an unrelated settings save
+    autoUpdater.emit('update-available', { version: '1.1.0' })
+    snap()
+    finishMacDownload('1.1.0')
+    if (present) u.setAutoInstallUpdates(autoInstallUpdates)
+    snap()
+    autoUpdater.emit('update-available', { version: '1.2.0' })
+    snap()
+    return out
+  }
+
+  it('absent, true and a hand-edited non-boolean are the same updater, call for call', () => {
+    const today = trace(undefined, false)
+    for (const v of [undefined, true, 'false', 'no', 0, null, {}]) expect(trace(v, true), String(v)).toEqual(today)
+    expect(trace(false, true)).not.toEqual(today) // the trace can see the option
+  })
+})
+
+describe('index.ts wiring', () => {
+  it('hands the updater the saved setting at launch and every later change', () => {
+    const src = realReadFileSync(path.join(__dirname, 'index.ts'), 'utf8')
+    // Inside the `initUpdater({ ... })` call, wherever it stands among the hooks: `onBeforeRestart`
+    // has to stay the first one (background-mode.test.ts pins that).
+    expect(src).toMatch(
+      /initUpdater\(\{\n(?: {4}.*\n)*? {4}autoInstallUpdates: settingsStore\.get\(\)\.autoInstallUpdates,?\n(?: {4}.*\n)*? {2}\}\)/
+    )
+    expect(src).toMatch(
+      /settingsStore\.onChange\(\(s\) => updater\?\.setAutoInstallUpdates\(s\.autoInstallUpdates\)\)/
+    )
+  })
+})

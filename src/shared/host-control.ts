@@ -46,7 +46,9 @@ export const HOST_ONLY_CHANNEL_PREFIXES: readonly string[] = [
   // tab (relay-api.ts keeps license/accounts/usage LOCAL), and each is something the invite never
   // granted: the license key and its seats, the managed Claude/Codex logins (a login node writes
   // credentials into the account dir, removal deletes one), and account usage read with the
-  // host's stored tokens.
+  // host's stored tokens. `usage:refresh` also STARTS the Claude CLI on the host to renew an
+  // expired managed/linked login (core/usage/claude-login-renewal.ts), so the `usage:` prefix is
+  // what keeps a peer from running a process here.
   'license:',
   // The free-tier open-project allowance: refuses a relay peer's INBOUND `projectLimit:state` /
   // `projectLimit:claim` requests — a claim spends THIS device's allowance under this machine's hash,

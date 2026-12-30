@@ -2382,6 +2382,40 @@ describe('HeadlessNodeFactory — a second phase re-reads before it writes (fix 
     expect(broadcast.at(-1)?.nodes.find((n) => n.id === 'term-dep')?.position).toEqual({ x: 999, y: 7 })
   })
 
+  it('a project a browser tab created between a verb\'s load and its save is not dropped (issue #1468)', async () => {
+    // A verb edits a copy of the WHOLE workspace it loaded and saves the whole copy. A tab's save
+    // landing in between adds a project the copy has never heard of.
+    let raced = false
+    const racing: HeadlessWorkspace = {
+      load: (o) => store.load(o),
+      save: async (w, o) => {
+        if (!raced) {
+          raced = true
+          const tab = await store.load({ sideline: false })
+          tab.projects.push({
+            id: 'made-in-a-tab', name: 'Tab', color: '#7aa2f7', viewport: { x: 0, y: 0, zoom: 1 },
+            nodes: [terminal('term-tab', 'Tab')]
+          })
+          await store.save(tab)
+        }
+        return store.save(w, o)
+      }
+    }
+    const factory = new HeadlessNodeFactory({ ...deps(), workspaceStore: racing })
+    const opened = await factory.openTerminal('term-source', {}, true)
+    factory.stop()
+    expect(opened).toMatchObject({ ok: true })
+    expect(raced).toBe(true)
+
+    const after = await new WorkspaceStore().load({ sideline: false })
+    expect(after.projects.map((p) => p.id)).toEqual(['project-1', 'made-in-a-tab'])
+    // A cwd-less canvas lives only in its data file, which a save that drops the entry sweeps.
+    expect(fs.existsSync(path.join(dataDir, 'inline-projects', 'made-in-a-tab.json'))).toBe(true)
+    expect(after.projects[1].nodes.map((n) => n.id)).toEqual(['term-tab'])
+    // And the verb's own write landed.
+    expect(onDisk((opened.result as { id: string }).id)).toBeDefined()
+  })
+
   it('once canvas control stopped, a verb still mid-launch neither casts nor saves (and says so)', async () => {
     const factory = new HeadlessNodeFactory(deps())
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})

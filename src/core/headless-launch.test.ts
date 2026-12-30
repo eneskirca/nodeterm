@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DELIVERY_ATTEMPTS, KILL_LINE, VERIFY_TIMEOUT_MS } from '@shared/command-delivery'
 import type { HeadlessLaunchRequest } from '@shared/headless-launch'
+import type { PaneKeysResult } from '@shared/types'
 import {
   desktopHeadlessRequest,
+  ENTER_FORWARD_MAX_MS,
   launchHeadless,
   SETTLE_CAP_MS,
   SETTLE_MAX_MS,
@@ -13,7 +15,15 @@ import type { PtyManager } from './pty-manager'
 
 const CMD = "claude 'fix the flaky test in the worker pool'"
 
-function harness(opts: { echoFrom?: number; fresh?: boolean; pane?: string | null } = {}) {
+function harness(
+  opts: {
+    echoFrom?: number
+    fresh?: boolean
+    pane?: string | null
+    enterEcho?: boolean
+    paneKeys?: PaneKeysResult
+  } = {}
+) {
   const writes: string[] = []
   const listeners = new Set<(c: string) => void>()
   let cmdWrites = 0
@@ -23,6 +33,9 @@ function harness(opts: { echoFrom?: number; fresh?: boolean; pane?: string | nul
     paneCommand: vi.fn(async () => (opts.pane === undefined ? 'zsh' : opts.pane)),
     writeHeadless: vi.fn((_k: string, d: string) => {
       writes.push(d)
+      // A shell at its prompt answers Enter with a line break, which reaches us only once the tmux
+      // client has passed the Enter on. `enterEcho: false` is a client that died first.
+      if (d === '\r' && opts.enterEcho !== false) for (const l of [...listeners]) l('\r\n')
       if (d === '\r' || d === KILL_LINE || d === '\x1b') return true
       cmdWrites += 1
       // The shell echoes what it was typed, from the `echoFrom`-th command write on (1 = at once).
@@ -33,7 +46,10 @@ function harness(opts: { echoFrom?: number; fresh?: boolean; pane?: string | nul
       listeners.add(cb)
       return () => listeners.delete(cb)
     }),
-    releaseHeadless: vi.fn()
+    releaseHeadless: vi.fn(),
+    ...(opts.paneKeys
+      ? { sendPaneKeys: vi.fn(async (): Promise<PaneKeysResult> => opts.paneKeys as PaneKeysResult) }
+      : {})
   }
   const emit = (c: string): void => { for (const l of [...listeners]) l(c) }
   return { deps, writes, emit, listeners }
@@ -54,6 +70,14 @@ describe('launchHeadless (#925)', () => {
   it('a PtyManager is the deps as-is (checked by npm run typecheck)', () => {
     const structural: PtyManager extends HeadlessLaunchDeps ? true : false = true
     expect(structural).toBe(true)
+  })
+
+  // `sendPaneKeys` is optional in the deps, so the check above still holds for a manager that lost
+  // it (a rename, a changed signature), and the desktop, which passes the manager itself, would go
+  // back to the client-written Enter without a single red test (#1498).
+  it('a PtyManager brings the server-typed Enter (checked by npm run typecheck)', () => {
+    const serverEnter: PtyManager extends Required<Pick<HeadlessLaunchDeps, 'sendPaneKeys'>> ? true : false = true
+    expect(serverEnter).toBe(true)
   })
 
   it('refuses before spawning when no persistent backend exists', async () => {
@@ -388,5 +412,178 @@ describe('desktopHeadlessRequest (#925)', () => {
     )
     expect(writes).toEqual([])
     expect(deps.writeHeadless).not.toHaveBeenCalled()
+  })
+})
+
+// The tmux client a headless start types through is killed by `releaseHeadless`. Killed in the same
+// tick as the Enter write, the client can die before it passes that Enter to the tmux server: the
+// line stays unsubmitted at the prompt while the launch reports `delivered`. Measured against a real
+// tmux 3.6 with the client killed right after the Enter: 2 of 20 Enters lost (0 of 20 after a 50 ms
+// wait), and 4 of 6 `open-claude --run-now` starts on the desktop.
+describe('the client is released only after the Enter has gone through', () => {
+  it('waits for output that follows the Enter before releasing', async () => {
+    const { deps, writes, emit } = harness({ enterEcho: false })
+    let settled = false
+    const p = launchHeadless(deps, req()).then((r) => {
+      settled = true
+      return r
+    })
+    await vi.advanceTimersByTimeAsync(SETTLE_CAP_MS)
+    expect(writes).toEqual([CMD, '\r'])
+    expect(deps.releaseHeadless).not.toHaveBeenCalled()
+    expect(settled).toBe(false)
+    emit('\r\n')
+    expect(await p).toEqual({ outcome: 'delivered', fresh: true })
+    expect(deps.releaseHeadless).toHaveBeenCalledWith('n1')
+  })
+
+  it('fails the launch after ENTER_FORWARD_MAX_MS when no output follows the Enter', async () => {
+    const { deps } = harness({ enterEcho: false })
+    const p = launchHeadless(deps, req())
+    await vi.advanceTimersByTimeAsync(SETTLE_CAP_MS)
+    await vi.advanceTimersByTimeAsync(ENTER_FORWARD_MAX_MS - 1)
+    expect(deps.releaseHeadless).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    // Unconfirmed is not delivered: the node keeps its Run now.
+    expect(await p).toEqual({ outcome: 'failed', reason: 'cancelled', fresh: true })
+    expect(deps.releaseHeadless).toHaveBeenCalledWith('n1')
+  })
+
+  it('an unverified line (a pane in copy mode echoes nothing) never gets the server Enter', async () => {
+    const { deps, writes, emit } = harness({ paneKeys: { ok: true }, echoFrom: 99, enterEcho: false })
+    const p = launchHeadless(deps, req())
+    await vi.advanceTimersByTimeAsync(SETTLE_CAP_MS)
+    await vi.advanceTimersByTimeAsync(DELIVERY_ATTEMPTS * VERIFY_TIMEOUT_MS)
+    // The fail-open Enter went through the client, as before, where copy mode swallows it too.
+    expect(deps.sendPaneKeys).not.toHaveBeenCalled()
+    expect(writes[writes.length - 1]).toBe('\r')
+    emit('\r\n')
+    expect(await p).toMatchObject({ outcome: 'delivered' })
+  })
+
+  it('each attempt is verified on its own echo: two half echoes never earn the server Enter', async () => {
+    const { deps, writes, emit } = harness({ paneKeys: { ok: true }, echoFrom: 99, enterEcho: false })
+    const p = launchHeadless(deps, req())
+    await vi.advanceTimersByTimeAsync(SETTLE_CAP_MS)
+    // Attempt 1 echoes the head of the line only, attempt 2 the tail only, attempt 3 nothing: no
+    // single attempt showed both ends, so the delivery fails open and the line is NOT verified.
+    emit(CMD.slice(0, 30))
+    await vi.advanceTimersByTimeAsync(VERIFY_TIMEOUT_MS)
+    emit(CMD.slice(-30))
+    await vi.advanceTimersByTimeAsync((DELIVERY_ATTEMPTS - 1) * VERIFY_TIMEOUT_MS)
+    expect(writes).toEqual([CMD, KILL_LINE, CMD, KILL_LINE, CMD, '\r'])
+    expect(deps.sendPaneKeys).not.toHaveBeenCalled()
+    emit('\r\n')
+    expect(await p).toMatchObject({ outcome: 'delivered' })
+  })
+
+  it('output from before the Enter does not count', async () => {
+    const { deps, emit } = harness({ enterEcho: false, echoFrom: 99 })
+    const p = launchHeadless(deps, req())
+    await vi.advanceTimersByTimeAsync(SETTLE_CAP_MS)
+    // The prompt repaints while the line is still being verified: the Enter has not been written.
+    emit('\x1b[2K% ')
+    expect(deps.releaseHeadless).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(DELIVERY_ATTEMPTS * VERIFY_TIMEOUT_MS)
+    expect(deps.releaseHeadless).not.toHaveBeenCalled()
+    emit('\r\n')
+    expect(await p).toMatchObject({ outcome: 'delivered' })
+    expect(deps.releaseHeadless).toHaveBeenCalledWith('n1')
+  })
+
+  it('sends the final Enter through the tmux server and releases only after its answer', async () => {
+    const { deps, writes } = harness({ paneKeys: { ok: true }, enterEcho: false })
+    let answer: (r: PaneKeysResult) => void = () => undefined
+    ;(deps.sendPaneKeys as ReturnType<typeof vi.fn>).mockImplementation(
+      () => new Promise<PaneKeysResult>((r) => (answer = r))
+    )
+    const p = launchHeadless(deps, req())
+    await vi.advanceTimersByTimeAsync(SETTLE_CAP_MS)
+    // The client typed only the line; the Enter is the server's.
+    expect(writes).toEqual([CMD])
+    expect(deps.sendPaneKeys).toHaveBeenCalledWith('n1', '\r')
+    expect(deps.releaseHeadless).not.toHaveBeenCalled()
+    answer({ ok: true })
+    expect(await p).toEqual({ outcome: 'delivered', fresh: true })
+    expect(deps.releaseHeadless).toHaveBeenCalledWith('n1')
+  })
+
+  it('an Enter the server did not take is a failed launch, not a delivered one', async () => {
+    for (const paneKeys of [
+      { ok: false, reason: 'failed' },
+      { ok: false, reason: 'not-connected' }
+    ] as PaneKeysResult[]) {
+      const { deps, writes } = harness({ paneKeys })
+      const p = launchHeadless(deps, req())
+      await vi.advanceTimersByTimeAsync(SETTLE_CAP_MS)
+      expect(await p).toEqual({ outcome: 'failed', reason: 'cancelled', fresh: true })
+      expect(writes).toEqual([CMD])
+      expect(deps.releaseHeadless).toHaveBeenCalledWith('n1')
+    }
+  })
+
+  it('a rejected server call counts as not taken', async () => {
+    const { deps } = harness({ paneKeys: { ok: true } })
+    ;(deps.sendPaneKeys as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('tmux gone'))
+    const p = launchHeadless(deps, req())
+    await vi.advanceTimersByTimeAsync(SETTLE_CAP_MS)
+    expect(await p).toEqual({ outcome: 'failed', reason: 'cancelled', fresh: true })
+  })
+
+  it('a backend the server path does not cover (Zellij, session host) falls back to the client and waits', async () => {
+    const { deps, writes, emit } = harness({
+      paneKeys: { ok: false, reason: 'unsupported-backend' },
+      enterEcho: false
+    })
+    let settled = false
+    const p = launchHeadless(deps, req()).then((r) => {
+      settled = true
+      return r
+    })
+    await vi.advanceTimersByTimeAsync(SETTLE_CAP_MS)
+    expect(writes).toEqual([CMD, '\r'])
+    expect(settled).toBe(false)
+    emit('\r\n')
+    expect(await p).toEqual({ outcome: 'delivered', fresh: true })
+  })
+
+  it('output while the server call is pending is from before the client fallback Enter', async () => {
+    const { deps, writes, emit } = harness({
+      paneKeys: { ok: false, reason: 'unsupported-backend' },
+      enterEcho: false
+    })
+    let answer: (r: PaneKeysResult) => void = () => undefined
+    ;(deps.sendPaneKeys as ReturnType<typeof vi.fn>).mockImplementation(
+      () => new Promise<PaneKeysResult>((r) => (answer = r))
+    )
+    const p = launchHeadless(deps, req())
+    await vi.advanceTimersByTimeAsync(SETTLE_CAP_MS)
+    expect(writes).toEqual([CMD])
+    // The line verified and its Enter is held for the server, which has not answered yet. A repaint
+    // now (a theme redrawing the line) says nothing about an Enter nobody has written.
+    emit('\x1b[2K% ')
+    answer({ ok: false, reason: 'unsupported-backend' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(writes).toEqual([CMD, '\r'])
+    expect(deps.releaseHeadless).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(ENTER_FORWARD_MAX_MS)
+    expect(await p).toEqual({ outcome: 'failed', reason: 'cancelled', fresh: true })
+    expect(deps.releaseHeadless).toHaveBeenCalledWith('n1')
+  })
+
+  it('a caller that keeps its client does not use the server path', async () => {
+    const { deps, writes } = harness({ paneKeys: { ok: true } })
+    const p = launchHeadless(deps, req({ release: false, requirePersistent: false }))
+    await vi.advanceTimersByTimeAsync(SETTLE_CAP_MS)
+    expect(await p).toEqual({ outcome: 'delivered', fresh: true })
+    expect(writes).toEqual([CMD, '\r'])
+    expect(deps.sendPaneKeys).not.toHaveBeenCalled()
+  })
+
+  it('a caller that keeps its client (Server Edition) does not wait', async () => {
+    const { deps } = harness({ enterEcho: false })
+    const p = launchHeadless(deps, req({ release: false, requirePersistent: false }))
+    await vi.advanceTimersByTimeAsync(SETTLE_CAP_MS)
+    expect(await p).toEqual({ outcome: 'delivered', fresh: true })
   })
 })
