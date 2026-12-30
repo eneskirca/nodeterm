@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'fs'
 import path from 'path'
 import { describe, expect, it } from 'vitest'
 import { testTmpDir } from './test-tmp'
-import { checkClaudeTrust, claudeTrustKey, gitRootOf, grantClaudeTrust, trustedIn } from './claude-trust'
+import { checkClaudeTrust, claudeTrustKey, gitRootOf, grantClaudeTrust, mainRepoOfWorktree, trustedIn } from './claude-trust'
 
 describe('claudeTrustKey (Claude: absolute, backslash -> / on Windows, nothing else)', () => {
   it('turns either slash into / on Windows and keeps the drive letter as given', () => {
@@ -82,5 +82,67 @@ describe('check and grant against a real config file', () => {
   it('CLAUDE_CODE_SANDBOXED means trusted', () => {
     const { repo, env } = setup()
     expect(checkClaudeTrust(repo, undefined, { ...env, CLAUDE_CODE_SANDBOXED: '1' }).state).toBe('trusted')
+  })
+})
+
+// MEASURED on Claude Code 2.1.358 with real `git worktree add` trees: a worktree of a repository
+// Claude trusts starts without the question (a sibling worktree and one inside the repository
+// alike), and a worktree of an untrusted repository asks about the MAIN repository.
+describe('a linked worktree of a repository Claude trusts (2.1.358)', () => {
+  /** Git's own layout, written by hand: `main/.git/worktrees/<name>/commondir` and the worktree's `.git` file. */
+  const setup = () => {
+    const root = testTmpDir('nt-trust-wt-')
+    const main = path.join(root, 'main')
+    const admin = path.join(main, '.git', 'worktrees', 'wt1')
+    mkdirSync(admin, { recursive: true })
+    writeFileSync(path.join(admin, 'commondir'), '../..\n')
+    const wt = path.join(root, 'wt1')
+    mkdirSync(path.join(wt, 'src'), { recursive: true })
+    writeFileSync(path.join(wt, '.git'), `gitdir: ${admin}\n`)
+    const config = path.join(root, 'cfg')
+    mkdirSync(config)
+    const file = path.join(config, '.claude.json')
+    return { root, main, wt, file, env: { CLAUDE_CONFIG_DIR: config } as NodeJS.ProcessEnv }
+  }
+  const trust = (file: string, ...folders: string[]) =>
+    writeFileSync(file, JSON.stringify({ projects: Object.fromEntries(folders.map((f) => [claudeTrustKey(f), { hasTrustDialogAccepted: true }])) }))
+
+  it('finds the main repository through the .git file and commondir', () => {
+    const { main, wt } = setup()
+    expect(mainRepoOfWorktree(wt)).toBe(main)
+    expect(mainRepoOfWorktree(main)).toBeNull() // an ordinary repository: `.git` is a directory
+  })
+
+  it('is trusted when the main repository is, from the worktree root and from below it', () => {
+    const { main, wt, file, env } = setup()
+    trust(file, main)
+    expect(checkClaudeTrust(wt, undefined, env).state).toBe('trusted')
+    expect(checkClaudeTrust(path.join(wt, 'src'), undefined, env).state).toBe('trusted')
+  })
+
+  it('is untrusted when only a folder ABOVE the main repository is trusted', () => {
+    const { root, wt, file, env } = setup()
+    trust(file, root)
+    expect(checkClaudeTrust(wt, undefined, env)).toMatchObject({ state: 'untrusted', folder: claudeTrustKey(wt) })
+  })
+
+  it('a submodule (a .git file whose git dir has no commondir) is not taken for a worktree', () => {
+    const { root, main, file, env } = setup()
+    const sub = path.join(main, 'vendor', 'lib')
+    mkdirSync(path.join(main, '.git', 'modules', 'lib'), { recursive: true })
+    mkdirSync(sub, { recursive: true })
+    writeFileSync(path.join(sub, '.git'), 'gitdir: ../../.git/modules/lib\n')
+    trust(file, main)
+    expect(mainRepoOfWorktree(sub)).toBeNull()
+    expect(checkClaudeTrust(sub, undefined, env).state).toBe('untrusted')
+    expect(root).toBeTruthy()
+  })
+
+  it('an oversized or pointerless .git file is not followed', () => {
+    const { wt } = setup()
+    writeFileSync(path.join(wt, '.git'), 'gitdir: ' + 'x'.repeat(5000))
+    expect(mainRepoOfWorktree(wt)).toBeNull()
+    writeFileSync(path.join(wt, '.git'), 'not a pointer\n')
+    expect(mainRepoOfWorktree(wt)).toBeNull()
   })
 })

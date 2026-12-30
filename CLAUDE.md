@@ -6814,6 +6814,11 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
     approval of a change to Claude's config, given at the moment of the write. SSH projects and
     relay tabs are not checked (their Claude reads another machine's config); an unreadable config
     asks nothing. `spawn-team` and `verify` are not gated (follow-up).
+    **The rule moves with Claude's releases.** Measured again on 2.1.358: a linked worktree of a
+    repository Claude trusts no longer asks (its question now names the MAIN repository), so
+    `checkClaudeTrust` answers `trusted` when either rule says so (`mainRepoOfWorktree`). Keep the
+    error on that side: a wrong `trusted` costs nothing (Claude asks, the watch reports it), a wrong
+    `untrusted` holds every open in a new worktree on a dialog no waiver covers.
   - **After it.** The dialog watch reads the pane of an agent session this process started that has
     sent no hook 30 s later, only for a CLI with a measured screen reader (`readsScreenDialogs`,
     claude), for at most 30 minutes after the start. A recognized dialog is published through the

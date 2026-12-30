@@ -17,12 +17,23 @@
 //   - Answering the question writes the key of the git root (else the folder itself).
 //   - `CLAUDE_CODE_SANDBOXED` set means trusted.
 //
+// AND IT MOVES. Measured again on 2.1.358, one month later: a linked git worktree is no longer its
+// own root for this question. A worktree of a repository Claude trusts starts without asking, and
+// in a worktree of one it does not trust the question names the MAIN repository ("Trust this
+// repository? <main> / Opened from <worktree>"). An entry for the worktree's own path still counts
+// (so a grant written here still ends the question), and the rest held: a repository under a
+// trusted plain folder still asks, a plain subfolder of a trusted folder does not.
+// So this check answers `trusted` when EITHER rule says so. The error it can then make on an older
+// Claude is the cheap one (no canvas question, the node stops at Claude's own, and the dialog watch
+// reports it); the other direction asked the user about every new worktree of a repository Claude
+// already trusted, in a dialog no waiver covers, and held the open until somebody answered.
+//
 // Reading never throws: an unreadable or malformed file is `unknown`, which the caller treats as
 // "do not ask, do not refuse" (the dialog watch still catches a node that stops at the question).
 // Writing goes through the shared settings transaction (lock, symlink kept, mode kept, a file
 // changed while we staged is not overwritten).
 
-import { existsSync, readFileSync } from 'fs'
+import { existsSync, readFileSync, statSync } from 'fs'
 import { homedir } from 'os'
 import path from 'path'
 import { claudeConfigDirFor } from './claude-config-dir'
@@ -53,6 +64,38 @@ export function gitRootOf(dir: string, exists: (p: string) => boolean = existsSy
     if (up === cur) return null
     cur = up
   }
+}
+
+/** A git pointer file is one short line; anything larger is not one, and is not read. */
+const GIT_POINTER_MAX_BYTES = 4096
+
+function readGitPointer(file: string): string | null {
+  try {
+    const st = statSync(file)
+    if (!st.isFile() || st.size > GIT_POINTER_MAX_BYTES) return null
+    return readFileSync(file, 'utf8')
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The MAIN repository of a linked git worktree rooted at `gitRoot`, or null when it is not one (an
+ * ordinary repository, a submodule, a bare repository, anything unreadable).
+ *
+ * Git's own layout: the worktree's `.git` is a FILE holding `gitdir: <main>/.git/worktrees/<name>`,
+ * and that folder's `commondir` file names the main repository's git dir (`../..`). A submodule's
+ * `.git` is a file too, but its git dir has no `commondir`, so it is not taken for a worktree.
+ */
+export function mainRepoOfWorktree(gitRoot: string): string | null {
+  const pointer = readGitPointer(path.join(gitRoot, '.git'))
+  const m = pointer === null ? null : /^gitdir:[ \t]*(.+?)[ \t]*$/m.exec(pointer)
+  if (!m) return null
+  const gitDir = path.resolve(gitRoot, m[1])
+  const common = readGitPointer(path.join(gitDir, 'commondir'))
+  if (common === null || common.trim() === '') return null
+  const commonDir = path.resolve(gitDir, common.trim())
+  return path.basename(commonDir) === '.git' ? path.dirname(commonDir) : null
 }
 
 /** Claude's global config file for an account (absent = the system login). */
@@ -106,7 +149,12 @@ export function checkClaudeTrust(cwd: string, accountId?: string, env: NodeJS.Pr
     return { state: 'unknown', folder, configFile }
   }
   const projects = parsed && typeof parsed === 'object' ? (parsed as { projects?: unknown }).projects : undefined
-  return { state: trustedIn(projects, cwd, root) ? 'trusted' : 'untrusted', folder, configFile }
+  if (trustedIn(projects, cwd, root)) return { state: 'trusted', folder, configFile }
+  // A linked worktree of a repository Claude trusts (2.1.358, see the header): the main
+  // repository's own entry counts, and only that entry, not a folder above it.
+  const main = root === null ? null : mainRepoOfWorktree(root)
+  const viaMain = main !== null && trustedIn(projects, main, main)
+  return { state: viaMain ? 'trusted' : 'untrusted', folder, configFile }
 }
 
 /** The exact change a grant makes, for the user's dialog: one key under `projects`. */
