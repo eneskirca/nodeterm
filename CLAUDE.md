@@ -10499,7 +10499,10 @@ styles.css (infinite, or an iteration count ≥ 2) to be stopped by a
 `@scope (:root[data-nt-reduce-motion='on'])` rule that names it (the attribute is
 `settings.reduceMotion` On / System / Off resolved against the OS), or to be listed in its `EXEMPT` map
 with a reason (progress spinners, dead CSS, and four setup-tour scenes that are a stated known
-gap), and checks xyflow's edge rule separately because it lives in the vendor sheet.
+gap), and checks xyflow's edge rule separately because it lives in the vendor sheet. The notch
+panel is a separate window that cannot read the settings store: main sends `settings.reduceMotion`
+in every `hudRows` push, the panel resolves System against the OS itself and sets the same
+attribute, and `hud/hud.reduced-motion.test.ts` holds `hud.css` to the same rule (no exemptions).
 
 **React Flow's `dashdraw` is gated in `styles.css`, not by xyflow.** Every `animated` edge (working
 subagent and loop edges, the driven-browser rope) and an animated connection line run xyflow's own

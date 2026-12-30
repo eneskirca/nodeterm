@@ -173,8 +173,17 @@ Row shape sent to the HUD:
 Reuse `src/renderer/lib/mascot.ts` (`CLAUDE_MASCOT` data-URI + `CODEX_MASCOT` geometry +
 `pet-codex.webp`) and the walk-cycle CSS from AgentMascot/styles.css — plain DOM, no React
 coupling needed (React optional; keep the HUD lean). Animation is CSS-driven, not a JS clock: the
-claude walk cycle is `0.8s steps(1)` (2 frames) and the brand-mark breathe `1.6s ease-in-out`, both
-disabled under `prefers-reduced-motion`.
+claude walk cycle is `0.8s steps(1)` (2 frames) and the brand-mark breathe `1.6s ease-in-out`.
+
+**Reduce Motion.** The panel is its own window with no settings store, so Settings → Appearance →
+Reduce Motion reaches it as `reduceMotion` in the push it already receives. The panel resolves
+System against the OS itself (and follows a live OS change), and writes the result to
+`data-nt-reduce-motion` on its document element, the same attribute the app window uses. With it
+on, nothing in the strip loops: the mascots rest on their first frame, the brand mark, the dots and
+the done blob stay lit, and the hover grow is instant. Colour and shape carry the state, never the
+motion. `hud.css` keys every such rule on `@scope (:root[data-nt-reduce-motion='on'])`, never on a
+raw `prefers-reduced-motion` query; `hud.reduced-motion.test.ts` fails on a repeating animation
+that is not stopped there.
 
 The HUD is **one black rounded-bottom capsule (`.hud-capsule`) that EXTENDS the physical notch** —
 fused, seamless: its TOP edge is at `y=0` sharing the notch's black (top corners SQUARE), only the
