@@ -174,7 +174,10 @@ describe('nothing raises the window without a user action', () => {
     )
     expect(handler.length).toBeGreaterThan(0)
     expect(handler).toContain('app.focus({ steal: true })')
-    expect(handler).toContain('w.webContents.id !== event.sender.id')
+    // An app window (the main one or a pop-out), never a guest: the raise is for the window the
+    // file was dropped into, resolved from the sender.
+    expect(handler).toContain('if (!isAppWindowSender(event.sender.id)) return')
+    expect(handler).toContain('const w = BrowserWindow.fromWebContents(event.sender)')
     // The guard must come BEFORE the raise, or it guards nothing.
     expect(handler.indexOf('event.sender.id')).toBeLessThan(handler.indexOf('w.show()'))
   })

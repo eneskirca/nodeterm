@@ -2216,17 +2216,18 @@ app.whenReady().then(async () => {
 
   // Bring the window forward after a file is dropped into a terminal. On macOS a drag-drop from
   // another app does NOT activate the destination app, so without this the drag-source keeps OS
-  // keyboard focus and the user types into the wrong application. `getMainWindow()` (not the
-  // focused window — there may be none) restores + shows + focuses.
+  // keyboard focus and the user types into the wrong application. The window the file was dropped
+  // INTO (the sender's: the main window or a pop-out; not the focused window — there may be none)
+  // restores + shows + focuses.
   ipcMain.on(IPC.appFocusWindow, (event) => {
-    const w = getMainWindow()
-    if (!w) return
     // The SAME sender guard as `uiShortcutRecording` / `uiTerminalFocus` above, and for the same
     // reason: a <webview> guest — a browser node showing an arbitrary page — is a webContents in
     // this process, and this is the one renderer-reachable `app.focus({steal:true})` in the app.
     // Without the guard a page could activate nodeterm over whatever the user was doing (the
     // no-unconsented-raise rule of issue #737). Its two neighbours were guarded; this was not.
-    if (w.webContents.id !== event.sender.id) return
+    if (!isAppWindowSender(event.sender.id)) return
+    const w = BrowserWindow.fromWebContents(event.sender)
+    if (!w || w.isDestroyed()) return
     if (w.isMinimized()) w.restore()
     w.show()
     // On macOS `win.focus()` alone won't pull us in front of the still-active drag-source app —
@@ -2374,9 +2375,12 @@ app.whenReady().then(async () => {
     // Which pin is that phone's is unknowable here, so every phone pin goes (peer-revoke.ts).
     revokePhoneRelayTrust: revokeAllPhones
   })
-  ipcMain.handle(IPC.pairingStart, () =>
+  ipcMain.handle(IPC.pairingStart, (event) =>
     pairingService.start((result) => {
-      const w = getMainWindow()
+      // The window whose Settings started the pairing (a pop-out can open Settings too); resolved
+      // when the result arrives, so a window closed meanwhile falls back to the main one.
+      const asker = BrowserWindow.fromWebContents(event.sender)
+      const w = asker && !asker.isDestroyed() && isAppWindow(asker) ? asker : getMainWindow()
       if (w && !w.isDestroyed()) w.webContents.send(IPC.pairingDone, result)
     })
   )
@@ -2610,8 +2614,8 @@ app.whenReady().then(async () => {
   // into a pane. Everything else (the mention↔target check, scope, ownership, switch, flow, the
   // envelope, the queue) is `deliverBoardCommentFromUi`, over the SAME deps the agent verbs use.
   ipcMain.handle(IPC.agentBoardCommentDeliver, async (event, raw: unknown) => {
-    if (getMainWindow()?.webContents.id !== event.sender.id)
-      return { ok: false, error: 'board comments are delivered only from the main window.' }
+    if (!isAppWindowSender(event.sender.id))
+      return { ok: false, error: 'board comments are delivered only from an app window.' }
     return deliverBoardCommentFromUi(raw, messagingDeps)
   })
 
@@ -3919,7 +3923,7 @@ app.whenReady().then(async () => {
       sendToAppWindows(IPC.appMemoryPressure, severity)
       if (severity === 'critical') void sessionReaper.sweep()
     },
-    onKernelPressure: (severity) => sendToMain(IPC.appMemoryPressure, severity)
+    onKernelPressure: (severity) => sendToAppWindows(IPC.appMemoryPressure, severity)
   }).start()
   // Pty-device pressure (core/pty-pressure.ts): the OTHER way this machine runs out, and the one
   // that actually happened. The memory monitor above could not see it — during the 2026-08-11
@@ -4647,10 +4651,10 @@ app.whenReady().then(async () => {
   // Push the current driven-lease set to the renderer (chip / rope / kill row). `stopped` ids drop
   // from the chip immediately, skipping the anti-flicker linger — that is how an explicit Stop hides
   // at once while a merely-idle lease fades.
+  // Every app window: the set names NODES, and a popped-out project's browser node draws its chip
+  // (and its Stop row) in its own window.
   const pushBrowserLeases = (stopped: string[] = []): void => {
-    const w = getMainWindow()
-    if (!w || w.isDestroyed()) return
-    w.webContents.send(IPC.browserLeaseChanged, {
+    sendToAppWindows(IPC.browserLeaseChanged, {
       active: browserLedger.activeLeasesForPush(Date.now()),
       stopped
     })
@@ -5272,9 +5276,10 @@ app.whenReady().then(async () => {
     //    flag, no-ops when not hibernated or not mounted).
     remoteViewer: (() => {
       const counts = new Map<string, number>()
-      const toRenderer = (channel: string, payload: unknown): void => {
-        if (!win.isDestroyed()) win.webContents.send(channel, payload)
-      }
+      // Every app window: Eco's sweep and the wake both act where the node is MOUNTED, and a
+      // popped-out project's nodes are mounted in its own window (a window that does not mount the
+      // node no-ops, the nudge contract above).
+      const toRenderer = (channel: string, payload: unknown): void => sendToAppWindows(channel, payload)
       const broadcast = (): void => toRenderer(IPC.agentRemoteViewers, [...counts.keys()])
       return {
         attached(nodeId: string) {
@@ -5299,15 +5304,18 @@ app.whenReady().then(async () => {
     // push) — deliberately NOT canvas:mutate's raw title write, which the session-name poll would
     // overwrite on the next tick.
     nodeActions: (() => {
-      const deliver = (channel: string, payload: unknown): boolean => {
-        if (win.isDestroyed()) return false
-        win.webContents.send(channel, payload)
+      // The window that SHOWS the node (its pop-out, else the main window): the main window only
+      // mirrors a popped-out project and refuses to rename its nodes.
+      const deliver = (nodeId: string, channel: string, payload: unknown): boolean => {
+        const target = windowForNode(nodeId)
+        if (!target || target.isDestroyed()) return false
+        target.webContents.send(channel, payload)
         return true
       }
       return {
-        wake: (nodeId: string) => deliver(IPC.agentWake, nodeId),
-        refresh: (nodeId: string) => deliver(IPC.agentRefreshNode, nodeId),
-        rename: (nodeId: string, title: string) => deliver(IPC.agentRenameNode, { nodeId, title })
+        wake: (nodeId: string) => deliver(nodeId, IPC.agentWake, nodeId),
+        refresh: (nodeId: string) => deliver(nodeId, IPC.agentRefreshNode, nodeId),
+        rename: (nodeId: string, title: string) => deliver(nodeId, IPC.agentRenameNode, { nodeId, title })
       }
     })(),
     // The phone's Chat screen (`chat.page` / `chat.status` / `chat.send` / `agent.answer`,
