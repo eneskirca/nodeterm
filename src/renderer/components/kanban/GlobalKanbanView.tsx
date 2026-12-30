@@ -561,7 +561,7 @@ export const GlobalKanbanView = memo(function GlobalKanbanView({ live = null, on
   const boardStyle = useBoardWallpaperStyle()
   const allProjects = useProjects(s => s.projects)
   const openProjects = useMemo(() => allProjects.filter(p => !p.closed), [allProjects])
-  const [autoSort, setAutoSort] = useState(true)
+  const autoSort = useViewMode((s) => s.kanbanLaneSort === 'priority')
   const kanbanLayout = useViewMode((s) => s.kanbanLayout)
   const baseEntries = useMemo(() => {
     return openProjects.map((p, originalIdx) => {
@@ -731,7 +731,7 @@ export const GlobalKanbanView = memo(function GlobalKanbanView({ live = null, on
         <button
           type="button"
           className={`kanban-status-chip${autoSort ? ' kanban-status-chip--active' : ''}`}
-          onClick={() => setAutoSort((v) => !v)}
+          onClick={() => useViewMode.getState().toggleKanbanLaneSort()}
           title="Sort projects by priority: Needs you / unread first, then running agents, then idle, then empty"
         >
           {autoSort ? 'Sort: Priority' : 'Sort: Tab order'}

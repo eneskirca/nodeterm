@@ -81,7 +81,7 @@ beforeEach(() => {
     settings: { save: async () => {} }
   }
   Element.prototype.scrollIntoView = () => {}
-  useViewMode.setState({ requestedCardNodeId: null } as never)
+  useViewMode.setState({ requestedCardNodeId: null, kanbanLaneSort: 'priority' } as never)
   useAgentStatus.setState({ byId: {} })
   useProjects.setState({ projects: [project('a'), project('b'), project('c'), project('empty', 0)], activeProjectId: 'a' } as never)
   const host = document.createElement('div')
@@ -128,6 +128,17 @@ describe('all-projects board: lane order', () => {
     setStatus({ 'c-0': { state: 'waiting', unread: false } })
     const button = [...document.querySelectorAll('button')].find((b) => b.textContent === 'Sort: Priority')!
     act(() => button.click())
+    expect(lanes()).toEqual(['1. a', '2. b', '3. c', '4. empty'])
+  })
+
+  it('keeps the chosen order when the board is left and opened again', () => {
+    setStatus({ 'c-0': { state: 'waiting', unread: false } })
+    act(() => [...document.querySelectorAll('button')].find((b) => b.textContent === 'Sort: Priority')!.click())
+    // Leaving the all-projects board unmounts it; coming back mounts a new one.
+    act(() => root.unmount())
+    root = createRoot(document.body.appendChild(document.createElement('div')))
+    act(() => root.render(<GlobalKanbanView />))
+    expect([...document.querySelectorAll('button')].some((b) => b.textContent === 'Sort: Tab order')).toBe(true)
     expect(lanes()).toEqual(['1. a', '2. b', '3. c', '4. empty'])
   })
 })
