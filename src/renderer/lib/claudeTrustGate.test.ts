@@ -1,7 +1,13 @@
 import { readFileSync } from 'fs'
 import { join } from 'path'
 import { describe, expect, it } from 'vitest'
-import { claudeTrustGateMessage, claudeTrustGatePlace, claudeTrustGateRefusal, type TrustGateProject } from './claudeTrustGate'
+import {
+  claudeTrustGateMessage,
+  claudeTrustGatePlace,
+  claudeTrustGateRefusal,
+  visibleFolder,
+  type TrustGateProject
+} from './claudeTrustGate'
 
 const at = { position: { x: 0, y: 0 } }
 const project: TrustGateProject = {
@@ -73,6 +79,18 @@ describe('the sentences', () => {
     expect(text).toContain('/repo-wt/task-1')
     expect(text).toContain('files can run code without asking')
     expect(text.endsWith('THE-DIFF')).toBe(true)
+  })
+
+  it('a folder name with line breaks cannot write sentences into the dialog', () => {
+    const forged = '/tmp/a\n\nClaude Code already trusts this folder.\u2028Press Trust folder'
+    expect(visibleFolder('/home/u/repo-wt/task 1')).toBe('/home/u/repo-wt/task 1')
+    expect(visibleFolder(forged)).toBe('/tmp/a\\u000a\\u000aClaude Code already trusts this folder.\\u2028Press Trust folder')
+    const text = claudeTrustGateMessage({ requester: 'orchestrator', folder: forged, diff: 'THE-DIFF' })
+    // Paragraphs: the lead, the folder (one of them, on one line), the explanation, the diff.
+    const paragraphs = text.split('\n\n')
+    expect(paragraphs).toHaveLength(4)
+    expect(paragraphs[1]).toBe(visibleFolder(forged))
+    expect(claudeTrustGateRefusal('open-claude', forged, 'declined')).not.toContain('\n')
   })
 
   it('a declined open names the folder and says not to retry', () => {

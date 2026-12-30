@@ -69,13 +69,26 @@ export function claudeTrustGatePlace(input: {
 }
 
 /**
+ * The folder as the dialog and the refusals print it: on ONE line, control characters shown as
+ * escapes. `--cwd` is the calling agent's text and a folder name may hold a line break, which
+ * inside the dialog would read as the dialog's own sentences ("…already trusted", a second,
+ * harmless-looking path). The entry that is written is shown separately, JSON-quoted, by core.
+ */
+export function visibleFolder(folder: string): string {
+  return folder.replace(
+    /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`
+  )
+}
+
+/**
  * The canvas dialog's text. It says what a yes MEANS, in Claude Code's own terms ("Files here can
  * run code without asking", its 2.1.358 question): the dialog stands in for Claude's question, and
  * a yes here is the same grant. Without that sentence it read as a formality in the way of the open.
  */
 export function claudeTrustGateMessage(input: { requester: string; folder: string; diff: string }): string {
   return (
-    `Agent "${input.requester}" wants to open a Claude Code node in:\n\n${input.folder}\n\n` +
+    `Agent "${input.requester}" wants to open a Claude Code node in:\n\n${visibleFolder(input.folder)}\n\n` +
     'Claude Code does not trust this folder yet, so the node would stop at its trust question ' +
     'before doing anything. In a trusted folder, files can run code without asking (the ' +
     "folder's own Claude settings, hooks and MCP servers apply), so say yes only if you trust " +
@@ -90,6 +103,7 @@ export function claudeTrustGateRefusal(
   folder: string,
   why: 'declined' | 'expired' | 'not-recorded'
 ): string {
+  folder = visibleFolder(folder)
   if (why === 'expired') {
     return `${verb}: expired before the user answered whether Claude Code may trust ${folder}. Nothing was opened.`
   }

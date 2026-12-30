@@ -13424,7 +13424,8 @@ export function Canvas() {
       // Claude Code's folder-trust question (core/claude-trust.ts). Claude asks it before anything
       // else in a folder it does not trust and runs no hooks until it is answered, so a node an agent
       // opened there stood at the question with nobody told. Claude stops its search for a trusted
-      // parent at the git root, so a worktree under a trusted folder still asks. Asked HERE, once, for
+      // parent at the git root (a linked worktree of a repository it trusts is covered by that
+      // repository, measured on 2.1.358; core/claude-trust.ts holds the rule). Asked HERE, once, for
       // every open path, before any of them reads the store: when Claude would ask, the USER is asked
       // instead, in a canvas dialog that shows the exact entry; a yes writes it (the same entry
       // Claude writes when answered in its pane), a no refuses the open. A second open in the same
