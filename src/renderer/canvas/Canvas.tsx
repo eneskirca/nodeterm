@@ -18651,10 +18651,12 @@ export function Canvas() {
     (nodeId: string): Promise<boolean> => {
       const { projects, activeProjectId: active } = useProjects.getState()
       // A popped-out project's node is focused in ITS window (same forward as focusNodeById).
+      // THIS window did not travel, so it answers false: a caller that acts on the answer (a
+      // subagent card pinned after the jump) must not act on a canvas nobody went to here.
       const owner = projects.find((p) => p.nodes.some((n) => n.id === nodeId))
       if (owner && useWindows.getState().detached.has(owner.id)) {
         void api.windows.focusNode(owner.id, nodeId)
-        return
+        return Promise.resolve(false)
       }
       const travel = nodeTravel(projects, active, nodeId)
       if (travel.kind === 'blocked') return Promise.resolve(false)

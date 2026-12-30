@@ -95,3 +95,16 @@ describe('a control verb never answers "done" for a project another window owns'
     expect(body.indexOf('const resolvedCwd')).toBeGreaterThan(guard)
   })
 })
+
+describe('travelling to a node that lives in another window', () => {
+  it('forwards the focus and resolves false, never undefined', () => {
+    // `travelToNode` resolves whether THIS window travelled, and one caller chains `.then` on it.
+    // A bare `return` here type-checked before the function returned a promise and merged without
+    // a conflict after: opening a subagent card whose parent is in a pop-out threw.
+    const body = between('const travelToNode = useCallback(', 'const travel = nodeTravel(')
+    const forward = body.indexOf('void api.windows.focusNode(owner.id, nodeId)')
+    expect(forward).toBeGreaterThan(-1)
+    expect(body.slice(forward, forward + 110)).toContain('return Promise.resolve(false)')
+    expect(body).not.toMatch(/\n\s+return\n/)
+  })
+})
