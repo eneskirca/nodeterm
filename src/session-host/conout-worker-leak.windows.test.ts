@@ -10,7 +10,9 @@
  * This file spawns real terminals through HostSession (the host's own spawn options), ends them
  * the three ways the host ends them, runs the same onExit step host.ts runs, and counts the
  * Workers that are still alive. It runs for the inbox ConPTY always, and for node-pty's bundled
- * ConPTY when it is installed (not in CI, which skips the staging step).
+ * ConPTY wherever that sits beside the native module node-pty loads: a developer install (the
+ * staging step) and windows-latest CI, where node-pty's shipped prebuild carries it. CI therefore
+ * runs both modes, on that prebuild, which does not carry this repo's native patch.
  *
  * The control case pins the node-pty behaviour that makes the fix necessary: without the release,
  * the Worker of a terminal that exited by itself is still alive afterwards. If a node-pty upgrade
@@ -54,7 +56,7 @@ afterEach(async () => {
 
 function spawn(args: string[], conptyDll: boolean): Tracked {
   const options = {
-    shell: process.env.ComSpec ?? 'C:\Windows\System32\cmd.exe',
+    shell: process.env.ComSpec ?? 'C:\\Windows\\System32\\cmd.exe',
     args,
     cwd: process.cwd(),
     env: { ...process.env } as Record<string, string>,
