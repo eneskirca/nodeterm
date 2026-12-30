@@ -312,7 +312,7 @@ function agentRowState(
 const launchLabels = {
   idle: 'IDLE',
   'needs-you': 'NEEDS YOU',
-  'at-dialog': 'NEEDS YOU (its CLI is waiting at its own dialog before its first turn, such as the folder-trust question; read its pane, then answer it with `write --key` or ask the user)',
+  'at-dialog': 'NEEDS YOU (its CLI is waiting at its own dialog before its first turn, such as the folder-trust question; read its pane and tell the user: the answer is theirs, and a `write --key` is shown to them before it is pressed)',
   queued: 'QUEUED',
   failed: 'LAUNCH FAILED',
   stalled: 'QUEUED (terminal not ready)',

@@ -41,3 +41,14 @@ describe('writeWaiverApplies: a standing waiver never covers a key write', () =>
     expect(writeWaiverApplies({ node: 'n', key: '' })).toBe(false)
   })
 })
+
+describe('keyWriteConfirmMessage: the user is told what keys do, not only which', () => {
+  it('names the requester, the node and the keys, and sends the user to the node', async () => {
+    const { keyWriteConfirmMessage } = await import('./control-keys')
+    const text = keyWriteConfirmMessage('orchestrator', 'node-1', 'Down, Enter')
+    expect(text.startsWith('Agent "orchestrator" wants to press these keys in node-1:\n\nDown, Enter\n\n')).toBe(true)
+    expect(text).toContain("answer whatever that node's screen is asking")
+    expect(text).toContain('Look at the node before you allow it')
+  })
+})
+

@@ -5,7 +5,13 @@ import { useDevPortScanner } from './useDevPortScanner'
 import { withCodexNoDaemon } from '@shared/agents/codex-daemon'
 import { codexApprovalCaps } from '../state/codexCli'
 import { TEXT_NOT_SUBMITTED, WRITE_KEYS_NOT_DELIVERED, WRITE_TEXT_NOT_DELIVERED } from '@shared/text-delivery'
-import { describeControlKeys, parseControlKeys, writeKeyRefusal, writeWaiverApplies } from '@shared/control-keys'
+import {
+  describeControlKeys,
+  keyWriteConfirmMessage,
+  parseControlKeys,
+  writeKeyRefusal,
+  writeWaiverApplies
+} from '@shared/control-keys'
 import { claudeTrustGateMessage, claudeTrustGatePlace, claudeTrustGateRefusal } from '../lib/claudeTrustGate'
 import { VisibleMiniMap } from './VisibleMiniMap'
 import { FocusMinimap } from './FocusMinimap'
@@ -16602,7 +16608,7 @@ export function Canvas() {
             setConfirm({
               message:
                 keyList !== null
-                  ? `Agent "${srcTitle}" wants to press these keys in ${args.node}:\n\n${keyList}`
+                  ? keyWriteConfirmMessage(srcTitle, args.node, keyList)
                   : `Agent "${srcTitle}" wants to send to ${args.node}:\n\n${args.text ?? ''}`,
               confirmLabel: keyList !== null ? 'Press' : 'Send',
               requestedBy: srcTitle,

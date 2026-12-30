@@ -99,3 +99,17 @@ export function writeWaiverApplies(args: Record<string, string | undefined>): bo
   return args.key === undefined
 }
 
+/**
+ * What the user reads before keys are pressed. The key names alone ("Down, Enter") do not say
+ * what a yes does: keys answer whatever the node's screen is asking at that moment, which the
+ * dialog cannot know and must not quote (pane text is not ours to show as fact). So it says that,
+ * and sends the user to the node.
+ */
+export function keyWriteConfirmMessage(requester: string, node: string, keyList: string): string {
+  return (
+    `Agent "${requester}" wants to press these keys in ${node}:\n\n${keyList}\n\n` +
+    "Keys answer whatever that node's screen is asking right now (a folder-trust question, an " +
+    'approval, a menu). Look at the node before you allow it.'
+  )
+}
+
