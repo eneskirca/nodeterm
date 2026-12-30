@@ -22,6 +22,19 @@
  * `SessionHostPty` client, a test fake) answers 'absent' and nothing happens. No version pin: on a
  * node-pty that already terminated the worker, a second `terminate()` resolves at once. Never
  * throws; a refused or failed terminate answers 'failed' so the caller can log it.
+ *
+ * This READS node-pty's private members at run time, so a node-pty that renames them would make
+ * every call answer 'absent' and the leak would return without a sound. Two guards make that loud:
+ * windows-conout-worker.test.ts pins the member names against the installed node-pty on every
+ * platform, and src/session-host/conout-worker-leak.windows.test.ts counts live Workers after real
+ * terminals end (Windows CI).
+ *
+ * NOT covered: a spawn that fails after node-pty has already created the worker (the native
+ * `connect` throwing "Cannot create process"). The constructor throws, so there is no pty to hand
+ * to this function, and that worker stays. Only a fix inside node-pty can reach it.
+ *
+ * Upstream: microsoft/node-pty#1025 (open). REMOVE this file and its two call sites once the
+ * installed node-pty stops the worker itself: the control case in the Windows test turns red then.
  */
 export type ConoutWorkerRelease = 'released' | 'absent' | 'failed'
 

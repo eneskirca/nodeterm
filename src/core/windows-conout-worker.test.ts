@@ -116,3 +116,39 @@ describe('wiring: every pty exit releases the worker', () => {
     expect(release).toBeLessThan(firstReturn)
   })
 })
+
+describe('the installed node-pty still has the private shape the release reads', () => {
+  // The decisions above run against a fake, and the real-ConPTY test runs on Windows only. On
+  // every other platform a node-pty upgrade that renames one of these members would pass every
+  // test while the release answers 'absent' and the leak returns. node-pty ships its Windows
+  // JavaScript in every install, so the names are pinned against it here.
+  const LIB = path.resolve(__dirname, '../../node_modules/node-pty/lib')
+  const lib = (file: string): string => fs.readFileSync(path.join(LIB, file), 'utf8')
+  const HOWTO =
+    'node-pty changed the private members src/core/windows-conout-worker.ts reads. Re-derive ' +
+    'them there (and in this pin), then run src/session-host/conout-worker-leak.windows.test.ts ' +
+    'on Windows: its control case says whether node-pty now stops the Worker itself.'
+
+  it('the terminal keeps its agent, and the agent its output connection', () => {
+    expect(lib('windowsTerminal.js'), HOWTO).toMatch(/\b_agent = new (\w+\.)?WindowsPtyAgent\(/)
+    expect(lib('windowsPtyAgent.js'), HOWTO).toMatch(
+      /\b_conoutSocketWorker = new (\w+\.)?ConoutConnection\(/
+    )
+  })
+
+  it('the output connection is a ConoutConnection with a Worker, a drain timer and a disposed flag', () => {
+    const src = lib('windowsConoutConnection.js')
+    expect(src, HOWTO).toMatch(/\b(function|class) ConoutConnection\b/)
+    expect(src, HOWTO).toMatch(/\b_worker = new (\w+\.)?Worker\(/)
+    expect(src, HOWTO).toMatch(/\b_drainTimeout = setTimeout\(/)
+    expect(src, HOWTO).toMatch(/\b_isDisposed = true\b/)
+  })
+
+  it('exit is announced only from the output socket closing, which is what makes onExit a safe place to stop the Worker', () => {
+    const src = lib('windowsTerminal.js')
+    const close = src.indexOf("_socket.on('close'")
+    expect(close, HOWTO).toBeGreaterThan(-1)
+    expect(src.slice(close, close + 200), HOWTO).toContain("emit('exit'")
+    expect(src.match(/emit\('exit'/g), HOWTO).toHaveLength(1)
+  })
+})
