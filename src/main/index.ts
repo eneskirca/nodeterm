@@ -2608,9 +2608,9 @@ app.whenReady().then(async () => {
     return reply
   })
   // A board comment that @mentions a session (the comment composer's send). Raw ipcMain on purpose —
-  // invisible to relay peers (platform-electron.ts, invariant 4c) — and guarded to the live main
-  // window, because a <webview> guest is a webContents in this process too and this handler types
-  // into a pane. Everything else (the mention↔target check, scope, ownership, switch, flow, the
+  // invisible to relay peers (platform-electron.ts, invariant 4c) — and guarded to a live app
+  // window (the main one, or the pop-out whose board the comment was written on), because a
+  // <webview> guest is a webContents in this process too and this handler types into a pane. Everything else (the mention↔target check, scope, ownership, switch, flow, the
   // envelope, the queue) is `deliverBoardCommentFromUi`, over the SAME deps the agent verbs use.
   ipcMain.handle(IPC.agentBoardCommentDeliver, async (event, raw: unknown) => {
     if (!isAppWindowSender(event.sender.id))

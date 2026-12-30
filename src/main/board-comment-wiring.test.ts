@@ -5,8 +5,10 @@
  *  1. It is a RAW `ipcMain.handle` in the desktop shell — the platform table is what a relay peer
  *     dispatches into (platform-electron.ts, invariant 4c), so a raw registration is invisible to
  *     a phone, another desktop or a hosted-team guest. The channel is ALSO host-only (belt).
- *  2. The handler refuses every webContents but the live main window — a <webview> guest (a
- *     browser node showing an arbitrary page) is a webContents in this process.
+ *  2. The handler refuses every webContents but a live APP WINDOW: the main window, or a pop-out
+ *     project window (docs/popout-windows.md), whose board is the only place that project's
+ *     comments are written. A <webview> guest (a browser node showing an arbitrary page) is a
+ *     webContents in this process with an id of its own, and is neither.
  *  3. Neither the Server Edition nor core's shared registrar serves it, and the browser/relay
  *     bridges answer a named refusal (`renderer/bridge/stubs.board-comment.test.ts`), so a stray
  *     call can never look like it delivered.
@@ -37,9 +39,15 @@ describe('board-comment delivery wiring', () => {
   const start = main.indexOf('ipcMain.handle(IPC.agentBoardCommentDeliver')
   const block = main.slice(start, main.indexOf('\n  })', start))
 
-  it('is a raw ipcMain handler behind the main-window sender guard, calling the core service', () => {
+  it('is a raw ipcMain handler behind the app-window sender guard, calling the core service', () => {
     expect(start).toBeGreaterThan(0)
-    expect(block).toMatch(/getMainWindow\(\)\?\.webContents\.id !== \w+\.sender\.id/)
+    expect(block).toMatch(/if \(!isAppWindowSender\(\w+\.sender\.id\)\)\s+return \{ ok: false,/)
+    // The guard is an exact id match against the two kinds of app window and nothing looser: a
+    // guest's id is neither the main window's nor a registered pop-out's.
+    expect(main).toContain(
+      'const isAppWindowSender = (senderId: number): boolean =>\n' +
+        '    getMainWindow()?.webContents.id === senderId || popoutProjectOf(senderId) !== null'
+    )
     // The guard comes BEFORE the delivery call.
     expect(block.indexOf('sender.id')).toBeLessThan(block.indexOf('deliverBoardCommentFromUi('))
     expect(block).toContain('deliverBoardCommentFromUi(raw, messagingDeps)')
