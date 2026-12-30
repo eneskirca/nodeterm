@@ -376,8 +376,18 @@ describe('PRs labelled no-release-notes', () => {
       'utf8'
     )
     const publish = workflow.slice(workflow.indexOf('\n  publish:'))
-    const block = publish.slice(0, publish.indexOf('\n    steps:'))
-    expect(block).toContain('issues: read')
-    expect(block).toContain('pull-requests: read')
+    const header = publish.slice(0, publish.indexOf('\n    steps:'))
+    expect(header).not.toBe('')
+    // COMMENTS STRIPPED FIRST. The first version of this test read the whole header, and the
+    // comment above `permissions:` names `pull-requests: read` several times — so deleting the
+    // actual setting left this green. A test that can be satisfied by prose about the rule is not
+    // a test of the rule.
+    const settings = header
+      .split('\n')
+      .map((line) => line.replace(/#.*$/, '').trim())
+      .filter(Boolean)
+    expect(settings).toContain('issues: read')
+    expect(settings).toContain('pull-requests: read')
+    expect(settings).toContain('contents: write')
   })
 })
