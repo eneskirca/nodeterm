@@ -13,7 +13,7 @@ Files:
 | Layer | File |
 |---|---|
 | Which projects a save may WRITE (pure) | `src/core/workspace-scope.ts` |
-| The store: scoped saves, the pop-out boot slice | `src/core/workspace-store.ts` (`save(ws, scope)`, `loadFor` → `currentProject` → `buildEntry`) |
+| The store: scoped saves, the pop-out boot slice | `src/core/workspace-store.ts` (`saveFromRenderer` → `saveNow(…, kept, scope)`, `loadFor` → `currentProject` → `buildEntry`) |
 | The renderer store's ownership guard | `src/renderer/state/projects.ts` (`OWNERSHIP_GUARDED` / `OWNERSHIP_EXEMPT`) |
 | The registry: which window shows which project (Electron-free) | `src/main/popout-windows.ts` |
 | The window itself, flush-before-close, the IPC | `src/main/index.ts` (`createPopoutWindow`, beside `createWindow`) |
@@ -136,8 +136,10 @@ window alone left a pop-out's last debounce of edits behind.
 
 Main used to send everything to *the* window. Now:
 
-- **Per-node pushes go to every app window** (`sendToAppWindows`: agent status, unread clears,
-  codex identity, memory / pty pressure, external changes). A node lives in whichever window shows
+- **Per-node pushes go to every app window** (`sendToAppWindows`: unread clears, codex identity,
+  memory / pty pressure on both legs, external changes, SSH connection status, the driven-browser
+  lease set, the phone's viewer set and wake; agent status rides `broadcast`, which adds the relay
+  peers). A node lives in whichever window shows
   its project and the sender does not know which. `platform().broadcast` does the same, so
   presence, canvas mutations and the like reach a pop-out without any per-channel work.
 - **Round trips go to the window showing the node** (`windowForNode`: a canvas-control request, a
@@ -175,8 +177,8 @@ Main used to send everything to *the* window. Now:
   Cursor subagent tracker's events (`sendToAppWindows`). These arrived on main after the pop-out
   work and first went to the main window only, so an armed node in a popped-out project never saw
   the report it was waiting for.
-- **The unread badge is a sum.** Each window reports the unread count of the nodes it would ALERT
-  for (`unreadCountHere`, the `alertsHere` rule) and main sums the live windows' shares (a share is
+- **The unread badge is a sum.** Each window reports the unread nodes of the projects it OWNS
+  (`unreadCountHere`, counted over the nodes the projects hold) and main sums the live windows' shares (a share is
   dropped where its page ends). Before, the two windows' counts overwrote each other. "Unfocused"
   for the Windows taskbar flash means no app window has focus, and focusing a pop-out ends the
   main window's flash.
@@ -330,3 +332,22 @@ Verified on macOS (see the PR for the run). Owed elsewhere:
    the main window's sidebar project menu shows only Show window / Bring back; sidebar ×, Omni
    delete and "Close project → end sessions" are refused with the strip, and `tmux ls` still lists
    the pop-out's session.
+11. **An SSH project in a pop-out through a reconnect**: pop out a project that runs on an SSH
+    host, drop the connection (Wi-Fi off for ten seconds) and bring it back. The pop-out shows the
+    reconnecting banner and returns to connected by itself. Status used to reach the main window
+    only.
+12. **The phone and a popped-out node**: with a phone attached, rename a node of the popped-out
+    project from the phone and open a hibernated session there. The rename lands in the pop-out
+    and the session resumes.
+13. **A driven browser node in a pop-out**: let an agent drive a browser node of the popped-out
+    project. The node shows its "driven" chip and the Stop row, and Stop works.
+14. **A board comment from a pop-out**: mention a session in a comment on the popped-out project's
+    board. The session receives it (it used to be refused outside the main window).
+15. **A file dropped into a pop-out's terminal** from another app raises the pop-out, not the main
+    window.
+16. **Known gaps to confirm as gaps, not surprises**: GitHub settings opened in a pop-out are
+    refused (the sender guard accepts the main window only), and an SSH passphrase prompt for a
+    popped-out project appears in the main window.
+17. **A pop-out that does not close cleanly**: force-quit the app with a pop-out open, relaunch,
+    and check the project in the main window has the last edit made in the pop-out (minus one
+    autosave debounce at most).

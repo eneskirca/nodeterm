@@ -10133,7 +10133,7 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
   workspace from its own copy, so without that rule the two windows take turns writing each
   other's projects from stale copies — `sameProjectContent` skips only an UNCHANGED candidate, and
   a ten-minute-old copy is by definition changed. Enforced where the writes land:
-  `WorkspaceStore.save(ws, scope)` takes a `SaveScope` (`core/workspace-scope.ts`: `main` with the
+  a renderer's save (`saveFromRenderer` → `saveNow`) carries a `SaveScope` (`core/workspace-scope.ts`: `main` with the
   detached list, or `popout` with one id) that the Electron shell derives from the SENDING window
   (`saveScopeFor`, `main/popout-windows.ts` — any non-pop-out sender, a relay peer included, is
   `main`), and `scopeIndex` keeps the store's previous entry verbatim for everything outside it: main
@@ -10177,9 +10177,21 @@ the Settings section and ShortcutsPanel start disagreeing about what a chord mea
   (`windows.popout` rejects; the tab menu hides the row; `isBrowserRuntime()` disarms the drag).
   (7) **Everything main added for "the window" needs a two-window decision**: the per-node facts
   the launch loop and chips read (station outcomes / hand-overs / notices) go to every app window,
-  the unread badge is the SUM of each window's share (`unreadCountHere` — inside a pop-out, whose
-  store holds one project, an unknown node is the main window's), and a notch HUD click raises
-  `windowForNode`. A new `sendToMain` of a per-node fact is a pop-out bug.
+  the unread badge is the SUM of each window's share (`unreadCountHere`: the unread nodes of the
+  projects the window OWNS — the main window's mirror of a popped-out project does not count, and
+  an entry whose node is in no project counts nowhere), and a notch HUD click raises
+  `windowForNode`. A new `sendToMain` of a per-node fact is a pop-out bug, and
+  `main/main-window-only.guard.test.ts` makes it a failing test: it counts every `sendToMain(` /
+  `getMainWindow()` in `src/main` with the reason a pop-out does not need it.
+  (8) **The window scope STACKS with the per-renderer ledger** (`knownBySender`, issue #1468): the
+  ledger decides what a save may DROP (only projects its sender held), the scope what it may
+  WRITE. Both are read at receipt in `saveFromRenderer`. Neither replaces the other: the main
+  window HOLDS a popped-out project (it loaded it at boot), so only the scope keeps its stale
+  mirror off the disk. A pop-out is recorded as holding its one project.
+  (9) **A pop-out's projects store holds ONE project.** Anything that reads the store as the whole
+  workspace must not run there: the boot sweep of orphaned status entries is skipped in a pop-out
+  (`canvas/popout-boot.source.test.ts`), because every other project's node would read as an
+  orphan in storage both windows share.
   Known v1 gaps, all in the doc: shared `localStorage` across windows (last-writer-wins on the
   per-viewer stores), geometry not remembered,
   and the WebGL budget is

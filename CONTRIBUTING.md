@@ -425,15 +425,16 @@ anything else. Board-level fields survive every transform — `pullLinks` is one
 
 - **A renderer may only WRITE the projects its window shows.** Since pop-out project windows
   (`docs/popout-windows.md`) there can be two renderers on one workspace, and each still saves the
-  WHOLE workspace from its own copy. The store therefore takes a scope with every save
-  (`WorkspaceStore.save(ws, scope)`, derived in main from the sending window) and keeps its previous
+  WHOLE workspace from its own copy. The store therefore reads a scope for every renderer save
+  (`saveFromRenderer`, derived in main from the sending window) and keeps its previous
   entry for anything outside it. Two things follow for you: never add a second path that writes a
   project file or the index outside `saveNow` (it would bypass the scope), and never make a
   pop-out do something with another project — a pop-out cannot switch (`useProjects.setActive`
   refuses), joins no presence, and any new "act on project X" IPC you add should resolve the
   window that shows X (`windowShowingProject` / `windowForNode` in main) rather than
   `getMainWindow()`. Per-node pushes go to every app window (`sendToAppWindows`), never to
-  `sendToMain` alone, and anything a renderer REPORTS to main (the unread badge count, the keyboard
+  `sendToMain` alone (`main/main-window-only.guard.test.ts` fails on a new one until you give the
+  reason a pop-out does not need it), and anything a renderer REPORTS to main (the unread badge count, the keyboard
   stand-down bits) is kept per sending window — two windows writing one global value overwrite each
   other. In the renderer, write another project through the `useProjects` mutators,
   not `useProjects.setState`: the mutators refuse a project another window owns (a test fails on
