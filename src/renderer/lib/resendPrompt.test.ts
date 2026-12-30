@@ -33,7 +33,7 @@ describe('resendPrompt', () => {
     expect(await resendPrompt('n1', prompt(), known)).toEqual({ ok: true })
     expect(known.sendPrompt).toHaveBeenCalledWith('n1', 'proceed', 'codex')
     const unknown = deps({ status: { state: 'done' } })
-    expect((await resendPrompt('n1', prompt(), unknown)).ok).toBe(false)
+    expect(await resendPrompt('n1', prompt(), unknown)).toMatchObject({ ok: false, reason: expect.stringContaining('which agent') })
     expect(unknown.paneRefusal).not.toHaveBeenCalled()
     expect(unknown.sendPrompt).not.toHaveBeenCalled()
   })
