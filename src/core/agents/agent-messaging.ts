@@ -166,8 +166,9 @@ export interface AgentMessagingDeps {
    */
   messagingEnabled(projectId: string): boolean
   /**
-   * The project that PROVABLY spawned the target node's pane this run, or `undefined` when
-   * unproven (runtime ledger, `core/agents/pane-ownership.ts`). The delivery gate trusts THIS,
+   * The project that PROVABLY spawned the target node's pane — this run, or in an earlier run
+   * whose signed record an attach restored — or `undefined` when unproven
+   * (`core/agents/pane-ownership.ts`). The delivery gate trusts THIS,
    * not the persisted store's node-set, to decide whose grant applies — the store is
    * attacker-writable (`project.json` lists any node id) and cannot tell a real owner from a
    * project that merely listed a live pane it never spawned (PR #237 fix round 2). Undefined ⇒
@@ -520,24 +521,36 @@ const NOT_PERMITTED_TEXT: Record<NotPermittedReason, string> = {
     'that node id exists in more than one project, so the target pane cannot be attributed to a ' +
     'single project\'s messaging grant. De-duplicate the id (re-add the cloned folder to mint ' +
     'fresh ids) before messaging it.',
-  // The remedy sentence here USED TO SAY "Re-open the target node so its owner is recorded, then
-  // try again", and that was false in the commonest case it fires in. Ownership is recorded only
-  // on a GENUINE FRESH SPAWN (`shouldRecordOwnership`, `fresh === true`); after an app restart the
-  // tmux server has survived, so re-opening the node ATTACHES to the session that is already
-  // running and records NOTHING. A caller that followed the advice got the identical refusal, and
-  // the one thing that does fix it — respawning the session — was the one thing the text did not
-  // say. It also told a LANGUAGE MODEL to do something only a human can do.
+  // THE REMEDY IN THIS SENTENCE HAS BEEN WRONG TWICE, so it is pinned against the mechanism
+  // (`unproven-owner-text.test.ts`), not against itself.
   //
-  // `pane-ownership.ts` explains why attaching deliberately does not record (there is no
-  // cross-restart signal a hostile pane's own shell could not also write), so this is a permanent
-  // property to describe honestly, not a gap to promise around. No retry advice is spelled out
+  // First it said "Re-open the target node so its owner is recorded, then try again". Ownership
+  // is recorded only on a GENUINE FRESH SPAWN (`shouldRecordOwnership`, `fresh === true`), and
+  // after an app restart the session has survived, so re-opening ATTACHES and records nothing.
+  // Then it said the user must end the session, and that "an app restart leaves it unproven".
+  // Since the restart record (`pane-ownership.ts`, issue #1152) that is no longer the whole truth
+  // either: an attach still never records, but it RESTORES the owner of a session this
+  // installation started. So a pane is unproven now for one of three reasons, and they have two
+  // different cures: (1) the app has not attached to it since it started — its project has not
+  // been shown — and showing it is enough; (2) there is no usable record for the session that is
+  // running (it predates the record, another installation or project started it, the name was
+  // reused, or its backend keeps none); (3) the record names a different project than the one
+  // listing the node. For (2) and (3) only a new session helps, and the action that makes one is
+  // "Restart agent and shell" (`transport.recycle`, then the respawn). A plain "Restart agent"
+  // relaunches the agent in the SAME session and proves nothing.
+  //
+  // Both cures are a person's, and the caller is a LANGUAGE MODEL. No retry advice is spelled out
   // here: `renderMessageOutcome` appends it from `RETRYABLE`, where `notPermitted` is false.
   'unproven-target-owner':
-    'the target pane\'s owning project cannot be proven at runtime (it was not freshly spawned in ' +
-    'this session, or its ownership is disputed), so a per-project messaging grant cannot be ' +
-    'applied to it. Attaching to the running session cannot prove this — only a fresh spawn ' +
-    'records the owner — so the USER has to end that session and start it again (an app restart ' +
-    'leaves it unproven; a machine restart clears it). Ask them, or reach that agent another way.'
+    'the target pane\'s owning project cannot be proven, so a per-project messaging grant cannot ' +
+    'be applied to it. A pane is proven when this app starts its session, and again when the app ' +
+    'attaches to that same session after an app restart; attaching to a session the app did not ' +
+    'start proves nothing, and a pane whose ownership is disputed stays unproven. Two things can ' +
+    'fix it, both for the USER to do: showing the target\'s project once, so the app attaches to ' +
+    'the session and restores the proof it recorded; or, when that is not enough, "Restart agent ' +
+    'and shell" on the target node, which ends the session and starts a new one (a plain ' +
+    '"Restart agent" keeps the old session and changes nothing). Ask them, or reach that agent ' +
+    'another way.'
 }
 
 /**
@@ -750,9 +763,10 @@ export async function runDelivery(
     // above resolved `projectId` from the persisted node-set, which is attacker-writable — a
     // hostile `project.json` can LIST a live pane's node id it never spawned, and when the real
     // owner is absent from the store that hostile project is the sole claimant. The ledger records
-    // who actually SPAWNED the pane this run; the grant is evaluated against THAT owner, and the
-    // store's `projectId` is only a cross-check. Unprovable — no ledger entry (restart / never
-    // spawned here), or the ledger owner disagrees with the sole store claimant — fails closed.
+    // who actually SPAWNED the pane (this run, or restored from this installation's signed record
+    // when the app reattached after a restart); the grant is evaluated against THAT owner, and the
+    // store's `projectId` is only a cross-check. Unprovable — no ledger entry (never spawned here,
+    // or no usable record), or the ledger owner disagrees with the sole store claimant — fails closed.
     const owner = projectId ? deps.paneOwnerProject(req.targetNodeId) : undefined
     if (!projectId || !owner || owner !== projectId) {
       // A target that has not been SPAWNED yet (its launch is held until its project is shown, or

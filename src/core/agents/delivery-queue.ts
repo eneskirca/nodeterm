@@ -67,8 +67,9 @@ import { isSafeNodeId } from '../../shared/safe-id'
  *    the same way (nothing proves it is the same conversation); a target whose session is not known
  *    YET waits (the flush trigger is a hook event, which names it). In-run entries are unchanged.
  *  - **The whole gate chain still runs at flush**, as it always did (scope, pane ownership, grant,
- *    flow). Note what that means after a restart where tmux survived: pane ownership is recorded
- *    only on a fresh spawn (pane-ownership.ts), so the surviving pane is UNPROVEN and the flush is
+ *    flow). Note what that means after a restart where the session survived: the pane is proven
+ *    again only once the app has ATTACHED to it and found the record its spawn left
+ *    (pane-ownership.ts). A flush before that attach, or for a session with no usable record, is
  *    refused `notPermitted` — the sender is told, which is still strictly better than the silent
  *    loss it replaces. After a machine reboot the cold-restored pane IS a fresh spawn, so a message
  *    for a session that resumed under its old id is delivered.

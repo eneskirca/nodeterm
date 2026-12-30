@@ -165,9 +165,10 @@ export interface PtyCreateOptions {
   persistKey?: string
   /**
    * The machine-local id (`IndexEntryV3.id`) of the project this node belongs to, as the renderer
-   * knows it at the create call. Recorded in the runtime pane-ownership ledger on a GENUINE FRESH
-   * spawn (`agents/pane-ownership.ts`) so agent messaging can prove which project actually spawned
-   * a pane rather than trusting the git-shared, forgeable `project.json`. Optional: absent ⇒ the
+   * knows it at the create call. Recorded in the pane-ownership ledger on a GENUINE FRESH spawn
+   * (`agents/pane-ownership.ts`) so agent messaging can prove which project actually spawned a
+   * pane rather than trusting the git-shared, forgeable `project.json`; on a warm attach it is
+   * only a CLAIM, checked against the signed record that spawn left. Optional: absent ⇒ the
    * pane is left unproven and messaging to it fails closed (never derived from the file id).
    */
   ownerProjectId?: string
@@ -2697,9 +2698,10 @@ export const DEFAULT_SETTINGS: Settings = {
   // Opt-in: hibernation exits a live CLI, so nobody gets it without asking. The 30-minute floor
   // is deliberately long — shorter windows exit sessions the user is between turns on.
   agentHibernationEnabled: false,
-  // OFF until the cross-restart pane-ownership proof lands: messaging refuses every pane that
-  // survived an app restart (core/agents/pane-ownership.ts), so "on by default" would be false
-  // after every restart and every update. Flipping this is a separate, deliberate change.
+  // OFF. It waited for a cross-restart pane-ownership proof, because messaging refused every
+  // pane that survived an app restart. That proof exists now (core/agents/pane-ownership.ts,
+  // issue #1152): complete for local tmux, weaker for SSH projects and the session host (no
+  // generation yet), absent for Zellij. Flipping this stays a separate, deliberate change.
   agentMessagingDefault: false,
   agentHibernationIdleMinutes: 30,
   agentHibernationPersistAcrossRestart: false,
