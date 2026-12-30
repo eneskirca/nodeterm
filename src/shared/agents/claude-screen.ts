@@ -48,10 +48,14 @@ const isRule = (line: string): boolean => /^─{20,}/.test(line.trim())
  *  label or notice can be painted over part of it (measured: "● high · /effort", a tmux notice),
  *  so it only has to START or END with the border characters. */
 const isBorder = (line: string): boolean => /^\s*[─▔]{3,}/.test(line) || /[─▔]$/.test(line)
-/** A key-hint footer. Capitalized on purpose: the working spinner says "esc to interrupt". */
+/** A key-hint footer. Either case of the first letter: Claude Code 2.1.358 draws its hints in lower
+ *  case (measured: the trust question ends `enter to confirm · esc to cancel`), where 2.1.283 to
+ *  2.1.332 capitalized them. With only the capitalized form matched, every dialog of the newer CLI
+ *  read as `no-prompt`. The working spinner's "esc to interrupt" still matches neither pattern: the
+ *  words after `to` are what tell a footer from it. */
 const isFooter = (line: string): boolean => {
   const t = line.trim()
-  return /^Enter to confirm\b/.test(t) || /(?:^|\s·\s)Esc to (?:cancel|exit|go back)$/.test(t)
+  return /^[Ee]nter to confirm\b/.test(t) || /(?:^|\s·\s)[Ee]sc to (?:cancel|exit|go back)$/.test(t)
 }
 
 /** Non-blank lines allowed under the box's bottom rule — the status lines (a custom statusline can
