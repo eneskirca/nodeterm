@@ -76,6 +76,17 @@ describe('a control verb never answers "done" for a project another window owns'
     expect(body.indexOf('runQueuedNodeRef.current(')).toBeGreaterThan(guard)
   })
 
+  it('`settings --set` on a project capability asks before it raises the confirm', () => {
+    const body = between("if (verb === 'settings') {", 'applySettingsChange(stPlan.change)')
+    const guard = body.indexOf(
+      "if (stPlan.change.scope === 'project' && !ownsProjectHere(stPlan.change.projectId)) {"
+    )
+    expect(guard).toBeGreaterThan(-1)
+    expect(body.slice(guard, guard + 260)).toContain("otherWindowTargetRefusal('settings',")
+    // Before the dialog: a user must not be asked to confirm a change that cannot land.
+    expect(body.indexOf('setConfirm({')).toBeGreaterThan(guard)
+  })
+
   it('`open-project` is refused inside a pop-out before it reads anything', () => {
     const body = between("if (verb === 'open-project') {", 'registerProject(')
     const guard = body.indexOf('if (isPopoutWindow()) {')

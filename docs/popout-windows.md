@@ -237,7 +237,8 @@ Main used to send everything to *the* window. Now:
 - **Not a `--project` target from another window.** A control request is answered by the window
   that shows its SOURCE node. `open-agent` / `open-claude` / `open-terminal` / `run --node` with
   `--project <a popped-out project>` from an agent in the main window are refused with a sentence
-  that says so (`otherWindowTargetRefusal`). They used to answer "queued" with the ids of sessions
+  that says so (`otherWindowTargetRefusal`), and so is `settings --set` of a project capability
+  there, before its confirm dialog. They used to answer "queued" with the ids of sessions
   that did not exist, because the store refuses the write silently. An agent inside a pop-out
   sees one project, so its own `--project` to anything else is refused as an unknown project.
   Forwarding such a request to the window that owns the target is a follow-up; `send` and the

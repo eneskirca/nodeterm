@@ -14074,6 +14074,16 @@ export function Canvas() {
           reply({ ok: true, message: stPlan.message })
           return
         }
+        // A project shown in its own window is changed THERE (docs/popout-windows.md). The store
+        // would refuse this write silently, after the user had confirmed it, and the caller would
+        // be told the capability was granted.
+        if (stPlan.change.scope === 'project' && !ownsProjectHere(stPlan.change.projectId)) {
+          reply({
+            ok: false,
+            error: otherWindowTargetRefusal('settings', stProject?.name ?? stPlan.change.projectId)
+          })
+          return
+        }
         // One confirm dialog at a time — the write/close rule, read off the shared set.
         if (isDestructiveVerb(verb) && confirmBusy()) {
           reply({ ok: false, error: 'a confirmation is already pending — try again' })
