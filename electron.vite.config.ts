@@ -27,7 +27,11 @@ export default defineConfig({
           // Force CJS output (.js) — electron-vite v5 defaults to ESM (.mjs), but
           // asar-packaged Electron apps need CJS for the main process entry point.
           format: 'cjs',
-          entryFileNames: '[name].js'
+          entryFileNames: '[name].js',
+          // One file, as the main bundle has always been. Left to itself the bundler moves the
+          // modules behind a local `await import('./x')` into `out/main/chunks/`, where a
+          // `__dirname` would name a different directory than it does in `out/main/index.js`.
+          codeSplitting: false
         }
       }
     }
