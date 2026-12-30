@@ -1499,11 +1499,10 @@ function createPopoutWindow(projectId: string): BrowserWindow {
   win.once('ready-to-show', () => win.show())
   let flushed = false
   win.on('close', (e) => {
-    // On quit every window closes and no renderer is asked to flush — neither this one nor the
-    // main window (the quit path flushes only the ssh mirrors and detaches the ptys), so a quit
-    // loses at most one autosave debounce of edits here, exactly as it does in the main window.
-    // Any other close asks the renderer to save first: a close that skipped it would lose that
-    // same debounce in a window the user deliberately closed.
+    // On quit this handshake is skipped: `before-quit` (and the updater's restart) has already
+    // asked EVERY app window to flush (`flushAppRenderers`, capped), this one included.
+    // Any other close asks the renderer to save first: a close that skipped it would lose one
+    // autosave debounce of edits in a window the user deliberately closed.
     if (quitting || flushed) return
     e.preventDefault()
     flushed = true

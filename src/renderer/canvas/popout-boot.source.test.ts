@@ -1,0 +1,56 @@
+import { describe, it, expect } from 'vitest'
+import { readFileSync } from 'node:fs'
+
+/**
+ * STRUCTURAL pins for what a pop-out window must NOT do with the one-project slice it boots from
+ * (docs/popout-windows.md). Its projects store holds ONE project, and three things on the boot and
+ * badge paths read that store as if it were the whole workspace. Canvas has no unit seam for them.
+ */
+const src = readFileSync(new URL('./Canvas.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
+
+/** Line comments say what a block must NOT do, so a pin has to judge the code. */
+const code = (body: string): string =>
+  body
+    .split('\n')
+    .filter((l) => !l.trim().startsWith('//') && !l.trim().startsWith('*'))
+    .join('\n')
+
+function between(start: string, end: string): string {
+  const at = src.indexOf(start)
+  expect(at, start).toBeGreaterThan(-1)
+  const stop = src.indexOf(end, at + start.length)
+  expect(stop, end).toBeGreaterThan(at)
+  return code(src.slice(at, stop))
+}
+
+describe('a pop-out window boots from one project, and knows it', () => {
+  const boot = between('const loadWorkspace = (attempts: number): void => {', 'loadWorkspace(0)')
+
+  it('never sweeps "orphaned" status entries: every other project\'s node would be one', () => {
+    // The status table is persisted in storage both windows share, and an entry carries the node's
+    // resume id. `orphanStatusIds` trusts the projects it is handed to be the whole workspace.
+    const sweep = boot.indexOf('status.removeMany(orphanStatusIds(')
+    expect(sweep).toBeGreaterThan(-1)
+    const gate = boot.lastIndexOf('if (!isPopoutWindow()) {', sweep)
+    expect(gate).toBeGreaterThan(-1)
+    // Nothing but the opening brace's line separates the gate from the sweep it guards.
+    expect(boot.slice(gate, sweep).trim()).toBe('if (!isPopoutWindow()) {')
+    expect(src.split('orphanStatusIds(').length - 1).toBe(1)
+  })
+
+  it('closes instead of saving when the slice does not carry its project', () => {
+    const guard = boot.indexOf('if (own !== null && !projects.some((p) => p.id === own)) {')
+    expect(guard).toBeGreaterThan(-1)
+    expect(boot.slice(guard, guard + 160)).toContain('api.closeWindow()\n          return')
+    // Before the boot save and before the re-armed debounce, so no save follows it.
+    expect(boot.indexOf('api.workspace.save(')).toBeGreaterThan(guard)
+    expect(boot.indexOf('if (dirtyRef.current) setResaveTick(')).toBeGreaterThan(guard)
+  })
+
+  it("reports only its own projects' unread nodes as its share of the badge", () => {
+    // Main sums the windows' shares. The main window keeps a mirror of a popped-out project, so a
+    // count over every project it holds would add that project's unread nodes a second time.
+    expect(code(src)).toContain('return unreadCountHere(s.projects, unreadSet, ownsProjectHere)')
+    expect(code(src)).not.toContain('countUnreadInProjects(s.projects, unreadSet)')
+  })
+})
