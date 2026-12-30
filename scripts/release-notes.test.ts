@@ -21,7 +21,8 @@ import {
   groupEntries,
   highlightsBlock,
   highlightsPathFor,
-  renderNotes
+  renderNotes,
+  prVisibilityProblem
   // @ts-expect-error — plain .mjs repo tooling, deliberately outside the typechecked projects.
 } from './release-notes.mjs'
 
@@ -353,5 +354,40 @@ describe('PRs labelled no-release-notes', () => {
     expect(r.stdout).toContain('[#801]')
     expect(r.stdout).not.toContain('[#796]')
     expect(r.stdout).not.toContain('[#806]')
+  })
+
+  it('prVisibilityProblem refuses an empty label list when the token cannot see PRs at all', () => {
+    // The whole point: an invisible-PR answer and "nothing is labelled" are the same empty list, so
+    // the capability is probed instead of inferred. Measured in this repo's publish job on
+    // 2026-12-30 (run 52742927244): issues+metadata only answered 0 rows, exit 0; adding
+    // pull-requests: read answered all five labelled PRs.
+    expect(prVisibilityProblem(1)).toBeNull()
+    expect(prVisibilityProblem(100)).toBeNull()
+    const problem = prVisibilityProblem(0)
+    expect(problem).toContain('pull-requests: read')
+    expect(problem).toContain(EXCLUDE_LABEL)
+  })
+
+  it('the publish job grants pull-requests: read, or every labelled PR ships in the notes', () => {
+    // Pinned at source because the failure is SILENT: drop the permission and the notes still
+    // render, still look right, and quietly announce every PR the label exists to hide.
+    const workflow = fs.readFileSync(
+      path.resolve(__dirname, '..', '.github', 'workflows', 'release.yml'),
+      'utf8'
+    )
+    const publish = workflow.slice(workflow.indexOf('\n  publish:'))
+    const header = publish.slice(0, publish.indexOf('\n    steps:'))
+    expect(header).not.toBe('')
+    // COMMENTS STRIPPED FIRST. The first version of this test read the whole header, and the
+    // comment above `permissions:` names `pull-requests: read` several times — so deleting the
+    // actual setting left this green. A test that can be satisfied by prose about the rule is not
+    // a test of the rule.
+    const settings = header
+      .split('\n')
+      .map((line) => line.replace(/#.*$/, '').trim())
+      .filter(Boolean)
+    expect(settings).toContain('issues: read')
+    expect(settings).toContain('pull-requests: read')
+    expect(settings).toContain('contents: write')
   })
 })
