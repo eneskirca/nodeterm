@@ -1,4 +1,5 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'fs'
+import { execFileSync } from 'child_process'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import path from 'path'
 import { describe, expect, it } from 'vitest'
 import { testTmpDir } from './test-tmp'
@@ -143,6 +144,15 @@ describe('a linked worktree of a repository Claude trusts (2.1.358)', () => {
     writeFileSync(path.join(wt, '.git'), 'gitdir: ' + 'x'.repeat(5000))
     expect(mainRepoOfWorktree(wt)).toBeNull()
     writeFileSync(path.join(wt, '.git'), 'not a pointer\n')
+    expect(mainRepoOfWorktree(wt)).toBeNull()
+  })
+
+  // Windows has no mkfifo. Opening a FIFO for reading blocks until a writer appears, and this
+  // check runs on the main process: a pipe planted at `.git` must be refused, not waited on.
+  it.skipIf(process.platform === 'win32')('a FIFO planted at .git is refused without hanging', () => {
+    const { wt } = setup()
+    rmSync(path.join(wt, '.git'))
+    execFileSync('mkfifo', [path.join(wt, '.git')])
     expect(mainRepoOfWorktree(wt)).toBeNull()
   })
 })

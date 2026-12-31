@@ -33,7 +33,7 @@
 // Writing goes through the shared settings transaction (lock, symlink kept, mode kept, a file
 // changed while we staged is not overwritten).
 
-import { existsSync, readFileSync, statSync } from 'fs'
+import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readFileSync } from 'fs'
 import { homedir } from 'os'
 import path from 'path'
 import { claudeConfigDirFor } from './claude-config-dir'
@@ -69,13 +69,31 @@ export function gitRootOf(dir: string, exists: (p: string) => boolean = existsSy
 /** A git pointer file is one short line; anything larger is not one, and is not read. */
 const GIT_POINTER_MAX_BYTES = 4096
 
+/**
+ * ONE descriptor serves the size check and the read: a stat on the path followed by a read on the
+ * path can be handed two different files by a swap in between. O_NONBLOCK keeps a FIFO planted at
+ * the name from hanging the open (this runs on the main process); fstat then judges what we hold.
+ * A symlink at the name is followed, as it was before.
+ */
 function readGitPointer(file: string): string | null {
+  let fd: number
   try {
-    const st = statSync(file)
-    if (!st.isFile() || st.size > GIT_POINTER_MAX_BYTES) return null
-    return readFileSync(file, 'utf8')
+    fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0))
   } catch {
     return null
+  }
+  try {
+    const st = fstatSync(fd)
+    if (!st.isFile() || st.size > GIT_POINTER_MAX_BYTES) return null
+    return readFileSync(fd, 'utf8')
+  } catch {
+    return null
+  } finally {
+    try {
+      closeSync(fd)
+    } catch {
+      /* already closed */
+    }
   }
 }
 
