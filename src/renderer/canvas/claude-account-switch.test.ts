@@ -1,6 +1,14 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import type { ClaudeAccount } from '@shared/types'
-import { claudeSwitchTargets, planClaudeAccountSwitch, startBulkSwitch } from './claude-account-switch'
+import {
+  bulkMoveAfterAsking,
+  claudeSwitchTargets,
+  planClaudeAccountSwitch,
+  planSelectionSwitch,
+  selectionSwitchTargets,
+  startBulkSwitch,
+  summarizeSelectionSwitch
+} from './claude-account-switch'
 
 const acct = (id: string, extra: Partial<ClaudeAccount> = {}): ClaudeAccount => ({
   id,
@@ -153,5 +161,152 @@ describe('startBulkSwitch', () => {
       id === 'a' ? Promise.reject(new Error('boom')) : Promise.resolve('ok')
     )
     expect(out).toEqual([undefined, 'ok'])
+  })
+})
+
+describe('selection move', () => {
+  const sel = (id: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    agentId: 'claude',
+    accountId: 'a',
+    remote: false,
+    sessionId: `sid-${id}`,
+    busy: false,
+    ...extra
+  })
+  const hosted = [...accounts, acct('rem2', { host: 'u@h' })]
+
+  it('moves the matching Claude nodes and counts every other node by reason', () => {
+    const plan = planSelectionSwitch(
+      [
+        sel('ok'),
+        sel('busy', { busy: true }),
+        sel('codex', { agentId: 'codex' }),
+        sel('there', { accountId: 'b' }),
+        sel('nosid', { sessionId: undefined }),
+        sel('ssh', { hostKey: 'u@h', accountId: 'rem' }),
+        sel('relay', { remote: true })
+      ],
+      'b',
+      hosted
+    )
+    expect(plan.move).toEqual(['ok'])
+    expect(plan.busy).toEqual(['busy'])
+    expect(plan.skipped).toEqual({
+      otherAgent: 1,
+      alreadyThere: 1,
+      noSession: 1,
+      otherMachine: 1,
+      unswitchable: 1
+    })
+  })
+
+  it('the system account is valid on every machine', () => {
+    const plan = planSelectionSwitch(
+      [sel('l'), sel('r', { hostKey: 'u@h', accountId: 'rem' })],
+      undefined,
+      hosted
+    )
+    expect(plan.move).toEqual(['l', 'r'])
+  })
+
+  it('offers the accounts of every machine the selected Claude nodes run on', () => {
+    const nodes = [sel('l'), sel('r', { hostKey: 'u@h' }), sel('x', { agentId: 'codex', hostKey: 'z@z' })]
+    expect(selectionSwitchTargets(nodes, hosted).map((x) => x.id)).toEqual(['a', 'b', 'rem', 'rem2'])
+    expect(selectionSwitchTargets([sel('l')], hosted).map((x) => x.id)).toEqual(['a', 'b'])
+    expect(selectionSwitchTargets([sel('x', { agentId: 'codex' })], hosted)).toEqual([])
+  })
+
+  it('summarizes without calling a deliberate skip an error', () => {
+    const skipped = { otherAgent: 2, alreadyThere: 0, noSession: 0, otherMachine: 1, unswitchable: 0 }
+    expect(summarizeSelectionSwitch([{ kind: 'switched' }, { kind: 'switched' }], 0, skipped, 'Work')).toEqual({
+      kind: 'info',
+      text: 'Moved 2 sessions to Work · 3 left alone (other agent or machine).'
+    })
+    expect(
+      summarizeSelectionSwitch([{ kind: 'switched' }], 1, { ...skipped, otherAgent: 0, otherMachine: 0 }, 'Work')
+    ).toMatchObject({ kind: 'error' })
+  })
+
+  it('counts selected nodes that are not sessions, so every selected node is accounted for', () => {
+    const plan = planSelectionSwitch([sel('ok')], 'b', hosted, 2)
+    expect(plan.move).toEqual(['ok'])
+    expect(plan.skipped.otherAgent).toBe(2)
+  })
+
+  it('a node that came back same-account is left alone, not lost from the count', () => {
+    const none = { otherAgent: 0, alreadyThere: 0, noSession: 0, otherMachine: 0, unswitchable: 0 }
+    expect(summarizeSelectionSwitch([{ kind: 'switched' }, { kind: 'same-account' }], 0, none, 'Work')).toEqual({
+      kind: 'info',
+      text: 'Moved 1 session to Work · 1 left alone (other agent or machine).'
+    })
+  })
+})
+
+describe('bulkMoveAfterAsking — the one-bulk-move latch around a move that asks first', () => {
+  it('a question that is never answered leaves the latch free for the next move', async () => {
+    // The confirm slot can be replaced by another dialog without this one ever being answered.
+    const latch = { current: false }
+    const run = vi.fn(async () => {})
+    void bulkMoveAfterAsking(latch, () => new Promise<boolean>(() => {}), run, () => {})
+    await Promise.resolve()
+    expect(latch.current).toBe(false)
+    // ...so the next move (this menu's, or the usage popover's) is not refused.
+    const next = vi.fn(async () => {})
+    await bulkMoveAfterAsking(latch, async () => true, next, () => {})
+    expect(next).toHaveBeenCalledTimes(1)
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('holds the latch for exactly the run, and releases it when the run throws', async () => {
+    const latch = { current: false }
+    let during: boolean | undefined
+    await bulkMoveAfterAsking(latch, async () => true, async () => { during = latch.current }, () => {})
+    expect(during).toBe(true)
+    expect(latch.current).toBe(false)
+    await expect(
+      bulkMoveAfterAsking(latch, async () => true, async () => { throw new Error('boom') }, () => {})
+    ).rejects.toThrow('boom')
+    expect(latch.current).toBe(false)
+  })
+
+  it('a move already running refuses out loud, before asking', async () => {
+    const latch = { current: true }
+    const ask = vi.fn(async () => true)
+    const run = vi.fn(async () => {})
+    const onBusy = vi.fn()
+    await bulkMoveAfterAsking(latch, ask, run, onBusy)
+    expect(ask).not.toHaveBeenCalled()
+    expect(run).not.toHaveBeenCalled()
+    expect(onBusy).toHaveBeenCalledTimes(1)
+    expect(latch.current).toBe(true) // the running move's latch is not ours to release
+  })
+
+  it('a move that started while the question was open is reported, never dropped in silence', async () => {
+    const latch = { current: false }
+    const run = vi.fn(async () => {})
+    const onBusy = vi.fn()
+    await bulkMoveAfterAsking(
+      latch,
+      async () => {
+        latch.current = true // another bulk move took the latch while the dialog was up
+        return true
+      },
+      run,
+      onBusy
+    )
+    expect(run).not.toHaveBeenCalled()
+    expect(onBusy).toHaveBeenCalledTimes(1)
+    expect(latch.current).toBe(true)
+  })
+
+  it('a declined question runs nothing and says nothing', async () => {
+    const latch = { current: false }
+    const run = vi.fn(async () => {})
+    const onBusy = vi.fn()
+    await bulkMoveAfterAsking(latch, async () => false, run, onBusy)
+    expect(run).not.toHaveBeenCalled()
+    expect(onBusy).not.toHaveBeenCalled()
+    expect(latch.current).toBe(false)
   })
 })
