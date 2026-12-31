@@ -62,6 +62,8 @@ import { BoardLogPanel } from './BoardLogPanel'
 import type { MentionCandidate } from '../../lib/boardMentions'
 import { CardMetaBar } from './CardMetaBar'
 import { CardPullRequests } from './CardPullRequests'
+import { NodePromptBar } from '../../nodes/NodePromptBar'
+import { relayStatusGates } from '../../terminal/relay-status-gates'
 import { SubagentRows } from '../SubagentRows'
 import { showCanvas } from '../../state/viewMode'
 import { ModalTerminal } from './ModalTerminal'
@@ -775,6 +777,9 @@ export function CardModal({ session, projectId, projectName, projectColor, colum
           />
         )}
         <CardPullRequests session={session} board={board} onChangeBoard={onChangeBoard} />
+        {session.kind === 'terminal' && relayStatusGates(coreSource).promptBar && (
+          <NodePromptBar nodeId={session.id} agentId={session.agentId ?? session.spawn.agentId ?? observedAgentId} />
+        )}
         <div className="kanban-modal__body">
           {/* Body is a flex row: the card's own pane (2/3) + the board-log panel (1/3, all kinds). */}
           <div className="kanban-modal__main">

@@ -5094,6 +5094,74 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
     remote (`workspaceStore.sshProjectIdForNode`), so it answers built-ins + `partial` there instead of
     reading the server's own `~/.claude`. Adopting it in nodeterm mobile is an iOS
     follow-up.
+- **Node prompt bar** (`nodes/NodePromptBar.tsx`, `state/nodePrompts.ts`, `shared/node-prompts.ts`,
+  `lib/resendPrompt.ts`) — the prompts the person typed into an agent node, under its header (and in
+  the kanban card modal), so a canvas of many sessions still says what each is for. Click a line to
+  send that prompt again; × removes it. Rules a refactor must keep:
+  - **Source is the `newTurn` + `task` hook event** the Canvas listener already gets, through the one
+    call `recordSubmittedPrompt` (tested against real normalizer output). **All five hook agents carry
+    the text**: claude/copilot/codex `UserPromptSubmit.prompt` (REQUIRED in codex's own generated
+    input schema) and gemini `BeforeAgent.prompt` (its reference.md: "the original text submitted by
+    the user") — the codex and gemini normalizers used to drop it; `normalize.prompt-text.test.ts`
+    pins all four forwarding it. `rememberPrompt` drops only what a CLI or nodeterm injected (a closed
+    list: subagent `<task-notification>`, `<system-reminder>`, `[nodeterm] …` notes,
+    `--- NODETERM MESSAGE`, and housekeeping slash commands incl. the `/rename` and `/branch` nodeterm
+    types itself). It keeps everything else, "proceed" included — the person deletes what they do not
+    want; we cannot undo a line we guessed was noise. Consecutive duplicates collapse on the TYPED
+    wording (`full`, else `text`), never on the clipped display line: two long prompts sharing their
+    first 400 chars are different requests.
+  - **Machine-local, never in `node.data`.** `project.json` is git-shared and a prompt is free text
+    that can hold a pasted token; the store is localStorage (`nodeterm.nodePrompts`), dropped with the
+    node at the same four sites as `useAgentStatus.remove`. Consequence: a session that predates the
+    feature starts empty, and a Server Edition browser has its own list.
+  - **Storage is the source of truth; the in-memory map is a cache.** Two windows on one origin (a
+    second desktop window, two Server Edition tabs) each hold a copy, so every mutation re-reads the
+    saved map and applies itself to THAT (`current()`), and the `storage` event adopts another
+    window's write. A whole-map write from a stale copy erased the other window's prompts.
+  - **Bounded twice.** `fitStoreBudget` keeps the whole key under `NODE_PROMPT_STORE_MAX_BYTES`
+    (512 KB) by dropping the OLDEST prompts across all nodes (per-node caps alone let 60 nodes fill
+    the origin's ~5 MB quota, which every other key then pays for); a quota throw retries once at half
+    the budget, then reports. And the boot sweep `prune(liveNodeIds(projects))` drops nodes in no
+    project — a node deleted on another machine never reached `drop` — through the SAME completeness
+    guard as `orphanStatusIds` (`liveNodeIds` → `null` = judge nothing on an incomplete load).
+  - **Display copy ≠ resend copy.** `text` is one clipped line; `full` is the original (≤ 2000 chars,
+    kept only when it differs). A longer prompt is `partial` and is **never resent** — a truncated
+    prompt is a different request. Do not resend `text`.
+  - **Resend asks the chat composer's own gates, never a copy of them** (`resendPrompt`): the
+    STATE (`chatSendRefusal` — `waiting` AND `blocked` both mean a dialog is up and text + Enter
+    ANSWERS it: `waiting` is Claude's question picker and Codex's permission prompt; `working` is
+    allowed only where `chatSendMode` says `queue` and `canQueue(text)`; a `held` request refuses),
+    then the KERNEL (`chatPaneRefusal`: the agent's own process must own the pane — a shell, an
+    editor or an ssh session a quit agent left behind is refused, and so is an unreadable pane), then
+    the SCREEN (`pty.sendChatPrompt`, which refuses before writing when a dialog that fired no hook
+    owns the keyboard). The first revision refused `blocked` only and asked "is it a shell?", so a
+    click answered a Codex approval. Each refusal is a `nodeterm:toast`, never silent. There is no
+    confirm: one click sends.
+  - **A pointer click never takes the keyboard** (`keepKeyboard` on all three buttons). The row
+    button kept focus after its click, and the next Enter meant for the terminal sent the prompt
+    again (measured in a real browser: one click, one Enter, two deliveries).
+  - **Local sessions only** (`relayStatusGates(source).promptBar`, both mounts, pinned in
+    `nodes/prompt-bar-gate.source.test.ts`). The store is this machine's and the resend goes to this
+    machine's core; a team tab's node ids equal this machine's whenever both opened the same
+    git-shared project, so a bar there would list local prompts under the host's node and type a
+    click into the local session of that id. The store is fed by the Canvas listener alone, never by
+    `relay-agent-status.ts`.
+  - **A list that did not change keeps its array** (`keepUnchangedLists`, behind the store's
+    `adopt`). Each bar subscribes to its own node's list, and every mutation re-reads the whole saved
+    map: without it one prompt on one node (a `/loop` tick included) re-rendered every mounted bar.
+    Canvas itself never subscribes to this store — it only calls `getState()` — and must not start
+    (the `loopSig` discipline).
+  - **Node ids are input.** `project.json` is hand-editable and the id charset admits `__proto__`,
+    `constructor`, `toString`, …: read a node's list through `promptsOf` (own entries only) and
+    refuse such an id at every write (`isPromptNodeId`). A bare `byId[id]` answered a function and
+    threw in the hook listener and in the node's render.
+  - **Compact by default.** One row — the LATEST prompt — plus a `+N` toggle; the open stack shows
+    every prompt oldest first, capped at 5 rows (`max-height: 108px`) then scrolling to the newest.
+    A stacked bar cost a tmux redraw per prompt (each row resized the terminal) and up to five rows
+    of terminal on every node; the compact bar costs one resize, on the first prompt. The open state
+    is `useNodePrompts.expanded` — transient, per node, shared by the node header and the card modal,
+    never persisted (every boot starts compact). The ids come from `newPromptId`, not
+    `crypto.randomUUID()`, which does not exist on a Server Edition served over plain HTTP.
 - **Quote to chat — "Add to chat" on a selection (2026-11).** A selection in an agent's terminal or
   ⌘M thread becomes a markdown quote for THAT agent, and nothing is ever sent: the person presses
   Enter. Pure rules in `renderer/lib/quoteToChat.ts` (`buildQuote`, `planQuote`), effects in ONE
