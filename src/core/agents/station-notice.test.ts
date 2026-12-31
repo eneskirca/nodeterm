@@ -133,6 +133,23 @@ describe('each trigger tells the opener', () => {
     ])
   })
 
+  it('at-dialog: the dialog watch says the CLI waits at its own dialog before any hook', async () => {
+    const h = harness()
+    h.monitor.reportAtDialog('st1', true)
+    await flush()
+    expect(h.delivered.map((d) => d.body)).toEqual([
+      stationNoticeBody({ id: 'st1', title: 'Worker' }, 'at-dialog')
+    ])
+  })
+
+  it('at-dialog: a station that is already reporting is past its dialog', async () => {
+    const h = harness()
+    h.monitor.onAgentEvent(ev('st1', { state: 'working' }))
+    h.monitor.reportAtDialog('st1', true)
+    await flush()
+    expect(h.delivered).toEqual([])
+  })
+
   const ask = (h: Harness, id = 'q1'): void => {
     h.questions.set('st1', id) // the mirror records the question first (recordAgentEvent)…
     h.monitor.onAgentEvent(ev('st1', { state: 'waiting', questionId: id })) // …then the monitor sees it

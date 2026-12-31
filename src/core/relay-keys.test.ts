@@ -42,6 +42,13 @@ describe('key encodings', () => {
     expect(rawKeyBytes({ name: 'Escape' })).toBe('\x1b')
     expect(rawKeyBytes({ name: 'Enter' })).toBe('\r')
     expect(rawKeyBytes({ name: 'Right' })).toBe('\x1b[C')
+    expect(rawKeyBytes({ name: 'Left' })).toBe('\x1b[D')
+    expect(rawKeyBytes({ name: 'Up' })).toBe('\x1b[A')
+    expect(rawKeyBytes({ name: 'Down' })).toBe('\x1b[B')
+    expect(rawKeyBytes({ name: 'Tab' })).toBe('\t')
+  })
+  it('the phone still cannot name the keys only canvas control may press', () => {
+    for (const key of ['up', 'down', 'left', 'tab', 'Up', 'Tab']) expect(parseRelayKeys({ key })).toBeNull()
   })
   it('re-validates at the interpolation site', () => {
     expect(() => tmuxKeyArgs({ digit: '1; rm -rf ~' })).toThrow()

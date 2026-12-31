@@ -667,3 +667,26 @@ it('names every agent row\'s state, so a station waiting on a person does not re
     'shell [terminal] '
   ])
 })
+
+// A station whose CLI stands at its own dialog (core/agents/dialog-watch.ts). The row must not
+// read as an invitation to answer it: the answer belongs to the user.
+describe('list names a station at its own dialog', () => {
+  const nodes = [{ id: 'st1', kind: 'terminal', title: 'Worker', agentId: 'claude' }]
+
+  it('says NEEDS YOU, why, and that the answer is the user\'s', () => {
+    const rows = storedNodeListing(nodes, { st1: { state: 'waiting', atDialog: true } } as never)
+    const text = controlListingText(rows)
+    expect(text).toContain('NEEDS YOU (its CLI is waiting at its own dialog before its first turn')
+    expect(text).toContain('the answer is theirs')
+    expect(text).toContain('shown to them before it is pressed')
+    expect(text).not.toContain('answer it with')
+  })
+
+  it('an ordinary waiting station stays a plain NEEDS YOU', () => {
+    const rows = storedNodeListing(nodes, { st1: { state: 'waiting' } } as never)
+    const text = controlListingText(rows)
+    expect(text).toContain('NEEDS YOU')
+    expect(text).not.toContain('its own dialog')
+  })
+})
+

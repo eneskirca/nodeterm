@@ -7,7 +7,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   controlConfirmDecision,
   waiveControlConfirmForProject,
-  activeControlConfirmWaivers
+  activeControlConfirmWaivers,
+  writeConfirmDecision
 } from './controlConfirmGate'
 import { useControlConfirm } from './controlConfirm'
 import { useProjects } from './projects'
@@ -175,3 +176,31 @@ describe('waiveControlConfirmForProject — the durable grant the dialog may mak
     })
   })
 })
+
+// `write --key` presses keys in a node's pane, which is how a CLI's own dialog is answered (the
+// folder-trust question, an approval prompt). No standing waiver may answer those for the user.
+describe('writeConfirmDecision — a key write always asks', () => {
+  const waiveEverywhere = (): void => {
+    useControlConfirm.setState({ sessionWaived: ['write'], sessionWaivedSet: new Set(['write']) })
+    useSettings.setState((s) => ({
+      settings: {
+        ...s.settings,
+        controlConfirmWaivers: { always: ['write'], projects: { active: ['write'], other: ['write'] } }
+      }
+    }))
+  }
+
+  it('a text write follows the waivers, exactly as controlConfirmDecision does', () => {
+    expect(writeConfirmDecision({ node: 'n', text: 'hi' }, 'other')).toEqual({ skip: false, via: null })
+    waiveEverywhere()
+    expect(writeConfirmDecision({ node: 'n', text: 'hi' }, 'other').skip).toBe(true)
+  })
+
+  it('a key write asks under every waiver: session, project and machine-wide', () => {
+    waiveEverywhere()
+    expect(controlConfirmDecision('write', 'other').skip).toBe(true) // the waivers ARE on
+    expect(writeConfirmDecision({ node: 'n', key: 'Down,Enter' }, 'other')).toEqual({ skip: false, via: null })
+    expect(writeConfirmDecision({ node: 'n', key: '' }, 'active')).toEqual({ skip: false, via: null })
+  })
+})
+

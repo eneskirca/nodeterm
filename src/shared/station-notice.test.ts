@@ -67,8 +67,13 @@ describe('the trigger table — closed, and an unknown never triggers', () => {
     expect(stationFailure({ dropped: false, state: 'done' }, { now: T0 })).toBeNull()
   })
 
-  it('the table is exactly three reasons', () => {
-    expect(STATION_TRIGGERS.map((r) => r.reason)).toEqual(['dropped', 'turn-errored', 'question-unanswered'])
+  it('the table is exactly four reasons', () => {
+    expect(STATION_TRIGGERS.map((r) => r.reason)).toEqual(['dropped', 'at-dialog', 'turn-errored', 'question-unanswered'])
+  })
+  it('at-dialog fires only for a station that has said nothing yet', () => {
+    expect(stationFailure({ atDialog: true }, { now: 0 })).toBe('at-dialog')
+    expect(stationFailure({ atDialog: true, state: 'working' }, { now: 0 })).toBeNull()
+    expect(stationFailure({ atDialog: false }, { now: 0 })).toBeNull()
   })
 })
 

@@ -47,6 +47,7 @@ import { STATION_NOTICE_FROM } from '../shared/agents/agent-messaging'
 import { FOREIGN_ENDPOINT_HINT, OWNER_UNREACHABLE_LEAD, TUNNEL_DOWN_HINT } from '../core/agents/hook-endpoint-failover-sh'
 import { PROJECT_TARGETABLE_VERBS } from '../core/project-grants'
 import { DRY_RUN_VERBS } from '../shared/control-verbs'
+import { controlKeyChoices } from '../shared/control-keys'
 import {
   SETTINGS_VERB_FORBIDDEN,
   SETTINGS_VERB_KEYS,
@@ -104,7 +105,17 @@ describe('parseControlRequest', () => {
 
   it('requires a target for write/close', () => {
     expect(parseControlRequest('close', {})).toEqual({ error: 'close requires --node <id>' })
-    expect(parseControlRequest('write', { node: 'n1' })).toEqual({ error: 'write requires --text' })
+    expect(parseControlRequest('write', { node: 'n1' })).toEqual({ error: 'write requires --text or --key' })
+    expect(parseControlRequest('write', { node: 'n1', key: 'Down,Enter' })).toEqual({
+      verb: 'write',
+      args: { node: 'n1', key: 'Down,Enter' }
+    })
+    expect(parseControlRequest('write', { node: 'n1', text: 'hi', key: 'Enter' })).toEqual({
+      error: 'write takes --text or --key, not both'
+    })
+    expect(parseControlRequest('write', { node: 'n1', key: 'Space' })).toMatchObject({
+      error: expect.stringContaining('unknown key "Space"')
+    })
     expect(parseControlRequest('write', { node: 'n1', text: 'hi' })).toEqual({
       verb: 'write',
       args: { node: 'n1', text: 'hi' }
@@ -1881,5 +1892,35 @@ describe('canvas geometry from the CLI (issue #1288)', () => {
     const answered = text.split('\n').find((l) => l.includes('Answered whether or not that project is on screen'))!
     expect(answered).toMatch(/\bresize\b/)
     expect(answered).toMatch(/\bplace\b/)
+  })
+})
+
+// A dialog an agent CLI draws for a PERSON (folder trust), and the three things an orchestrating
+// agent must read about it: the open that may be refused, the `list` state and notice that name a
+// station standing at one, and the keys that answer it, which are never pressed unasked.
+describe('a station at its own dialog, the trust question and write --key — agent-facing docs', () => {
+  const bodies = (): [string, string][] => [
+    ['skill', buildCanvasSkillBody('/x/shim.sh')],
+    ['instructions', buildCanvasControlInstructions('/x/shim.sh')]
+  ]
+
+  it('both bodies carry the key list from the code, and say the user is always asked', () => {
+    for (const [name, text] of bodies()) {
+      expect(text, name).toContain('--key Down,Enter')
+      expect(text, name).toContain(controlKeyChoices())
+      expect(text, name).toMatch(/The user is asked (every time|about every key list)/)
+      // The old sentence: under the "Type into terminals" waiver it was false in the unsafe direction.
+      expect(text, name).not.toContain('Same confirm')
+    }
+  })
+
+  it('both bodies say the open may ask the user, that a refusal is final, and name the at-dialog state', () => {
+    for (const [name, text] of bodies()) {
+      expect(text, name).toMatch(/asks? the USER once|the USER is asked once/)
+      expect(text, name).toMatch(/[Dd]o\s+not retry/)
+      expect(text, name).toContain('at-dialog')
+      // 2.1.358: a worktree of a trusted repository is covered, so it is no longer "its own folder".
+      expect(text, name).not.toMatch(/worktree (is|counts as) its own folder/)
+    }
   })
 })

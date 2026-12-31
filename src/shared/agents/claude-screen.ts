@@ -32,6 +32,15 @@ export type ClaudeScreen =
 
 // eslint-disable-next-line no-control-regex
 const ANSI = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g
+/** Cursor forward (`CSI n C`). The Windows session host's capture is a repaint of its emulator,
+ *  and it draws the gap between words as a cursor move, not as spaces (measured on Claude Code
+ *  2.1.332's trust question: `Enter\x1b[1Cto\x1b[1Cconfirm`). Stripped like any other escape it
+ *  glued the words together, so no footer matched and every dialog read as `no-prompt`. Each one
+ *  becomes the spaces it skips, before the other escapes go. */
+// eslint-disable-next-line no-control-regex
+const CURSOR_FORWARD = /\x1b\[(\d*)C/g
+const plainText = (s: string): string =>
+  s.replace(CURSOR_FORWARD, (_, n: string) => ' '.repeat(Math.min(Number(n || '1') || 1, 512))).replace(ANSI, '')
 
 /** A full-width rule of the input box (`─`, U+2500). */
 const isRule = (line: string): boolean => /^─{20,}/.test(line.trim())
@@ -39,10 +48,14 @@ const isRule = (line: string): boolean => /^─{20,}/.test(line.trim())
  *  label or notice can be painted over part of it (measured: "● high · /effort", a tmux notice),
  *  so it only has to START or END with the border characters. */
 const isBorder = (line: string): boolean => /^\s*[─▔]{3,}/.test(line) || /[─▔]$/.test(line)
-/** A key-hint footer. Capitalized on purpose: the working spinner says "esc to interrupt". */
+/** A key-hint footer. Either case of the first letter: Claude Code 2.1.358 draws its hints in lower
+ *  case (measured: the trust question ends `enter to confirm · esc to cancel`), where 2.1.283 to
+ *  2.1.332 capitalized them. With only the capitalized form matched, every dialog of the newer CLI
+ *  read as `no-prompt`. The working spinner's "esc to interrupt" still matches neither pattern: the
+ *  words after `to` are what tell a footer from it. */
 const isFooter = (line: string): boolean => {
   const t = line.trim()
-  return /^Enter to confirm\b/.test(t) || /(?:^|\s·\s)Esc to (?:cancel|exit|go back)$/.test(t)
+  return /^[Ee]nter to confirm\b/.test(t) || /(?:^|\s·\s)[Ee]sc to (?:cancel|exit|go back)$/.test(t)
 }
 
 /** Non-blank lines allowed under the box's bottom rule — the status lines (a custom statusline can
@@ -113,7 +126,7 @@ function dialogText(lines: readonly string[], footer: number): string {
 }
 
 export function readClaudeScreen(screen: string): ClaudeScreen {
-  const lines = screen.replace(ANSI, '').split(/\r?\n/).map((l) => l.trimEnd())
+  const lines = plainText(screen).split(/\r?\n/).map((l) => l.trimEnd())
   if (lines.every((l) => l === '')) return { kind: 'unknown' }
   const box = inputBox(lines)
   const bottom = nonBlankFromBottom(lines)

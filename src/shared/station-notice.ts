@@ -28,7 +28,7 @@ import { oneLine } from './one-line'
 import { isSafeNodeId } from './safe-id'
 
 /** The closed set of reasons. A reason that is not in this union cannot produce a notice. */
-export type StationFailureReason = 'turn-errored' | 'dropped' | 'question-unanswered'
+export type StationFailureReason = 'turn-errored' | 'dropped' | 'at-dialog' | 'question-unanswered'
 
 /**
  * How long a station's QUESTION must stay unanswered — measured from the moment it was asked —
@@ -77,6 +77,9 @@ export interface StationObservation {
   /** When the station asked the question the status mirror still holds unanswered
    *  (`pendingQuestion`). `undefined` when there is none, or when the ask was not observed. */
   questionSince?: number
+  /** Core read the station's pane before its first hook and found its CLI's own dialog
+   *  (core/agents/dialog-watch.ts). Withdrawn by any verified hook from the station. */
+  atDialog?: boolean
 }
 
 export interface StationFailureContext {
@@ -131,6 +134,20 @@ export const STATION_TRIGGERS: readonly StationTrigger[] = [
       obs.state !== 'working' &&
       obs.state !== 'blocked' &&
       obs.state !== 'waiting'
+  },
+  {
+    // A CLI that stands at its own dialog (the folder-trust question) has fired no hook at all, so
+    // nothing else on this table can see it, and the opener waited on a station that never began.
+    // The dialog's text is NOT quoted: it is pane content (the header's rule).
+    reason: 'at-dialog',
+    label: 'its CLI is waiting at its own dialog (such as the folder-trust question) and has not started its first turn',
+    option: 'wait',
+    retry:
+      'read its pane (get-linked-context `terminal --node <station>`) to see the question. Only the ' +
+      'user can decide it: tell them which station waits, or, if they told you the answer, press it ' +
+      'with `write --node <station> --key …` (the user confirms that). It continues once answered.',
+    // Only a station that has said nothing yet: any verified hook withdraws the verdict.
+    fires: (obs) => obs.atDialog === true && obs.state === undefined
   },
   {
     reason: 'turn-errored',

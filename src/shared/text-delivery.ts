@@ -1,6 +1,12 @@
 /** A partial or transport-uncertain paste must never be retried or represented as submitted. */
 export type TextDeliveryResult = boolean | 'pasted-not-submitted'
 export const TEXT_NOT_SUBMITTED = 'Text may already be pasted, but submission could not be confirmed. Do not resend it. Inspect the terminal before taking further action.'
+/** canvas `write --text` when nothing at all was delivered (no session, the transport refused). */
+export const WRITE_TEXT_NOT_DELIVERED =
+  'The text was not delivered: the node has no running session here, or its terminal refused the write. Nothing was typed.'
+/** canvas `write --key` when the keys did not all reach the pane. */
+export const WRITE_KEYS_NOT_DELIVERED =
+  'The keys were not all delivered: the node has no running session here, or its terminal takes no keys (a Zellij session, a direct Windows terminal). Read the pane before trying again.'
 
 /**
  * The ⌘M chat view's send was refused BEFORE anything was written: the agent's own UI owns the

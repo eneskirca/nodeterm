@@ -116,8 +116,14 @@ describe('the "Don’t ask again" scope (source pins)', () => {
     // project the call acts on. Off canvas that is not the active one — and `open-project` runs
     // before the dispatch's own `ctlProject`, so it resolves the caller's project itself under the
     // same name.
-    expect(countOf(src, 'controlConfirmDecision(verb, ctlProject?.id)')).toBe(RAISERS)
+    // `write` asks through `writeConfirmDecision` (state/controlConfirmGate): the same decision for
+    // a text write, always-ask for a `--key` write. It takes the same project argument, so it
+    // counts here as the one raiser it is.
+    const viaWrite = countOf(src, 'writeConfirmDecision(args, ctlProject?.id)')
+    expect(viaWrite).toBe(1)
+    expect(countOf(src, 'controlConfirmDecision(verb, ctlProject?.id)') + viaWrite).toBe(RAISERS)
     expect(src).not.toMatch(/controlConfirmDecision\(verb\)/)
+    expect(src).not.toMatch(/writeConfirmDecision\(args\)/)
   })
 
   it('the waived NOTICE names the project, in every case', () => {

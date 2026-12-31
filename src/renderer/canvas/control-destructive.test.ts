@@ -134,12 +134,19 @@ describe('the confirm-gated set and the dispatch that reads it stay in agreement
       // answers a background agent in its own project without moving the user's tab, so reading
       // the project on screen would weigh the wrong project's waiver and the wrong project's
       // permission mode.
-      expect(body).toMatch(/controlConfirmDecision\(verb, ctlProject\?\.id\)/)
+      // `write` asks through `writeConfirmDecision`, which IS that decision for a text write and
+      // always-ask for a `--key` write (pinned in its own describe at the end of this file).
+      if (verb === 'write') expect(body).toContain('writeConfirmDecision(args, ctlProject?.id)')
+      else expect(body).toMatch(/controlConfirmDecision\(verb, ctlProject\?\.id\)/)
       // A skip must announce itself. `waivedNotice` is what puts the action on screen when the
       // dialog is gone; without it a waiver makes destructive work silent.
       expect(body).toContain('waivedNotice(')
       // And the dialog it raises must offer the app-run waiver, gated on the same table.
-      expect(body).toContain('waiveVerb: isWaivableVerb(verb) ? verb : undefined')
+      expect(body).toContain(
+        verb === 'write'
+          ? 'waiveVerb: isWaivableVerb(verb) && writeWaiverApplies(args) ? verb : undefined'
+          : 'waiveVerb: isWaivableVerb(verb) ? verb : undefined'
+      )
       // The request deadline, so an abandoned dialog cannot hold `confirmBusy` for the app run.
       expect(body).toContain('expiresAt: confirmExpiresAt(')
       expect(body).toContain('onExpire:')
@@ -269,3 +276,21 @@ describe('the confirm-gated set and the dispatch that reads it stay in agreement
     expect(new Set(gated)).toEqual(new Set(DESTRUCTIVE_VERBS))
   })
 })
+
+// `write --key` (@shared/control-keys) is never waived. The rule lives in `writeConfirmDecision`
+// (state/controlConfirmGate, tested there against the real stores); what only the SOURCE can show
+// is that the dispatch's `write` case asks THAT function and not the generic one, and that the key
+// dialog offers no "don't ask again" it could not honour.
+describe('the write case: a key write is never waived', () => {
+  const body = caseBody('write')
+
+  it('takes its decision from writeConfirmDecision, not from controlConfirmDecision', () => {
+    expect(body).toContain('const writeWaiver = writeConfirmDecision(args, ctlProject?.id)')
+    expect(body).not.toMatch(/controlConfirmDecision\(/)
+  })
+
+  it('offers the waiver radios only for a text write', () => {
+    expect(body).toContain('waiveVerb: isWaivableVerb(verb) && writeWaiverApplies(args) ? verb : undefined')
+  })
+})
+

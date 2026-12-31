@@ -41,6 +41,9 @@ export const IPC = {
   ptyPaneCommand: 'pty:pane-command',
   /** Type keys into a node's tmux pane by node id (no mounted terminal). Host-only. */
   ptySendPaneKeys: 'pty:send-pane-keys',
+  /** Press a closed set of NAMED keys (Enter, Escape, Tab, arrows, digits) in a node's pane by node
+   *  id: canvas control's `write --key` (@shared/control-keys). Host-only. */
+  ptySendNamedKeys: 'pty:send-named-keys',
   /** The live working directory of a node's tmux pane (`#{pane_current_path}`) — where a relative
    *  path an agent printed actually lives when it is not the node's launch cwd (file links). */
   ptyPaneCwd: 'pty:pane-cwd',
@@ -87,6 +90,10 @@ export const IPC = {
   claudeAccountsLink: 'claude-accounts:link',
   claudeAccountsSetSkillSharing: 'claude-accounts:set-skill-sharing',
   claudeAccountsCopySession: 'claude-accounts:copy-session',
+  /** Would Claude Code ask whether this folder is trusted (core/claude-trust.ts)? */
+  claudeAccountsTrustCheck: 'claude-accounts:trust-check',
+  /** Record the user's yes to that question in Claude's config. Only after the user answered. */
+  claudeAccountsTrustGrant: 'claude-accounts:trust-grant',
   // Machine-scoped managed Codex accounts (S6). Add/device-login/removal, plus the three-phase,
   // owner-authorized account switch (resume the SAME conversation id, never fork) and the
   // source-side leg of moving an idle conversation to an SSH account. See main/codex-accounts.ts.

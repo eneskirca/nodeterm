@@ -4,7 +4,15 @@ import { markLocalOnSshCanvas } from '../lib/localOnSshCanvas'
 import { useDevPortScanner } from './useDevPortScanner'
 import { withCodexNoDaemon } from '@shared/agents/codex-daemon'
 import { codexApprovalCaps } from '../state/codexCli'
-import { TEXT_NOT_SUBMITTED } from '@shared/text-delivery'
+import { TEXT_NOT_SUBMITTED, WRITE_KEYS_NOT_DELIVERED, WRITE_TEXT_NOT_DELIVERED } from '@shared/text-delivery'
+import {
+  describeControlKeys,
+  keyWriteConfirmMessage,
+  parseControlKeys,
+  writeKeyRefusal,
+  writeWaiverApplies
+} from '@shared/control-keys'
+import { claudeTrustGateMessage, claudeTrustGatePlace, claudeTrustGateRefusal } from '../lib/claudeTrustGate'
 import { VisibleMiniMap } from './VisibleMiniMap'
 import { FocusMinimap } from './FocusMinimap'
 import { useFocusModeBody } from './useFocusModeBody'
@@ -903,7 +911,7 @@ import {
   type ConfirmWaiveChoice
 } from '@shared/control-confirm'
 import { useControlConfirm } from '../state/controlConfirm'
-import { controlConfirmDecision, waiveControlConfirmForProject } from '../state/controlConfirmGate'
+import { controlConfirmDecision, waiveControlConfirmForProject, writeConfirmDecision } from '../state/controlConfirmGate'
 import { bulkCloseMessage, parseCloseTargets } from '../lib/closeTargets'
 import {
   canvasSyncTarget,
@@ -13419,6 +13427,109 @@ export function Canvas() {
               spillIo
             )
           : {}
+      // Claude Code's folder-trust question (core/claude-trust.ts). Claude asks it before anything
+      // else in a folder it does not trust and runs no hooks until it is answered, so a node an agent
+      // opened there stood at the question with nobody told. Claude stops its search for a trusted
+      // parent at the git root (a linked worktree of a repository it trusts is covered by that
+      // repository, measured on 2.1.358; core/claude-trust.ts holds the rule). Asked HERE, once, for
+      // every open path, before any of them reads the store: when Claude would ask, the USER is asked
+      // instead, in a canvas dialog that shows the exact entry; a yes writes it (the same entry
+      // Claude writes when answered in its pane), a no refuses the open. A second open in the same
+      // folder finds the entry and asks nothing. Local projects only: an SSH project's Claude reads
+      // the host's config, and a relay tab's node runs on another machine. `unknown` (an unreadable
+      // config) asks nothing; the dialog watch (core/agents/dialog-watch.ts) still sees a node that
+      // stops at the question.
+      const openAgentId = verb === 'open-claude' ? 'claude' : verb === 'open-agent' ? args.agent : undefined
+      if (
+        issueOpen &&
+        !dryRun &&
+        openScopePre?.ok &&
+        openProjectPre &&
+        !openProjectPre.ssh &&
+        !openProjectPre.remote &&
+        openAgentId &&
+        capabilityAgentId(openAgentId as AgentId) === 'claude'
+      ) {
+        // The folder and account the open will REALLY use, by the path it will take
+        // (lib/claudeTrustGate): the caller's own folder on the live and cold paths, the target's
+        // root for `--project`. Asking about the project root for all three trusted a folder the
+        // node does not start in.
+        const srcStored = nodesRef.current.find((n) => n.id === sourceNodeId)
+        const trustStore = useProjects.getState()
+        const trustPlace = claudeTrustGatePlace({
+          args,
+          viaProjectFlag:
+            args.project !== undefined &&
+            resolveProjectTarget({
+              targetId: args.project,
+              sourceNodeId,
+              liveNodes: nodesRef.current,
+              projects: trustStore.projects,
+              activeProjectId: trustStore.activeProjectId,
+              sshVerbWord: 'opening'
+            }).kind === 'target',
+          project: openProjectPre,
+          sourceNodeId,
+          liveSource: srcStored
+            ? {
+                cwd: srcStored.data.cwd as string | undefined,
+                accountId: srcStored.data.accountId as string | undefined
+              }
+            : undefined,
+          liveGroupCwd: (groupId) => worktreeControlRef.current.cwdForNewNodeIn(groupId)
+        })
+        const trustCwd = trustPlace.cwd
+        const trustAccount = resolveNewNodeAccount(
+          trustPlace.accountSeed,
+          openProjectPre,
+          useSettings.getState().settings.claudeAccounts
+        )
+        const trust = trustCwd
+          ? await api.claudeAccounts.trustCheck(trustCwd, trustAccount).catch(() => null)
+          : null
+        if (trustCwd && trust?.state === 'untrusted') {
+          // The requester's title, worked out HERE: this gate runs before the dispatch declares
+          // `srcTitle` further down, and reading that `const` early threw inside the handler, so
+          // the open got no reply and the dialog never showed (found in the live test).
+          const trustRequester =
+            oneLine(
+              (srcStored?.data.title as string | undefined) ??
+                openProjectPre.nodes.find((n) => n.id === sourceNodeId)?.title ??
+                ''
+            ) || sourceNodeId
+          if (confirmBusy()) {
+            reply({ ok: false, error: 'a confirmation is already pending — try again' })
+            return
+          }
+          const answer = await new Promise<'yes' | 'no' | 'expired'>((resolve) => {
+            // No `waiveVerb`: trusting a folder is never waivable, so no radios and nothing to reset.
+            setConfirm({
+              message: claudeTrustGateMessage({ requester: trustRequester, folder: trust.folder, diff: trust.diff }),
+              confirmLabel: 'Trust folder',
+              requestedBy: trustRequester,
+              expiresAt: confirmExpiresAt(Date.now()),
+              onExpire: () => resolve('expired'),
+              onConfirm: () => {
+                setConfirm(null)
+                resolve('yes')
+              },
+              onCancel: () => resolve('no')
+            })
+          })
+          if (answer === 'expired') {
+            reply({ ok: false, error: claudeTrustGateRefusal(verb, trust.folder, 'expired') })
+            return
+          }
+          if (answer === 'no') {
+            reply({ ok: false, error: claudeTrustGateRefusal(verb, trust.folder, 'declined') })
+            return
+          }
+          if (!(await api.claudeAccounts.trustGrant(trustCwd, trustAccount).catch(() => false))) {
+            reply({ ok: false, error: claudeTrustGateRefusal(verb, trust.folder, 'not-recorded') })
+            return
+          }
+        }
+      }
       // `--after-pr` (see @shared/pr-wait, lib/prWait): which pull requests of the board's repository
       // the new node(s) also wait on. Resolved HERE for the same two reasons as `issuePre` — it costs
       // host round trips (the GitHub controller, the harvested PR list), and it must be answered for
@@ -16388,6 +16499,15 @@ export function Canvas() {
               reply({ ok: false, error: 'write requires --node' })
               return
             }
+            const writeRefusal = writeKeyRefusal(args)
+            if (writeRefusal) {
+              reply({ ok: false, error: writeRefusal })
+              return
+            }
+            // `--key`: named keys pressed one by one (@shared/control-keys), for a dialog that takes no
+            // typed text. Parsed again in core; this copy only feeds the dialog and the reply.
+            const writeKeys = args.key !== undefined ? parseControlKeys(args.key) : null
+            const keyList = writeKeys && 'keys' in writeKeys ? describeControlKeys(writeKeys.keys) : null
             // The write itself, extracted so the waived path and the confirmed path are the SAME
             // code. A waiver must change WHETHER the human is asked and nothing else — a second
             // copy of the delivery is how the un-asked path quietly loses the per-node lock below.
@@ -16408,8 +16528,14 @@ export function Canvas() {
               const outcome = await guardConcurrentRestart(args.node, async () => {
                 try {
                   typedAt = Date.now()
+                  if (keyList !== null) {
+                    const pressed = await api.pty.sendNamedKeys(args.node, args.key ?? '')
+                    if (!pressed) thrown = WRITE_KEYS_NOT_DELIVERED
+                    return pressed ? ('sent' as const) : ('failed' as const)
+                  }
                   const ok = await api.pty.sendText(args.node, args.text ?? '')
                   if (ok === 'pasted-not-submitted') thrown = TEXT_NOT_SUBMITTED
+                  else if (ok !== true) thrown = WRITE_TEXT_NOT_DELIVERED
                   return ok === true ? ('sent' as const) : ('failed' as const)
                 } catch (e) {
                   thrown = String(e)
@@ -16423,10 +16549,13 @@ export function Canvas() {
                 reply({ ok: false, error: 'target is busy with a restart or wake — try again' })
                 return
               }
+              // The REASON goes in `message` too: the shim's text reply prints `message` before
+              // `error`, so a bare 'failed' there hid every cause from the agent.
+              const writeError = thrown ?? WRITE_TEXT_NOT_DELIVERED
               reply({
                 ok: outcome === 'sent',
-                message: outcome === 'sent' ? 'sent' : 'failed',
-                error: outcome === 'sent' ? undefined : (thrown ?? 'sendText failed'),
+                message: outcome === 'sent' ? (keyList !== null ? `pressed ${keyList}` : 'sent') : `failed: ${writeError}`,
+                error: outcome === 'sent' ? undefined : writeError,
                 ...(typedAt !== undefined ? { result: { typedAt } } : {})
               })
             }
@@ -16437,14 +16566,19 @@ export function Canvas() {
             // `ctlProject?.id`, not the active project: the per-project waiver — and the
             // permission mode the bypass lock reads — belong to the project this call ACTS ON,
             // which since @shared/control-off-screen need not be the one on screen.
-            const writeWaiver = controlConfirmDecision(verb, ctlProject?.id)
+            // `--key` is never waived (`writeWaiverApplies`): a standing "type into terminals"
+            // waiver was given for prompts, and keys answer a CLI's own dialogs (folder trust, an
+            // approval). A person sees every key list before it is pressed.
+            const writeWaiver = writeConfirmDecision(args, ctlProject?.id)
             if (writeWaiver.via) {
               // A waived destructive action still ANNOUNCES itself, and names the waiver that let
               // it through. Losing the dialog must not mean losing the record.
               setNotice({
                 kind: 'info',
                 text: waivedNotice(
-                  `Agent "${srcTitle}" wrote to ${args.node}`,
+                  keyList !== null
+                    ? `Agent "${srcTitle}" pressed ${keyList} in ${args.node}`
+                    : `Agent "${srcTitle}" wrote to ${args.node}`,
                   writeWaiver.via,
                   ctlProject?.name
                 )
@@ -16472,10 +16606,14 @@ export function Canvas() {
             // Destructive → confirm. Replies on confirm AND cancel.
             setControlWaiveChoice('ask')
             setConfirm({
-              message: `Agent "${srcTitle}" wants to send to ${args.node}:\n\n${args.text ?? ''}`,
-              confirmLabel: 'Send',
+              message:
+                keyList !== null
+                  ? keyWriteConfirmMessage(srcTitle, args.node, keyList)
+                  : `Agent "${srcTitle}" wants to send to ${args.node}:\n\n${args.text ?? ''}`,
+              confirmLabel: keyList !== null ? 'Press' : 'Send',
               requestedBy: srcTitle,
-              waiveVerb: isWaivableVerb(verb) ? verb : undefined,
+              // No "don't ask again" on a key dialog: there is no waiver it could grant.
+              waiveVerb: isWaivableVerb(verb) && writeWaiverApplies(args) ? verb : undefined,
               waiveProjectId: ctlProject?.id,
               waiveProjectName: ctlProject?.name,
               expiresAt: confirmExpiresAt(Date.now()),
