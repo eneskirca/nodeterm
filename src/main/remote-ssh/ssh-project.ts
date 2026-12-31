@@ -7,6 +7,7 @@ import { spawn, execFile, execFileSync } from 'child_process'
 import { app, ipcMain } from 'electron'
 import { IPC } from '../../shared/ipc'
 import { getMainWindow, sendToMain } from '../main-window'
+import { sendToAppWindows } from '../popout-windows'
 import {
   parseLsDirs,
   posixQuote,
@@ -3301,7 +3302,10 @@ export function initSshProject(
           // an in-process listener must never break the status push to the UI
         }
       }
-      // sendToMain resolves the window AT SEND TIME (see main-window.ts): the `win` captured here
+      // Every app window: an SSH project can be shown in a pop-out window, and that window's
+      // banner, reconnect coordinator and Eco gates all read this event for ITS project (the event
+      // names the project; a window that does not show it only updates a map nobody reads there).
+      // Each window is resolved AT SEND TIME (see main-window.ts): the `win` captured here
       // is destroyed and recreated by a macOS close/reopen, and sending to the stale reference is
       // silently dropped. The try/catch is the other half: webContents.send THROWS when the render
       // frame is disposed even though isDestroyed() is false (renderer crash, reload, quit), and a
@@ -3309,7 +3313,7 @@ export function initSshProject(
       // a dead entry in the map, discarded the real ssh error, and on the disconnectAll path
       // orphaned every remaining master.
       try {
-        sendToMain(IPC.sshProjectStatus, e)
+        sendToAppWindows(IPC.sshProjectStatus, e)
       } catch {
         // a UI that cannot hear us changes nothing about the connection itself
       }

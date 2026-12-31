@@ -26,9 +26,12 @@ describe('the desktop host broadcasts agent events to its relay peers', () => {
     expect(count(src, 'corePlatform.broadcast(IPC.contextUpdate')).toBe(2)
   })
 
-  it('unread-clear stays a main-window event', () => {
+  it("unread-clear stays an event for the app's own windows", () => {
     // Joiners never read it (decision 1): a read on the host's own window is the host's business.
-    expect(src).toContain('sendToMain(IPC.agentUnreadClear')
+    // With pop-out windows that is the main window AND each pop-out (`sendToAppWindows`): a
+    // popped-out project's node shows its own unread dot. It still never reaches a relay peer.
+    expect(src).toContain('sendToAppWindows(IPC.agentUnreadClear')
+    expect(count(src, 'corePlatform.broadcast(IPC.agentUnreadClear')).toBe(0)
   })
 
   it("broadcast's main-window leg is sendToMain, so the window's delivery is unchanged", () => {
