@@ -255,7 +255,8 @@ The codebase is split by Electron process boundary — keep code on the correct 
 
 PTY output flows main → renderer over per-session channels (`pty:data:<sessionId>`),
 input flows renderer → main over `pty:write`. node-pty is kept **external** in the bundle
-(`externalizeDepsPlugin` in `electron.vite.config.ts`) because it's a native module.
+(electron-vite's `build.externalizeDeps`, on by default, plus the explicit `external` list in
+`electron.vite.config.ts`) because it's a native module.
 
 **Process death and hangs are telemetry, never NEW triggers.** Until then the only handler was
 `render-process-gone`, and it logged nothing, so a GPU-process crash or a renderer hang left no

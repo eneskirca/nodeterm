@@ -1,22 +1,22 @@
 import { resolve } from 'path'
-import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
+import { defineConfig } from 'electron-vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { excalidrawAssetsPlugin } from './scripts/excalidraw-assets-plugin'
 
 export default defineConfig({
   main: {
-    // node-pty is a native module; keep it external so it is required from node_modules at runtime.
-    plugins: [externalizeDepsPlugin()],
+    // Runtime `dependencies` stay external (electron-vite's `build.externalizeDeps`, on by default):
+    // they are required from node_modules at runtime, node-pty (a native module) among them.
     resolve: {
       alias: {
         '@shared': resolve(__dirname, 'src/shared')
       }
     },
     build: {
-      rollupOptions: {
+      rolldownOptions: {
         input: { index: resolve(__dirname, 'src/main/index.ts') },
-        // 'electron' is a devDependency, so externalizeDepsPlugin (which reads
+        // 'electron' is a devDependency, so `build.externalizeDeps` (which reads
         // dependencies) does not externalize it — the npm wrapper at
         // node_modules/electron/index.js would get bundled in, making the app
         // try to download Electron at runtime. node-pty is a native module
@@ -27,20 +27,23 @@ export default defineConfig({
           // Force CJS output (.js) — electron-vite v5 defaults to ESM (.mjs), but
           // asar-packaged Electron apps need CJS for the main process entry point.
           format: 'cjs',
-          entryFileNames: '[name].js'
+          entryFileNames: '[name].js',
+          // One file, as the main bundle has always been. Left to itself the bundler moves the
+          // modules behind a local `await import('./x')` into `out/main/chunks/`, where a
+          // `__dirname` would name a different directory than it does in `out/main/index.js`.
+          codeSplitting: false
         }
       }
     }
   },
   preload: {
-    plugins: [externalizeDepsPlugin()],
     resolve: {
       alias: {
         '@shared': resolve(__dirname, 'src/shared')
       }
     },
     build: {
-      rollupOptions: {
+      rolldownOptions: {
         input: {
           index: resolve(__dirname, 'src/preload/index.ts'),
           // Tiny HUD-only preload for the macOS Notch HUD window (src/main/notch-hud.ts).
@@ -69,7 +72,7 @@ export default defineConfig({
     // excalidrawAssetsPlugin: the whiteboard node's fonts, served offline (see the plugin's doc).
     plugins: [react(), tailwindcss(), excalidrawAssetsPlugin(__dirname)],
     build: {
-      rollupOptions: {
+      rolldownOptions: {
         input: {
           index: resolve(__dirname, 'src/renderer/index.html'),
           // Second renderer entry: the macOS Notch HUD overlay window (src/main/notch-hud.ts).
