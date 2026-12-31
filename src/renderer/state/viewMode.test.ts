@@ -9,7 +9,11 @@ import {
   showAllProjectsBoard,
   showProjectBoard,
   toggleAllProjectsBoard,
-  toggleBoardView
+  toggleBoardView,
+  parseKanbanLayout,
+  KANBAN_LAYOUT_KEY,
+  parseKanbanLaneSort,
+  KANBAN_LANE_SORT_KEY
 } from './viewMode'
 import { useSettings } from './settings'
 
@@ -161,5 +165,44 @@ describe('Omni is a scope of the kanban side, not a third view', () => {
     expect(where('p1')).toBe('board')
     useViewMode.setState({ globalKanban: true }) // a stale persisted flag
     expect(isGlobalKanbanOpen()).toBe(false)
+  })
+})
+
+describe('kanbanLayout toggle (vertical vs horizontal)', () => {
+  beforeEach(() => useViewMode.setState({ kanbanLayout: parseKanbanLayout(null) }))
+  it('defaults to horizontal and flips between horizontal and vertical', () => {
+    expect(useViewMode.getState().kanbanLayout).toBe('horizontal')
+    useViewMode.getState().toggleKanbanLayout()
+    expect(useViewMode.getState().kanbanLayout).toBe('vertical')
+    useViewMode.getState().toggleKanbanLayout()
+    expect(useViewMode.getState().kanbanLayout).toBe('horizontal')
+  })
+  it('is saved per machine, and a value it does not know reads as the default', () => {
+    const saved = new Map<string, string>()
+    vi.stubGlobal('localStorage', { getItem: (k: string) => saved.get(k) ?? null, setItem: (k: string, v: string) => void saved.set(k, v) })
+    useViewMode.getState().setKanbanLayout('vertical')
+    expect(saved.get(KANBAN_LAYOUT_KEY)).toBe('vertical')
+    useViewMode.getState().toggleKanbanLayout()
+    expect(saved.get(KANBAN_LAYOUT_KEY)).toBe('horizontal')
+    vi.unstubAllGlobals()
+    expect(parseKanbanLayout('vertical')).toBe('vertical')
+    for (const raw of [null, '', 'Vertical', 'grid', '{}']) expect(parseKanbanLayout(raw)).toBe('horizontal')
+  })
+})
+
+describe('kanbanLaneSort (the all-projects board: by priority or as the tabs are)', () => {
+  beforeEach(() => useViewMode.setState({ kanbanLaneSort: 'priority' }))
+  it('is saved per machine on every flip, and a value it does not know reads as priority', () => {
+    const saved = new Map<string, string>()
+    vi.stubGlobal('localStorage', { getItem: (k: string) => saved.get(k) ?? null, setItem: (k: string, v: string) => void saved.set(k, v) })
+    useViewMode.getState().toggleKanbanLaneSort()
+    expect(useViewMode.getState().kanbanLaneSort).toBe('tabs')
+    expect(saved.get(KANBAN_LANE_SORT_KEY)).toBe('tabs')
+    useViewMode.getState().toggleKanbanLaneSort()
+    expect(useViewMode.getState().kanbanLaneSort).toBe('priority')
+    expect(saved.get(KANBAN_LANE_SORT_KEY)).toBe('priority')
+    vi.unstubAllGlobals()
+    expect(parseKanbanLaneSort('tabs')).toBe('tabs')
+    for (const raw of [null, '', 'Tabs', 'none', '{}']) expect(parseKanbanLaneSort(raw)).toBe('priority')
   })
 })

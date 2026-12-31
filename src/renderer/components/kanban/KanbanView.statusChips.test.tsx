@@ -9,6 +9,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { KanbanView, type KanbanSession } from './KanbanView'
 import type { ProjectKanban } from '@shared/types'
 import { useAgentStatus } from '../../state/agentStatus'
+import { useViewMode } from '../../state/viewMode'
 
 vi.mock('../../session/session', async () => {
   // The agent-status reads now resolve a store per project / per session (bug D, covered in
@@ -148,5 +149,16 @@ describe('KanbanView — status chips', () => {
     mount()
     expect(visible()).toEqual(['Card a', 'Card b', 'Card c'])
     expect(document.querySelector('.kanban-status-chip--on')).toBeNull()
+  })
+})
+
+describe('the board header\'s layout toggle', () => {
+  it('switches the columns between the vertical and the horizontal layout', () => {
+    useViewMode.setState({ kanbanLayout: 'vertical' })
+    mount()
+    expect(document.querySelector('.kanban-board--vertical')).not.toBeNull()
+    click([...document.querySelectorAll('button')].find((b) => b.textContent === 'Layout: Vertical')!)
+    expect(document.querySelector('.kanban-board--vertical')).toBeNull()
+    useViewMode.setState({ kanbanLayout: 'vertical' })
   })
 })

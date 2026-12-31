@@ -127,10 +127,16 @@ export function assignedTo(k: ProjectKanban, columnId: string): string[] {
   return columnOrder(k.assignments, columnId).map((a) => a.nodeId)
 }
 
+/** A column title folded for matching: accents, case and outer spaces do not count. */
+function foldColumnTitle(title: string): string {
+  return title.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase()
+}
+
 /**
  * Resolve a user-supplied column reference (from the canvas-control `assign` verb) to a column
  * id. Empty or 'ungrouped' (case-insensitive) → `null` (the virtual Ungrouped column = unassign).
- * Otherwise match by exact id first, then by case-insensitive title. Unknown → `undefined`, so the
+ * Otherwise match by exact id first, then by case-insensitive title, then by title with accents
+ * folded ("Revisao" finds "Revisão"; an exact title always wins). Unknown → `undefined`, so the
  * caller can distinguish "send to Ungrouped" (null) from "no such column" (undefined) and report
  * the available columns. Agents naturally pass a title ("In Progress"); ids come from `board`.
  */
@@ -140,7 +146,9 @@ export function resolveColumnRef(k: ProjectKanban, ref: string): string | null |
   const byId = k.columns.find((c) => c.id === raw)
   if (byId) return byId.id
   const byTitle = k.columns.find((c) => c.title.toLowerCase() === raw.toLowerCase())
-  return byTitle ? byTitle.id : undefined
+  if (byTitle) return byTitle.id
+  const folded = foldColumnTitle(raw)
+  return k.columns.find((c) => foldColumnTitle(c.title) === folded)?.id
 }
 
 /** Ids from `sessionIds` with no live assignment — never assigned, or assigned to a column

@@ -12,8 +12,13 @@ import { issueUrl, type IssueRef } from '@shared/github-issue-ref'
 
 export const PROJECT_VIEW_KEY = 'nodeterm.projectView'
 export const GLOBAL_KANBAN_KEY = 'nodeterm.globalKanban'
+export const KANBAN_LAYOUT_KEY = 'nodeterm.kanbanLayout'
+export const KANBAN_LANE_SORT_KEY = 'nodeterm.kanbanLaneSort'
 
 export type ProjectView = 'canvas' | 'kanban'
+export type KanbanLayout = 'vertical' | 'horizontal'
+/** Lane order of the all-projects board: by what needs the user first, or as the tabs are. */
+export type KanbanLaneSort = 'priority' | 'tabs'
 
 /** Parses the persisted map, keeping only valid canvas/kanban entries. Exported for tests. */
 export function parseViewMap(raw: string | null): Record<string, ProjectView> {
@@ -48,6 +53,16 @@ interface ViewModeState {
    *  board. Omni is a scope of the kanban side, not a third view — see `toggleBoardView`. */
   globalKanban: boolean
   setGlobalKanban(on: boolean): void
+  /** Column layout orientation on Kanban boards: 'horizontal' (default: the classic side-by-side
+   *  scrolling columns) or 'vertical' (stacked columns that fit the window width, opt-in). */
+  kanbanLayout: KanbanLayout
+  setKanbanLayout(layout: KanbanLayout): void
+  toggleKanbanLayout(): void
+  /** The all-projects board's lane order. Kept here, not in the board: the board unmounts every
+   *  time the user leaves it, and a choice that lasts until then is no choice. Per machine, like
+   *  the layout. */
+  kanbanLaneSort: KanbanLaneSort
+  toggleKanbanLaneSort(): void
   /** Which swimlane is currently highlighted in the global overview (jump target). */
   highlightedSwimlaneId: string | null
   setHighlightedSwimlaneId(id: string | null): void
@@ -99,11 +114,53 @@ function readGlobalKanban(): boolean {
 function saveGlobalKanban(v: boolean): void {
   try { writeLocal(GLOBAL_KANBAN_KEY, v ? '1' : '0') } catch { /* ignore */ }
 }
+/** The stored layout; anything but the exact other value (absent, hand-edited, a newer build's)
+ *  reads as the default. Exported for tests. */
+export function parseKanbanLayout(raw: string | null): KanbanLayout {
+  return raw === 'vertical' ? 'vertical' : 'horizontal'
+}
+function readKanbanLayout(): KanbanLayout {
+  try { return parseKanbanLayout(readLocal(KANBAN_LAYOUT_KEY)) } catch { return parseKanbanLayout(null) }
+}
+function saveKanbanLayout(v: KanbanLayout): void {
+  try { writeLocal(KANBAN_LAYOUT_KEY, v) } catch { /* ignore */ }
+}
+/** The stored lane order; anything but the exact other value reads as the default. Exported for
+ *  tests. */
+export function parseKanbanLaneSort(raw: string | null): KanbanLaneSort {
+  return raw === 'tabs' ? 'tabs' : 'priority'
+}
+function readKanbanLaneSort(): KanbanLaneSort {
+  try { return parseKanbanLaneSort(readLocal(KANBAN_LANE_SORT_KEY)) } catch { return parseKanbanLaneSort(null) }
+}
+function saveKanbanLaneSort(v: KanbanLaneSort): void {
+  try { writeLocal(KANBAN_LANE_SORT_KEY, v) } catch { /* ignore */ }
+}
 
 export const useViewMode = create<ViewModeState>((set) => ({
   viewByProject: parseViewMap(readLocal(PROJECT_VIEW_KEY)),
   defaultView: 'canvas',
   globalKanban: readGlobalKanban(),
+  kanbanLayout: readKanbanLayout(),
+  setKanbanLayout: (layout) =>
+    set((s) => {
+      if (s.kanbanLayout === layout) return s
+      saveKanbanLayout(layout)
+      return { kanbanLayout: layout }
+    }),
+  toggleKanbanLayout: () =>
+    set((s) => {
+      const next: KanbanLayout = s.kanbanLayout === 'vertical' ? 'horizontal' : 'vertical'
+      saveKanbanLayout(next)
+      return { kanbanLayout: next }
+    }),
+  kanbanLaneSort: readKanbanLaneSort(),
+  toggleKanbanLaneSort: () =>
+    set((s) => {
+      const next: KanbanLaneSort = s.kanbanLaneSort === 'priority' ? 'tabs' : 'priority'
+      saveKanbanLaneSort(next)
+      return { kanbanLaneSort: next }
+    }),
   highlightedSwimlaneId: null,
   setHighlightedSwimlaneId: (id) => set({ highlightedSwimlaneId: id }),
   setDefaultView: (v) => set((s) => (s.defaultView === v ? s : { defaultView: v })),

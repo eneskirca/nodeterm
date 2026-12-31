@@ -1,4 +1,4 @@
-import { Fragment, memo, useLayoutEffect, useRef, useState } from 'react'
+import { Children, Fragment, memo, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { IconClose } from '../icons'
 import type { KanbanColumn as KanbanColumnT, KanbanColumnCategory } from '@shared/types'
@@ -70,7 +70,8 @@ export const KanbanColumn = memo(function KanbanColumn({
       if (!trigger || !menu) return
 
       const triggerRect = trigger.getBoundingClientRect()
-      const width = Math.min(triggerRect.width, Math.max(0, window.innerWidth - 16))
+      const minW = triggerRect.width > 0 ? Math.max(triggerRect.width, 180) : triggerRect.width
+      const width = Math.min(minW, Math.max(0, window.innerWidth - 16))
       const left = Math.max(8, Math.min(triggerRect.left, window.innerWidth - width - 8))
       const below = triggerRect.bottom + 4
 
@@ -121,6 +122,9 @@ export const KanbanColumn = memo(function KanbanColumn({
     ]
   }
   const count = lanes.reduce((total, lane) => total + lane.count, 0)
+  // "Empty" hides the card area in the vertical layout, so it means nothing to draw: a zero count
+  // is not enough while a lane still carries cards or its "Show more" footer.
+  const empty = count === 0 && lanes.every((lane) => !lane.footer && Children.count(lane.cards) === 0)
 
   const commitTitle = () => {
     const t = title.trim()
@@ -130,10 +134,18 @@ export const KanbanColumn = memo(function KanbanColumn({
 
   return (
     <div
-      className={`kanban-col${column ? '' : ' kanban-col--ungrouped'}${dragOverCount > 0 ? ' kanban-col--drop' : ''}`}
+      className={`kanban-col${column ? '' : ' kanban-col--ungrouped'}${empty ? ' kanban-col--empty' : ''}${dragOverCount > 0 ? ' kanban-col--drop' : ''}`}
       onDragOver={(e) => e.preventDefault()}
       onDragEnter={() => setDragOverCount((c) => c + 1)}
-      onDragLeave={() => setDragOverCount((c) => Math.max(0, c - 1))}
+      onDragLeave={(e) => {
+        if (e.relatedTarget instanceof Node && !e.currentTarget.contains(e.relatedTarget)) {
+          setDragOverCount(0)
+        } else {
+          setDragOverCount((c) => Math.max(0, c - 1))
+        }
+      }}
+      onDropCapture={() => setDragOverCount(0)}
+      onDragEndCapture={() => setDragOverCount(0)}
       onDrop={(e) => {
         e.preventDefault()
         setDragOverCount(0)

@@ -13807,6 +13807,92 @@ button.pull-checks__name {
   height: auto;
   max-height: none;
 }
+.kanban-board.kanban-board--vertical {
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+.kanban-swimlane__board.kanban-board--vertical {
+  overflow-x: visible;
+  overflow-y: visible;
+}
+.kanban-board--vertical > .kanban-board__columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  max-height: none;
+  align-items: start;
+}
+.kanban-board--vertical .kanban-col {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  width: 100%;
+  max-width: none;
+  flex: none;
+  max-height: none;
+}
+.kanban-board--vertical .kanban-col:not(.kanban-col--empty) {
+  grid-column: 1 / -1;
+  order: 0;
+}
+.kanban-board--vertical .kanban-col.kanban-col--empty {
+  order: 1;
+  min-height: 36px;
+}
+.kanban-board--vertical .kanban-col > .kanban-col__header {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 6px 10px;
+}
+.kanban-board--vertical .kanban-col > .kanban-col__footer {
+  flex: 0 0 auto;
+  padding: 4px 8px 4px 0;
+}
+/* Under the cards the button lines up with them; in an empty column it sits at the row's end. */
+.kanban-board--vertical .kanban-col:not(.kanban-col--empty) > .kanban-col__footer {
+  padding: 0 10px 10px;
+}
+.kanban-board--vertical .kanban-col .kanban-col__new {
+  width: auto;
+  padding: 3px 8px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.kanban-board--vertical .kanban-col > .kanban-col__swatches {
+  flex: 0 0 100%;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0 10px 6px;
+}
+.kanban-board--vertical .kanban-col > .kanban-col__cards {
+  flex: 0 0 100%;
+  width: 100%;
+  box-sizing: border-box;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 8px;
+  padding: 2px 10px 10px;
+  overflow: visible;
+  max-height: none;
+  min-height: 0;
+}
+.kanban-board--vertical .kanban-col.kanban-col--empty > .kanban-col__cards {
+  display: none;
+}
+.kanban-board--vertical .kanban-add-col {
+  order: 2;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+}
 .global-kanban__nav {
   display: flex;
   flex-wrap: wrap;
@@ -16830,6 +16916,22 @@ button.pull-checks__name {
 }
 .kanban-card--drop-after::after {
   bottom: -5px;
+}
+/* Cards side by side (the vertical layout's grid): the line stands on the card's left/right edge. */
+.kanban-card--drop-beside::before,
+.kanban-card--drop-beside::after {
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  height: auto;
+}
+.kanban-card--drop-beside.kanban-card--drop-before::before {
+  left: -5px;
+  right: auto;
+}
+.kanban-card--drop-beside.kanban-card--drop-after::after {
+  left: auto;
+  right: -5px;
 }
 
 /* ---- one-shot mobile-launch announcement (MobileLaunchCard) ---- */

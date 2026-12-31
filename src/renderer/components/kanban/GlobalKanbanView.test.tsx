@@ -5,8 +5,9 @@ import { describe, expect, it } from 'vitest'
 const GLOBAL_KANBAN_SRC = fs.readFileSync(path.join(__dirname, 'GlobalKanbanView.tsx'), 'utf8')
 
 describe('global kanban swimlane collapse wiring', () => {
-  it('toggles the lane body from its header', () => {
-    expect(GLOBAL_KANBAN_SRC).toContain('const [collapsed, setCollapsed] = useState(false)')
+  it('starts empty lanes collapsed, auto-recollapses after idle, and toggles the lane body from its header', () => {
+    expect(GLOBAL_KANBAN_SRC).toContain('const [collapsed, setCollapsed] = useState(() => sessions.length === 0)')
+    expect(GLOBAL_KANBAN_SRC).toContain('EMPTY_SWIMLANE_COLLAPSE_MS')
     expect(GLOBAL_KANBAN_SRC).toContain('onClick={toggleCollapsed}')
     expect(GLOBAL_KANBAN_SRC).toContain('aria-expanded={!collapsed}')
     expect(GLOBAL_KANBAN_SRC).toContain('setCollapsed((value) => !value)')
