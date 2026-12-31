@@ -1,4 +1,4 @@
-import { Marked } from 'marked'
+import { Marked, type Tokens } from 'marked'
 import DOMPurify from 'dompurify'
 import { stripTerminalControls } from './terminalControls'
 
@@ -36,13 +36,14 @@ const terminalMarked = new Marked({
   breaks: true,
   gfm: true,
   renderer: {
-    // Positional `(html, block)` is marked 12's Renderer signature; marked 13+ passes ONE token
-    // object instead, so an upgrade must rewrite this hook (the tests would go red, not silent).
-    html(html: string, block?: boolean): string {
-      if (!block) return escapeHtml(html)
+    // marked 13+ hands a renderer hook ONE token object (marked 12 passed `(html, block)`
+    // positionally). `text` is the raw source of the tag or block, never escaped by marked;
+    // `block` is false on an inline tag token.
+    html({ text, block }: Tokens.HTML | Tokens.Tag): string {
+      if (!block) return escapeHtml(text)
       // A block-level html token swallows every line up to the next blank line; show it as the
       // paragraph of text it was printed as, its line structure kept like everything else.
-      return `<p>${escapeHtml(html.replace(/\n+$/, '')).replace(/\n/g, '<br>\n')}</p>\n`
+      return `<p>${escapeHtml(text.replace(/\n+$/, '')).replace(/\n/g, '<br>\n')}</p>\n`
     }
   }
 })
