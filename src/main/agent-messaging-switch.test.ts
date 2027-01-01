@@ -433,9 +433,9 @@ describe('runtime pane-ownership gate (PR #237 fix round 2) — over a REAL stor
 
   it('LEDGER EMPTY (post-restart re-attach): a live pane with no runtime owner is UNPROVEN → refused', async () => {
     // After an app restart the tmux server survives, the renderer re-ATTACHES (fresh===false, so
-    // nothing is recorded), and the ledger is empty. A pane in that state is unproven and must be
-    // refused — the fail-closed cold-state direction. (Same store shape as the attack, minus the
-    // ledger record.)
+    // nothing is recorded), and for a session with no signed record of its spawn the ledger stays
+    // empty. A pane in that state is unproven and must be refused — the fail-closed cold-state
+    // direction. (Same store shape as the attack, minus the ledger record.)
     const store = new WorkspaceStore()
     const attacker = project({
       id: 'attacker',

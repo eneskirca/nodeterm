@@ -17,7 +17,8 @@ describe('pane-ownership ledger', () => {
 
   it('an unrecorded node is UNPROVEN (undefined) — the fail-closed default after a restart', () => {
     // The whole cold-state contract: nothing recorded ⇒ the delivery gate must refuse. This is the
-    // state every node is in immediately after an app restart (re-attach records nothing).
+    // state every node is in immediately after an app restart, until the app attaches to its
+    // session and restores the owner from the signed record (pane-ownership-persistence.test.ts).
     expect(paneOwnerProject('never-spawned')).toBeUndefined()
   })
 

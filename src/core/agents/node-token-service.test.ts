@@ -21,6 +21,15 @@ import {
   seedRemoteNodeTokens,
   REMOTE_TOKEN_COALESCE_MS
 } from './node-token-service'
+import {
+  localTmuxOwnerBinding,
+  paneOwnerProject,
+  paneOwnershipSettled,
+  persistPaneOwner,
+  recordFreshSpawnOwner,
+  resetPaneOwnershipForTests,
+  restorePaneOwner
+} from './pane-ownership'
 
 /** The coalescing window is a real timer (see REMOTE_TOKEN_COALESCE_MS); wait it out. */
 const flushCoalesce = (): Promise<void> =>
@@ -373,5 +382,70 @@ describe('node token service — a node that leaves the canvas takes its token w
     initNodeTokens({ canvases: () => [{ nodes: [{ id: 'node-1' }] }] })
     initNodeTokens({ canvases: () => [] })
     expect(fs.readdirSync(nodeTokenDir())).toEqual(['node-1'])
+  })
+})
+
+/**
+ * The pane-ownership restart record (pane-ownership.ts, issue #1152) is keyed by the same node id
+ * and orphaned by the same paths as the token, so it rides the same sweep and the same narrow
+ * authority. A record removed by mistake costs that pane its proof after the next restart, so
+ * "missing from the canvas list" must never be enough here either.
+ */
+describe('node token service — a node that leaves the canvas takes its ownership record with it', () => {
+  const BINDING = localTmuxOwnerBinding('4242|$1|1700000000')
+  const recordCount = (): number => {
+    const records = path.join(dir, 'pane-owners')
+    return fs.existsSync(records) ? fs.readdirSync(records).length : 0
+  }
+  const restores = async (nodeId: string): Promise<boolean> => {
+    resetPaneOwnershipForTests()
+    return restorePaneOwner(nodeId, 'proj-1', BINDING, hookServer.nodeAuthSecretOrNull())
+  }
+  afterEach(async () => {
+    await paneOwnershipSettled()
+    resetPaneOwnershipForTests()
+  })
+
+  it('removes the record of an id that was there and now is not, and keeps the others', async () => {
+    const secret = await loadOrCreateNodeAuthSecret()
+    hookServer.setNodeAuthSecret(secret)
+    let live = [{ id: 'stays' }, { id: 'departs' }]
+    initNodeTokens({ canvases: () => [{ nodes: live }] })
+    await persistPaneOwner('stays', 'proj-1', BINDING, secret)
+    await persistPaneOwner('departs', 'proj-1', BINDING, secret)
+    // The pane may still be running this run: the sweep takes the FILE, not the live owner.
+    recordFreshSpawnOwner('departs', 'proj-1')
+    expect(recordCount()).toBe(2)
+
+    live = [{ id: 'stays' }]
+    refreshNodeTokens()
+    await paneOwnershipSettled()
+    expect(recordCount()).toBe(1)
+    expect(paneOwnerProject('departs')).toBe('proj-1')
+    expect(await restores('departs')).toBe(false)
+    expect(await restores('stays')).toBe(true)
+  })
+
+  it('never removes the record of an id it has not seen on a canvas this run', async () => {
+    // A record from a PREVIOUS run, for a node on a project this run has not read yet: exactly
+    // the record a restart is supposed to find.
+    const secret = await loadOrCreateNodeAuthSecret()
+    hookServer.setNodeAuthSecret(secret)
+    await persistPaneOwner('on-a-project-not-loaded-yet', 'proj-1', BINDING, secret)
+    initNodeTokens({ canvases: () => [{ nodes: [{ id: 'known' }] }] })
+    refreshNodeTokens()
+    refreshNodeTokens()
+    await paneOwnershipSettled()
+    expect(await restores('on-a-project-not-loaded-yet')).toBe(true)
+  })
+
+  it('removes nothing on the BOOT pass, however empty the index still is', async () => {
+    const secret = await loadOrCreateNodeAuthSecret()
+    hookServer.setNodeAuthSecret(secret)
+    initNodeTokens({ canvases: () => [{ nodes: [{ id: 'node-1' }] }] })
+    await persistPaneOwner('node-1', 'proj-1', BINDING, secret)
+    initNodeTokens({ canvases: () => [] })
+    await paneOwnershipSettled()
+    expect(await restores('node-1')).toBe(true)
   })
 })

@@ -1,6 +1,7 @@
 import { hookServer } from './hook-server'
 import { nodeAuthToken, isSafeNodeId } from './node-auth-token'
 import { writeNodeTokenFile, sweepNodeTokenFile, nodeTokenFilePresent } from './node-token-files'
+import { forgetPersistedPaneOwner } from './pane-ownership'
 
 type Canvases = () => Array<{ id?: string; nodes: Array<{ id: string }> }>
 let canvases: Canvases = () => []
@@ -336,6 +337,10 @@ function sweepDepartedNodes(live: ReadonlySet<string>): void {
     if (live.has(id)) continue
     seenNodeIds.delete(id)
     sweepToken(id)
+    // The pane-ownership restart record is keyed by the same id and orphaned by the same paths
+    // (pane-ownership.ts). Same evidence rule: only a node this run WATCHED leave. The in-memory
+    // owner is left alone, so a pane that is still running keeps its proof for this run.
+    void forgetPersistedPaneOwner(id)
   }
   for (const id of live) seenNodeIds.add(id)
 }

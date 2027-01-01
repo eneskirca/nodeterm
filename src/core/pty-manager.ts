@@ -114,7 +114,17 @@ import { controlInputPlan, remoteControlInputPlan } from './pane-input'
 import {
   recordFreshSpawnOwner,
   forgetPaneOwner,
-  shouldRecordOwnership
+  shouldRecordOwnership,
+  claimPaneOwnerRecord,
+  forgetPersistedPaneOwner,
+  localTmuxOwnerBinding,
+  paneOwnerProject,
+  parseTmuxGeneration,
+  persistPaneOwner,
+  restorePaneOwner,
+  sshOwnerBinding,
+  SESSION_HOST_OWNER_BINDING,
+  TMUX_GENERATION_FORMAT
 } from './agents/pane-ownership'
 import { PANE_OWNER_FMT, foregroundArgvArgs, paneOwnerFrom, parseCombinedPaneOwner, parsePaneOwner } from './agents/pane-owner'
 import { binariesFor, isAgentPane, type PaneOwner } from '../shared/agents/pane-owner-predicate'
@@ -805,6 +815,41 @@ function releaseSpawnSlotOnOutput(session: Session | undefined, release: SpawnSl
     // A pty that cannot be listened to is one we cannot pace against; do not hold the queue for it.
     release()
   }
+}
+
+/**
+ * Run `then` once, on the first byte this session's pty produces. For a tmux client that byte is
+ * the attach painting, so the session it names exists by then. A pty that never speaks never runs
+ * it, and one that cannot be listened to is skipped: both leave the caller's work undone, which
+ * for the ownership record means "unproven after the next restart".
+ */
+function afterFirstOutput(session: Session, then: () => void): void {
+  let ran = false
+  let sub: { dispose?: () => void } | undefined
+  try {
+    sub = session.proc.onData(() => {
+      if (ran) return
+      ran = true
+      sub?.dispose?.()
+      then()
+    }) as { dispose?: () => void } | undefined
+    // A pty that spoke before `onData` returned has no subscription to drop yet: drop it now.
+    if (ran) sub?.dispose?.()
+  } catch {
+    /* see above */
+  }
+}
+
+/**
+ * Which kind of restart record a session can carry (`agents/pane-ownership.ts`), or null for one
+ * that gets none: a plain shell dies with the app, and a Zellij session stays unproven across a
+ * restart as before.
+ */
+function paneOwnerBackend(session: Session): 'tmux' | 'ssh' | 'session-host' | null {
+  if (session.sshRemote) return 'ssh'
+  if (session.sessionHost) return 'session-host'
+  if (session.zellij) return null
+  return session.tmuxBacked ? 'tmux' : null
 }
 
 /**
@@ -3242,13 +3287,6 @@ export class PtyManager {
     // Before the first `await` below: from here until this create answers, nobody can be listening.
     this.holdOutputForCreate(hold, sessionId, spawned)
     if (spawnSlot) releaseSpawnSlotOnOutput(spawned, spawnSlot)
-    // PANE OWNERSHIP (agent messaging, PR #237 fix round 2): record the OWNING project of a pane
-    // this process just GENUINELY spawned. Gated on `fresh` — an attach/co-attach to a session
-    // someone else spawned (incl. an app-restart re-attach) leaves the pane UNPROVEN, so a second
-    // project that merely opens another's node id cannot claim it. The owner is the renderer's
-    // machine-local project id, never the git-shared file id. See `agents/pane-ownership.ts`.
-    if (shouldRecordOwnership(fresh, options.persistKey, options.ownerProjectId))
-      recordFreshSpawnOwner(options.persistKey as string, options.ownerProjectId)
     if (warmWindowsBackend === 'tmux') {
       // The first strict probe deliberately preceded profile resolution. Recheck after launching
       // attach-only: if the named session disappeared in that window, never return the transient
@@ -3318,15 +3356,25 @@ export class PtyManager {
     // its cwd above; a plain shell has no session that outlived anything; an SSH-remote session's
     // cwd lives on the host (its probe would need a remote round trip — deliberately out of v1).
     // Failure/unknowable ⇒ absent ⇒ no banner: the flag is only ever raised on tmux's own answer.
-    const staleCwd =
+    // PANE OWNERSHIP (agent messaging, PR #237 fix round 2; restart record, issue #1152). Decided
+    // HERE and not at the spawn, because only here is `fresh` the backend's own word: for a
+    // session-host node it was a placeholder `true` until `ready` answered above, and recording on
+    // the placeholder gave a warm attach the ownership a fresh spawn earns. A fresh spawn records
+    // the owner in memory in this same tick and writes its record in the background; a warm attach
+    // may restore the owner from that record, which is awaited so the create's answer means "as
+    // proven as it will get". See `settlePaneOwner` and `agents/pane-ownership.ts`.
+    const ownerSettled = this.settlePaneOwner(options, spawned, fresh)
+    const [staleCwd] = await Promise.all([
       !fresh &&
       tmuxBacked &&
       !options.sshRemote &&
       !spawned?.sessionHost &&
       !spawned?.zellij &&
       options.persistKey
-        ? await this.paneCwdStale(options.persistKey)
-        : false
+        ? this.paneCwdStale(options.persistKey)
+        : false,
+      ownerSettled
+    ])
     return {
       sessionId,
       fresh,
@@ -3342,6 +3390,110 @@ export class PtyManager {
       ...(staleCwd ? { staleCwd: true as const } : {}),
       ...(screen ? { screen } : {}),
       ...(spawned?.scrollbackSeeded && fresh ? { scrollbackSeeded: true as const } : {})
+    }
+  }
+
+  /**
+   * Pane ownership for the session a create just produced (`agents/pane-ownership.ts`).
+   *
+   * FRESH (this create brought the session into being): record the owner in memory now, exactly as
+   * before, then write the signed restart record without holding the create up. For a local tmux
+   * session the record carries the session's generation, read with ONE `display-message` after the
+   * tmux client's first output, the earliest moment the session is known to exist; the spawn itself
+   * (`new-session -A`) is untouched. A backend with no record (a plain shell, Zellij) and a
+   * generation that could not be read both REMOVE the older record instead: it described a
+   * session this spawn replaced. So does a fresh spawn whose caller names no project.
+   *
+   * WARM (an attach to a session that already existed — an app restart, a remount): never records.
+   * It restores the owner only from a record that verifies for this node, the project making this
+   * call, and the session as it is NOW. Skipped when this run already proved the node.
+   *
+   * THE RACE THIS INHERITS, unchanged: `fresh` is an absence probe answered before the spawn, and
+   * `new-session -A` attaches without saying so when another process created the name in between.
+   * That attach is then recorded as a fresh spawn, in memory as it always was and now in a record
+   * bound to that session's generation. Creates in THIS process are serialized per node id
+   * (`inflight`), so the other creator is another process of the same OS user on the same socket.
+   *
+   * Never throws: an ownership failure must not fail a terminal.
+   */
+  private settlePaneOwner(
+    options: PtyCreateOptions,
+    spawned: Session | undefined,
+    fresh: boolean
+  ): Promise<void> {
+    const nodeId = options.persistKey
+    const projectId = options.ownerProjectId
+    if (!nodeId || !spawned) return Promise.resolve()
+    if (!projectId) {
+      // Nobody to record. A fresh spawn still replaced whatever session an older record described.
+      if (fresh) void forgetPersistedPaneOwner(nodeId)
+      return Promise.resolve()
+    }
+    const secret = hookServer.nodeAuthSecretOrNull()
+    const backend = paneOwnerBackend(spawned)
+    const fixedBinding =
+      backend === 'ssh' && spawned.sshRemote
+        ? sshOwnerBinding(spawned.sshRemote.conn)
+        : backend === 'session-host'
+          ? SESSION_HOST_OWNER_BINDING
+          : undefined
+    if (shouldRecordOwnership(fresh, nodeId, projectId)) {
+      recordFreshSpawnOwner(nodeId, projectId)
+      const claim = claimPaneOwnerRecord(nodeId)
+      const write = (binding: string | undefined): void => {
+        void persistPaneOwner(nodeId, projectId, binding, secret, claim).catch(() => false)
+      }
+      if (backend === 'tmux') {
+        afterFirstOutput(spawned, () => {
+          void this.localTmuxGeneration(nodeId).then((generation) =>
+            write(generation ? localTmuxOwnerBinding(generation) : undefined)
+          )
+        })
+      } else write(fixedBinding)
+      return Promise.resolve()
+    }
+    if (fresh || !backend || paneOwnerProject(nodeId)) return Promise.resolve()
+    const restored =
+      backend === 'tmux'
+        ? this.localTmuxGeneration(nodeId).then((generation) =>
+            restorePaneOwner(
+              nodeId,
+              projectId,
+              generation ? localTmuxOwnerBinding(generation) : undefined,
+              secret
+            )
+          )
+        : restorePaneOwner(nodeId, projectId, fixedBinding, secret)
+    return restored.then(
+      () => undefined,
+      () => undefined
+    )
+  }
+
+  /**
+   * The generation of this node's LOCAL tmux session as it is right now, or undefined when it
+   * could not be read. Exact target and strict parsing are both load-bearing: a bare name
+   * prefix-matches a longer live session, and an exact miss exits 0 with the fields empty.
+   */
+  private async localTmuxGeneration(persistKey: string): Promise<string | undefined> {
+    if (!this.tmuxPath) return undefined
+    try {
+      const { stdout } = await runAsync(
+        this.tmuxPath,
+        [
+          '-L',
+          TMUX_SOCKET,
+          'display-message',
+          '-p',
+          '-t',
+          exactPaneTarget(sessionName(persistKey)),
+          TMUX_GENERATION_FORMAT
+        ],
+        { timeout: PROBE_TIMEOUT_MS }
+      )
+      return parseTmuxGeneration(stdout)
+    } catch {
+      return undefined
     }
   }
 
@@ -7845,6 +7997,8 @@ export class PtyManager {
     // genuine respawn re-records it; until then the id is unproven, which fails closed for
     // messaging (agents/pane-ownership.ts). Safe on either intent: recycle's respawn overwrites.
     forgetPaneOwner(persistKey)
+    // And its restart record with it: a record must never outlive the session it vouches for.
+    void forgetPersistedPaneOwner(persistKey)
     // The tmux session is about to be killed, so everything attached to it goes now: a shadow would
     // otherwise linger until tmux dropped its client, and what we remembered about the released
     // session describes a pane that is about to stop existing.

@@ -2986,6 +2986,23 @@ An unrelated active canvas is not saved for a background message. Server control
 its nodes through the authoritative store; the renderer barrier is a desktop concern. Mobile is
 not an agent-message sender.
 
+**Pane ownership survives an app restart through a signed record; an attach still never mints it**
+(`core/agents/pane-ownership.ts`, issue #1152). A fresh spawn records the owner in memory and writes
+`<userData>/pane-owners/<sha256(nodeId)>.json` (0600, `writeFileAtomic`): node, project, a BINDING,
+and an HMAC under a key derived from the node-auth secret for this purpose only. A warm attach
+restores the owner only when the record verifies for this node, the project making the create call
+and the binding measured NOW. Bindings: local tmux `tmux|<server pid>|<session id>|<created>` (one
+asynchronous `display-message` after the client's first output or after the attach, never on the
+spawn path; `new-session -A` is untouched); SSH `ssh|<user>@<host>:<port>` and the session host a
+constant, both WITHOUT a generation (so a record there also vouches for a later session of that
+name created by another machine on the same remote account); a plain shell and Zellij get none. A
+new backend owes a binding or stays unproven, and no pane-level field (`pane_id`, `pane_pid`) goes
+into one: the active pane changes on a split or a respawn. Ownership is decided AFTER the session
+host's `ready` (`fresh` is a placeholder before it). The record goes with a delete, a recycle, and
+a node that leaves every canvas (`sweepDepartedNodes`). Unchanged: a session another process
+creates between the absence probe and `new-session -A` is recorded as a fresh spawn. Server Edition:
+same record, but its messaging also needs the per-run creator ledger. Mobile: N/A.
+
 **A `send` to a node that has not STARTED yet is queued, not refused** (`targetNotStarted`,
 `agent-messaging.ts`). A node opened into a project that is not on screen without `--run-now`
 exists only as a held launch until the project is viewed, so no spawn has recorded its pane owner.
@@ -6689,10 +6706,12 @@ command-bearing opens; this does not add a human-confirm dialog or change mobile
   answer; (4) the default is forbidden to the `settings` verb (a grant over every project, clones
   included). **This does not trip the `project-capabilities.ts` header's trigger**: the notice is not
   dropped, and what the default answers is absence, whose value lives in machine-local settings.json.
-  **Why it ships OFF:** `core/agents/pane-ownership.ts` records a pane's owner only on a FRESH spawn,
-  so after an app restart or update every surviving pane is `unproven-target-owner` and refused —
-  "on by default" would be false after every restart. The flip is a separate one-line change that
-  waits for a cross-restart ownership proof (#659's signed record is the candidate). Settings →
+  **Why it ships OFF:** it waited for a cross-restart ownership proof, because
+  `core/agents/pane-ownership.ts` recorded a pane's owner only on a FRESH spawn and every pane that
+  survived an app restart was refused `unproven-target-owner`. That proof exists since issue #1152
+  (the signed record, taken from #659): complete for local tmux, without a generation for SSH
+  projects and the session host, none for Zellij. The flip is still a separate one-line change and
+  a separate decision. Settings →
   Agents shows the machine switch, and the per-project row is a three-way choice (default / on /
   off) plus "On in <project> (this machine's default)" — a two-position switch cannot draw absence.
   Downgrade: a pre-default build writes `false` back as a deleted field, which this build then reads
@@ -11940,10 +11959,11 @@ What a restart MEANS, per fact — decided beside each fact, stated in its heade
     agent in the pane — ends it `targetGone` with nothing typed; an entry with no recorded session is
     refused the same way; a target that has not named a session yet WAITS (TTL running). In-run
     entries are unchanged.
-  - **The whole gate chain still runs at flush.** Consequence to know: after an app restart where tmux
-    survived, pane ownership is unproven (`pane-ownership.ts` records only on a fresh spawn), so the
-    first flush is refused `notPermitted` and the sender is TOLD — still strictly better than the
-    silent loss it replaces. After a machine reboot the cold-restored pane is a fresh spawn, so a
+  - **The whole gate chain still runs at flush.** Consequence to know: after an app restart where the
+    session survived, the pane is proven again only once the app has ATTACHED to it and found the
+    record its spawn left (`pane-ownership.ts`); a flush before that attach, or for a session with
+    no usable record, is refused `notPermitted` and the sender is TOLD — still strictly better than
+    the silent loss it replaces. After a machine reboot the cold-restored pane is a fresh spawn, so a
     message for a session that resumed under its old id delivers. The Server Edition's creator
     ledger is process-local too, so a restored message there is refused `caller-not-owner`.
   - **Never replayed into a pane**: a board comment (only the local user, typing in THIS app, may

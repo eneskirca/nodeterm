@@ -2272,7 +2272,8 @@ app.whenReady().then(async () => {
       (id) => workspaceStore.capabilityProjectFor(id),
       () => settingsStore.get()
     ),
-    // Runtime pane ownership: which project actually SPAWNED the target's pane this run
+    // Pane ownership: which project actually SPAWNED the target's pane, this run or (restored
+    // from this installation's signed record when the app reattached) an earlier one
     // (core/agents/pane-ownership.ts). The gate trusts this over the attacker-writable store to
     // decide whose grant applies; unproven ⇒ refused (PR #237 fix round 2).
     paneOwnerProject: (id) => paneOwnerProject(id),
