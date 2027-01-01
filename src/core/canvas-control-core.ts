@@ -164,7 +164,9 @@ function issueBindingDocLines(): string[] {
     '  `#N` means the repository this project\'s kanban board syncs with; with no repository configured it is',
     '  refused — pass `owner/repo#N`. The value must be exactly `owner/repo#N` or `#N`: anything else is refused,',
     '  never repaired. With `--prompt-file` the file is the whole brief, so name the issue in it.',
-    '  `--dry-run` reports the resolved reference.',
+    '  `--dry-run` reports the resolved reference. `--allow-draft-pr` (only with `--issue`) replaces the',
+    '  prompt\'s pull-request limit: the session may open a draft pull request and mark it ready for review,',
+    '  never merge it; never closing the issue and the comment rule stay unchanged.',
     '- A worktree per issue is two calls — what the board\'s "Start with agent in a new worktree" does:',
     `  \`open-worktree --branch ${exampleBranch}\` (\`issue-<N>-\` then the title in lower-case ASCII letters,`,
     `  digits and \`-\`, at most ${ISSUE_BRANCH_SLUG_MAX} characters), then`,
@@ -705,9 +707,16 @@ function requestIdDocLines(): string[] {
  * verb gives the flag a meaning, so it is refused rather than silently ignored. What `#N` RESOLVES to
  * is each shell's own question — only the shell knows the project's repository — and both answer it
  * with the same `resolveIssueArg`, which re-parses: this gate is the early half, never the only one.
+ * `--allow-draft-pr` (#1457) only changes an issue session's launch prompt, so it is refused on any
+ * verb without `--issue` (a silently ignored flag reads as success to the caller that passed it).
  */
 export function issueFlagRefusal(verb: string, args: Record<string, string | undefined>): string | null {
-  if (args.issue === undefined) return null
+  const allowDraftPr = args['allow-draft-pr'] !== undefined
+  if (args.issue === undefined) {
+    return allowDraftPr
+      ? `${verb}: --allow-draft-pr applies only to open-agent / open-claude with --issue (it changes the issue session's pull-request limit)`
+      : null
+  }
   if (verb !== 'open-agent' && verb !== 'open-claude') {
     return `${verb}: --issue applies only to open-agent / open-claude (an agent session reads the issue itself)`
   }
@@ -913,8 +922,8 @@ export function buildCanvasControlInstructions(shimPath: string): string {
     '  place and size — see `list --geometry` below). Start here when you need a node id.',
     '- `help` — print the verb list. Answered by the shim itself, so it works even if the app is down.',
     '- `open-terminal [--count N] [--cwd P] [--cmd C] [--group <id>] [--after <id,id>] [--after-success <id,id>] [--success-deadline <90m|12h|3d>] [--after-pr <N:checks|N:merged>] [--pr-deadline <90m|12h|3d>] [--project <id>] [--run-now]` — open N plain terminals. `--cmd` requires verified node identity.',
-    '- `open-claude [--count N] [--cwd P] [--prompt T | --prompt-file F] [--model M] [--group <id>] [--after <id,id>] [--after-success <id,id>] [--success-deadline <90m|12h|3d>] [--after-pr <N:checks|N:merged>] [--pr-deadline <90m|12h|3d>] [--project <id>] [--issue <owner/repo#N | #N>] [--run-now]` — open N Claude sessions.',
-    `- \`open-agent --agent ${agentChoices} [--count N] [--cwd P] [--prompt T | --prompt-file F] [--model M] [--group <id>] [--after <id,id>] [--after-success <id,id>] [--success-deadline <90m|12h|3d>] [--after-pr <N:checks|N:merged>] [--pr-deadline <90m|12h|3d>] [--project <id>] [--issue <owner/repo#N | #N>] [--run-now]\` — open`,
+    '- `open-claude [--count N] [--cwd P] [--prompt T | --prompt-file F] [--model M] [--group <id>] [--after <id,id>] [--after-success <id,id>] [--success-deadline <90m|12h|3d>] [--after-pr <N:checks|N:merged>] [--pr-deadline <90m|12h|3d>] [--project <id>] [--issue <owner/repo#N | #N>] [--allow-draft-pr] [--run-now]` — open N Claude sessions.',
+    `- \`open-agent --agent ${agentChoices} [--count N] [--cwd P] [--prompt T | --prompt-file F] [--model M] [--group <id>] [--after <id,id>] [--after-success <id,id>] [--success-deadline <90m|12h|3d>] [--after-pr <N:checks|N:merged>] [--pr-deadline <90m|12h|3d>] [--project <id>] [--issue <owner/repo#N | #N>] [--allow-draft-pr] [--run-now]\` — open`,
     '  any agent CLI. `--group` parents the node(s) into a group frame; a worktree-bound group also',
     '  hands its worktree path down as the cwd. `--after <id,id>` opens the node ARMED: it does not',
     '  start until every listed station has finished a turn SUCCESSFULLY. It is',
@@ -1493,8 +1502,8 @@ Verbs:
 - \`help\` — print the verb list. The shim answers this itself, without reaching the app, so it
   is also what to run when you are unsure whether the control endpoint is alive.
 - \`open-terminal [--count N] [--cwd P] [--cmd C] [--group <id>] [--after <id,id>] [--after-success <id,id>] [--success-deadline <90m|12h|3d>] [--after-pr <N:checks|N:merged>] [--pr-deadline <90m|12h|3d>] [--project <id>] [--run-now]\` — open N plain terminals (default 1). \`--cmd\` requires verified node identity.
-- \`open-claude [--count N] [--cwd P] [--prompt T | --prompt-file F] [--model M] [--group <id>] [--after <id,id>] [--after-success <id,id>] [--success-deadline <90m|12h|3d>] [--after-pr <N:checks|N:merged>] [--pr-deadline <90m|12h|3d>] [--project <id>] [--issue <owner/repo#N | #N>] [--run-now]\` — open N Claude sessions (default 1).
-- \`open-agent --agent ${agentChoices} [--count N] [--cwd P] [--prompt T | --prompt-file F] [--model M] [--group <id>] [--after <id,id>] [--after-success <id,id>] [--success-deadline <90m|12h|3d>] [--after-pr <N:checks|N:merged>] [--pr-deadline <90m|12h|3d>] [--project <id>] [--issue <owner/repo#N | #N>] [--run-now]\` — open N sessions of any agent CLI.
+- \`open-claude [--count N] [--cwd P] [--prompt T | --prompt-file F] [--model M] [--group <id>] [--after <id,id>] [--after-success <id,id>] [--success-deadline <90m|12h|3d>] [--after-pr <N:checks|N:merged>] [--pr-deadline <90m|12h|3d>] [--project <id>] [--issue <owner/repo#N | #N>] [--allow-draft-pr] [--run-now]\` — open N Claude sessions (default 1).
+- \`open-agent --agent ${agentChoices} [--count N] [--cwd P] [--prompt T | --prompt-file F] [--model M] [--group <id>] [--after <id,id>] [--after-success <id,id>] [--success-deadline <90m|12h|3d>] [--after-pr <N:checks|N:merged>] [--pr-deadline <90m|12h|3d>] [--project <id>] [--issue <owner/repo#N | #N>] [--allow-draft-pr] [--run-now]\` — open N sessions of any agent CLI.
   \`--group\` parents the node(s) into an existing group frame; a worktree-bound group also
   hands its worktree path down as the cwd.
   \`--after <id,id>\` opens the node **armed**: it does NOT start yet, and launches itself once

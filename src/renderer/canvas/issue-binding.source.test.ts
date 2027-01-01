@@ -90,7 +90,11 @@ describe('--issue in the desktop control dispatch', () => {
     // The one function allowed to turn a reference into text, used at the one place the open
     // prompt is decided (`openPrompt`, which also spills it when long — #706).
     const body = code(between('const openPrompt:', 'if (verb === \'send\''))
-    expect(body).toMatch(/prompt: issueRefPre \? issueLaunchPrompt\(issueRefPre, args\.prompt\) : args\.prompt/)
+    expect(body).toMatch(
+      /prompt: issueRefPre\s*\?\s*issueLaunchPrompt\(issueRefPre, args\.prompt, \{ allowDraftPr: allowDraftPrRequested\(args\) \}\)\s*:\s*args\.prompt/
+    )
+    // `--allow-draft-pr` (#1457) reaches the prompt through the shared presence-flag reader.
+    expect(body).toContain('allowDraftPrRequested(args)')
   })
 
   it('no path splices the raw --issue value into a prompt or a launch line', () => {

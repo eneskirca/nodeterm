@@ -219,8 +219,18 @@ export function issueRefFromHtmlUrl(htmlUrl: unknown, expectedNumber: number): I
  * backslash of its own, so it stays inert even outside the single quotes the assembler wraps it in. `extra` (a caller's own `--prompt`)
  * becomes the task and follows the issue line — never before it, so an extra that begins with `/`
  * cannot turn the whole prompt into a slash command.
+ *
+ * `opts.allowDraftPr` (canvas-control `--allow-draft-pr`, issue #1457) replaces the
+ * pull-request prohibition with an explicit permission to open a draft pull request and mark it
+ * ready for review — for an orchestrator whose issue-bound worker is meant to deliver a draft PR.
+ * "Never close the issue" and "Never merge it" stay, and the issue-comment limit is unchanged.
+ * Absent or false keeps the prompt byte-identical.
  */
-export function issueLaunchPrompt(ref: unknown, extra?: string): string | undefined {
+export function issueLaunchPrompt(
+  ref: unknown,
+  extra?: string,
+  opts?: { allowDraftPr?: boolean }
+): string | undefined {
   const r = normalizeIssueRef(ref)
   if (!r) return undefined
   const slug = `${r.owner}/${r.repo}`
@@ -243,8 +253,15 @@ export function issueLaunchPrompt(ref: unknown, extra?: string): string | undefi
       : `Then work on it: investigate, plan and implement the fix in this working tree.`,
     // The hard limits, stated to the session itself (the skill says the same to agents that load
     // it, but a session started from the board may never read the skill before it acts).
-    `Never close the issue. Do not post issue comments or open pull requests unless the user asks ` +
-      `for that in this session: end instead with a proposed comment the user can post.`
+    // `--allow-draft-pr` (#1457) pre-authorises a draft pull request — the worker's brief may ask
+    // for one, but the issue-session prompt is the first user message and overrides a brief file —
+    // while keeping "never merge" and "never close the issue".
+    opts?.allowDraftPr
+      ? `Never close the issue. You may open a draft pull request and mark it ready for review. ` +
+          `Never merge it. Do not post issue comments unless the user asks for that in this ` +
+          `session: end instead with a proposed comment the user can post.`
+      : `Never close the issue. Do not post issue comments or open pull requests unless the user asks ` +
+          `for that in this session: end instead with a proposed comment the user can post.`
   ].join(' ')
 }
 

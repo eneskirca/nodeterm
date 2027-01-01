@@ -228,6 +228,14 @@ describe('the control shim translates flags', () => {
     }
   })
 
+  it('--allow-draft-pr rides as a valueless flag anywhere on the line (#1457)', () => {
+    expect(run(['open-agent', '--allow-draft-pr', '--agent', 'claude', '--issue', '#1'])).toEqual([
+      'arg.allow-draft-pr=',
+      'arg.agent=claude',
+      'arg.issue=#1'
+    ])
+  })
+
   it('run takes its node positionally, like rename (#925)', () => {
     expect(run(['run', 'n7'])).toEqual(['arg.node=n7'])
   })

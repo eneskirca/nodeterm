@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { DRY_RUN_VERBS, dryRunRequested, dryRunRefusal, flagRequested, runNowRequested } from './control-verbs'
+import { DRY_RUN_VERBS, allowDraftPrRequested, dryRunRequested, dryRunRefusal, flagRequested, runNowRequested } from './control-verbs'
 
 describe('dryRunRequested', () => {
   it('absent means no dry run', () => {
@@ -59,6 +59,18 @@ describe('runNowRequested (#925)', () => {
   })
   it('only an explicit false|no|0 turns it off', () => {
     for (const v of ['false', 'NO', '0', ' 0 ']) expect(runNowRequested({ 'run-now': v })).toBe(false)
+  })
+})
+
+describe('allowDraftPrRequested (#1457)', () => {
+  it('reads presence as on, like --run-now', () => {
+    expect(allowDraftPrRequested({})).toBe(false)
+    expect(allowDraftPrRequested({ 'allow-draft-pr': '' })).toBe(true)
+    expect(allowDraftPrRequested({ 'allow-draft-pr': '1' })).toBe(true)
+    expect(allowDraftPrRequested({ 'allow-draft-pr': 'yes' })).toBe(true)
+  })
+  it('only an explicit false|no|0 turns it off', () => {
+    for (const v of ['false', 'NO', '0', ' 0 ']) expect(allowDraftPrRequested({ 'allow-draft-pr': v })).toBe(false)
   })
 })
 

@@ -116,6 +116,16 @@ export function runNowRequested(args: Record<string, string | undefined>): boole
 }
 
 /**
+ * Is `--allow-draft-pr` on (#1457)? Presence means yes, exactly like `--run-now`: the shim encodes
+ * a valueless flag as an empty string, and only an explicit false|no|0 turns it off. Only
+ * `open-agent` / `open-claude` with `--issue` read it; the shape gate (`issueFlagRefusal`) refuses
+ * it anywhere else.
+ */
+export function allowDraftPrRequested(args: Record<string, string | undefined>): boolean {
+  return flagRequested(args, 'allow-draft-pr')
+}
+
+/**
  * Is a presence flag (`--run-now`, `--notify-opener`) on? The shim encodes a valueless flag as an
  * empty string, so presence means yes; only an explicit `false|no|0` turns it off. ONE reader for
  * every such flag, so two verbs cannot disagree about what `--flag no` means.

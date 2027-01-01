@@ -874,6 +874,7 @@ import { chordHeld, isHoldChord, isModifierEventKey, matchesShortcut } from '@sh
 // while the gating lived in two hand-written blocks here, so the set decided nothing.
 import {
   isDestructiveVerb,
+  allowDraftPrRequested,
   dryRunRequested,
   runNowRequested,
   RUN_NOW_AFTER_REFUSAL
@@ -13413,7 +13414,10 @@ export function Canvas() {
               {
                 // An issue-bound session's prompt is the REFERENCE line, with the caller's own
                 // `--prompt` after it. `--prompt-file` is the whole brief and passes through.
-                prompt: issueRefPre ? issueLaunchPrompt(issueRefPre, args.prompt) : args.prompt,
+                // `--allow-draft-pr` (#1457) lets the issue session open a draft PR (never merge).
+                prompt: issueRefPre
+                  ? issueLaunchPrompt(issueRefPre, args.prompt, { allowDraftPr: allowDraftPrRequested(args) })
+                  : args.prompt,
                 promptFile: openPromptFileArg,
                 localFs: !openProjectPre?.ssh
               },
