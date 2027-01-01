@@ -61,6 +61,7 @@ import { drainSessionHostTransport, writeSessionHostFrame } from './socket-flow'
 import { SessionHostSocketRequestQueue } from './socket-request-queue'
 import { trySessionHostHello } from './hello-probe'
 import { killHostSession } from './kill-session'
+import { releaseWindowsConoutWorker } from '../core/windows-conout-worker'
 import { clampEmulatorScrollback } from '../shared/scrollback'
 import { sleep } from '../shared/sleep'
 
@@ -509,6 +510,13 @@ async function main(): Promise<void> {
     session.proc.onExit(({ exitCode }) => {
       session.observeProcessExit(exitCode)
       void endSession(session, exitCode)
+      // node-pty leaves the terminal's output Worker thread running after every Windows exit
+      // (natural exit, taskkill release, kill of a quiet shell). Each holds ~11 MB and a thread
+      // for the life of this process; enough of them exhausted the heap and ended every session.
+      // onExit is the output socket closing, so nothing can still need the worker.
+      void releaseWindowsConoutWorker(session.proc).then((result) => {
+        if (result === 'failed') log(`conout worker release failed name=${session.name}`)
+      })
     })
   }
 

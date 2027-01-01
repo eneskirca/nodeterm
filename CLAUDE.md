@@ -186,6 +186,23 @@ is unpatched, not your code** — run `npm run rebuild`. It deliberately does no
 or handles (that is environment-dependent); it checks the source the native module is built from.
 Upstream: the darwin leg tracks microsoft/node-pty#950; the Windows leg has no upstream issue yet.
 When a leg's fix lands upstream, delete that leg (and the whole script + test once both are gone).
+
+**node-pty's Windows output Worker is OURS to stop** (`core/windows-conout-worker.ts`). node-pty 1.1.0
+drains every Windows terminal's output on a `worker_threads` Worker that keeps a named-pipe server
+listening, so it never ends by itself, and node-pty only terminates it on two narrow kill paths. A
+shell that exits by itself, a taskkilled tree (the host's kill) and a `kill()` of a quiet shell under
+the bundled ConPTY all left it running: about 11-12 MB and one thread per terminal, never returned.
+A session host that had run ~550 terminals over three days reached 6.3 GB and died with "JavaScript
+heap out of memory" while starting the next Worker, taking every session with it. Both pty `onExit`
+handlers (session host `wireSession`, `PtyManager`'s direct pty) call `releaseWindowsConoutWorker`;
+onExit is the output socket closing, so nothing can still need the Worker. Pinned at source level
+and by `src/session-host/conout-worker-leak.windows.test.ts`, which counts live Workers after real
+ConPTY terminals end by each path (windows-latest CI runs it), with a control that turns red when a
+node-pty upgrade starts stopping the Worker itself. Unlike the two patches above this is a run-time
+read of node-pty's private members, not an install-time patch, so `core/windows-conout-worker.test.ts`
+also pins those member names against the installed node-pty on every platform. It cannot reach a
+spawn that fails after node-pty created the Worker. Upstream: microsoft/node-pty#1025 (open);
+delete the helper and both call sites once an upgrade makes the control case fail.
 ```
 ```
 
