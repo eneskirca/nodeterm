@@ -534,7 +534,7 @@ note "    On each host: tmux -L nodeterm-rmt kill-server; rm -rf ~/.nodeterm  (t
 note "    script's agent-integration steps there if you used agents on that host)."
 note "  • The tmux/agent CLIs themselves (claude, codex, …) — nodeterm never owned them."
 if [ "$OS" != "Darwin" ]; then
-  # Both packages carry package.json's `name`, not the productName the app is installed
+  # The packages carry package.json's `name`, not the productName the app is installed
   # under: electron-builder's linuxPackageName is `node-terminal`, /opt/nodeterm is not.
   if command -v dpkg >/dev/null 2>&1 && dpkg -s node-terminal >/dev/null 2>&1; then
     note "  • The .deb package needs root to remove: sudo apt remove node-terminal"
@@ -544,6 +544,8 @@ if [ "$OS" != "Darwin" ]; then
     else
       note "  • The .rpm package needs root to remove: sudo rpm -e node-terminal"
     fi
+  elif command -v pacman >/dev/null 2>&1 && pacman -Q node-terminal >/dev/null 2>&1; then
+    note "  • The pacman package needs root to remove: sudo pacman -R node-terminal"
   fi
   note "  • If you used the AppImage, delete the nodeterm-*.AppImage file you downloaded."
 fi

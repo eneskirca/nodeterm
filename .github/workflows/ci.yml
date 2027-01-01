@@ -63,6 +63,62 @@ jobs:
       - name: Build (electron-vite)
         run: npm run build
 
+  # Linux arm64: the steps of `quality`, on a native arm64 runner of the same Ubuntu release.
+  # Keep it a separate job. A matrix on `quality` renames the `quality` check, and a branch rule
+  # that requires that name then waits forever.
+  quality-linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      # The arm64 image is not the x64 image. Many suites skip when a host tool is missing, so a
+      # missing tool gives a green job that tested less. This step fails and names the tool.
+      # Add a tool here when a test starts to skip on it.
+      # Not in the list: Chrome. The arm64 image does not have it, so the two layout suites
+      # (scripts/terminal-fit-layout.test.ts, scripts/usage-layout.test.ts) run on x64 only.
+      - name: Verify runner tools
+        run: |
+          missing=0
+          for t in sh tmux git curl ssh ssh-keygen python3 ss lsof cksum gcc g++ make; do
+            if p=$(command -v "$t"); then echo "$t: $p"; else echo "::error::$t is missing on this runner"; missing=1; fi
+          done
+          tmux -V
+          exit "$missing"
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Patch node-pty sources
+        run: node scripts/patch-node-pty.mjs
+
+      - name: Patch smart-whisper sources
+        run: node scripts/patch-smart-whisper.mjs
+
+      - name: Build node-pty and link esbuild
+        run: npm rebuild node-pty esbuild
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Tests
+        run: npm test
+
+      - name: Build (electron-vite)
+        run: npm run build
+
+      # The release compiles these modules for Electron on arm64. Compile them here too: a compile
+      # failure then shows on the pull request, not on the release tag.
+      # Keep this step last. It replaces the node-pty build that the tests load.
+      # `-o`, not `-w`: `-w` also builds cpu-features, and its gyp input comes from an install
+      # script that `--ignore-scripts` skipped.
+      - name: Compile native modules for Electron
+        run: npx electron-rebuild -f -o node-pty,smart-whisper
+
   # Windows is becoming a supported target (extraction from #276). The full suite still contains
   # POSIX-shaped fixtures (/bin/sh, AF_UNIX binds), so this job runs the suites whose behaviour is
   # platform-dependent and worth proving on the real platform — the atomic-write retry exists FOR
