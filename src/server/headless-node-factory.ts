@@ -4,6 +4,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import path from 'node:path'
 
 import { publishCanvasMutation } from '../core/canvas-sync'
+import { issueFlagRefusal } from '../core/canvas-control-core'
 import { contentOf, diffContent, type CanvasContent } from '../shared/canvas-content'
 import { groupsFirst } from '../shared/node-order'
 import { launchHeadless } from '../core/headless-launch'
@@ -40,7 +41,7 @@ import { ownedAccountId } from '../shared/agents/account-binding'
 import type { AgentState, NormalizedAgentEvent } from '../shared/agents/normalize'
 import { oneLine } from '../shared/one-line'
 import { rootPositionWith } from '../shared/root-position'
-import { RUN_NOW_AFTER_REFUSAL, runNowRequested } from '../shared/control-verbs'
+import { RUN_NOW_AFTER_REFUSAL, allowDraftPrRequested, runNowRequested } from '../shared/control-verbs'
 import {
   RUN_NOW_AFTER_SUCCESS_REFUSAL,
   normalizeSuccessWaitHold,
@@ -1434,10 +1435,16 @@ export class HeadlessNodeFactory {
               'project',
               'model',
               'issue',
+              'allow-draft-pr',
               'run-now'
             ])
       )
       if (flagError) return { ok: false, error: `${verb}: ${flagError}` }
+      // The shared `--issue` / `--allow-draft-pr` shape gate (also run by `parseControlRequest`
+      // before this factory is called) — re-checked here so a direct factory call cannot silently
+      // ignore `--allow-draft-pr` without `--issue`.
+      const issueFlagError = issueFlagRefusal(verb, args)
+      if (issueFlagError) return { ok: false, error: issueFlagError }
       // "Start now" and "start when X is done" contradict each other: refused in the desktop's
       // words, before anything is created, rather than silently opening an armed node.
       if (runNowRequested(args) && args.after) return { ok: false, error: RUN_NOW_AFTER_REFUSAL }
@@ -1582,7 +1589,10 @@ export class HeadlessNodeFactory {
             {
               agentId: agentId as AgentId,
               // An issue-bound session's first prompt is the REFERENCE line, never the issue's text.
-              initialPrompt: issueRef ? issueLaunchPrompt(issueRef, args.prompt) : args.prompt,
+              // `--allow-draft-pr` (#1457) lets the issue session open a draft PR (never merge).
+              initialPrompt: issueRef
+                ? issueLaunchPrompt(issueRef, args.prompt, { allowDraftPr: allowDraftPrRequested(args) })
+                : args.prompt,
               permissionMode,
               sessionId: mintedSessionId,
               sessionIdFlagSupported,

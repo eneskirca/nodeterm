@@ -199,6 +199,32 @@ describe('Server Edition open-agent --issue', () => {
     )
   })
 
+  it('--allow-draft-pr with --issue lets the worker open a draft PR, never merge it (#1457)', async () => {
+    await seed(true)
+    const reply = await factory.openAgent(
+      'term-source',
+      { agent: 'claude', issue: 'o/r#7', 'allow-draft-pr': '' },
+      true
+    )
+    expect(reply.ok).toBe(true)
+    expect(pty.sends[0].text).toContain('You may open a draft pull request and mark it ready for review.')
+    expect(pty.sends[0].text).toContain('Never merge it.')
+    expect(pty.sends[0].text).toContain('Never close the issue.')
+    expect(pty.sends[0].text).not.toContain('open pull requests unless the user asks')
+  })
+
+  it('refuses --allow-draft-pr without --issue, opening nothing', async () => {
+    await seed(true)
+    const reply = await factory.openAgent('term-source', { agent: 'claude', 'allow-draft-pr': '' }, true)
+    expect(reply.ok).toBe(false)
+    expect(reply.error).toBe(
+      "open-agent: --allow-draft-pr applies only to open-agent / open-claude with --issue " +
+        "(it changes the issue session's pull-request limit)"
+    )
+    expect(pty.creates).toEqual([])
+    expect(pty.sends).toEqual([])
+  })
+
   it('asks for the board repository only after the identity, source and target gates', async () => {
     await seed(true)
     // An unverified caller, a caller naming a project that is not its own, and a source that is

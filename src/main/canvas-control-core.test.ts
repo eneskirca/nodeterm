@@ -1421,6 +1421,26 @@ describe('--issue: GitHub issue-bound sessions', () => {
     expect(parseControlRequest('assign', { node: 'n1', issue: '#1' })).toHaveProperty('error')
   })
 
+  it('accepts --allow-draft-pr with --issue on the two agent-open verbs (#1457)', () => {
+    expect(parseControlRequest('open-agent', { agent: 'claude', issue: '#1', 'allow-draft-pr': '' })).toEqual({
+      verb: 'open-agent',
+      args: { agent: 'claude', issue: '#1', 'allow-draft-pr': '' }
+    })
+    expect(parseControlRequest('open-claude', { issue: 'o/r#2', 'allow-draft-pr': '1' })).toMatchObject({
+      verb: 'open-claude'
+    })
+  })
+
+  it('refuses --allow-draft-pr without --issue or on another verb', () => {
+    expect(parseControlRequest('open-agent', { agent: 'claude', 'allow-draft-pr': '' })).toEqual({
+      error:
+        "open-agent: --allow-draft-pr applies only to open-agent / open-claude with --issue " +
+        "(it changes the issue session's pull-request limit)"
+    })
+    expect(parseControlRequest('open-terminal', { 'allow-draft-pr': '', issue: '#1' })).toHaveProperty('error')
+    expect(parseControlRequest('assign', { node: 'n1', 'allow-draft-pr': '' })).toHaveProperty('error')
+  })
+
   // The skill and the marker block are what an agent actually reads. Walk BOTH, and red on any
   // clause of the contract that goes missing — a doc line with no test is a plan, not a fact.
   const bodies: Array<[string, string]> = [
@@ -1445,6 +1465,13 @@ describe('--issue: GitHub issue-bound sessions', () => {
     expect(flat).toContain('the issue IS your task: read it, then investigate, plan and implement the fix')
     // The rendered example is the real prompt, limits included.
     expect(flat).toContain('Never close the issue. Do not post issue comments or open pull requests unless the user asks')
+  })
+
+  it.each(bodies)('%s documents --allow-draft-pr as a --issue-only prompt change', (_name, body) => {
+    const flat = body.replace(/\s+/g, ' ')
+    expect(flat).toContain('--allow-draft-pr')
+    expect(flat).toContain('may open a draft pull request and mark it ready for review')
+    expect(flat).toContain('never merge it')
   })
 
   it.each(bodies)('%s pins the status + write-back contract', (_name, body) => {

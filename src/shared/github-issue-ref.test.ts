@@ -258,16 +258,46 @@ describe('issueLaunchPrompt — the ONLY way an issue reaches a launch line', ()
     expect(briefed.indexOf('Never close the issue.')).toBeGreaterThan(briefed.indexOf('Post a comment on the issue now'))
   })
 
+  it('--allow-draft-pr lets the issue session open a draft PR, keeping never-merge and never-close', () => {
+    // #1457: an orchestrator's issue-bound worker may be asked to deliver a draft PR, but the
+    // issue-session prompt is the first user message and overrides a brief file.
+    const p = issueLaunchPrompt(ref, undefined, { allowDraftPr: true })!
+    expect(p).toContain('You may open a draft pull request and mark it ready for review.')
+    expect(p).toContain('Never merge it.')
+    expect(p).toContain('Never close the issue.')
+    expect(p).toContain(
+      'Do not post issue comments unless the user asks for that in this session: ' +
+        'end instead with a proposed comment the user can post.'
+    )
+    expect(p).not.toContain('open pull requests unless the user asks')
+  })
+
+  it('a caller brief still precedes the draft-PR limits', () => {
+    const p = issueLaunchPrompt(ref, 'Open the draft PR when tests pass', { allowDraftPr: true })!
+    expect(p).toContain('Your task: Open the draft PR when tests pass.')
+    expect(p.lastIndexOf('Never close the issue.')).toBeGreaterThan(
+      p.indexOf('Open the draft PR when tests pass')
+    )
+    expect(p.indexOf('Never merge it.')).toBeGreaterThan(p.indexOf('Open the draft PR when tests pass'))
+  })
+
+  it('allowDraftPr false or absent keeps the prompt byte-identical', () => {
+    expect(issueLaunchPrompt(ref, undefined, { allowDraftPr: false })).toBe(issueLaunchPrompt(ref))
+    expect(issueLaunchPrompt(ref, 'brief', { allowDraftPr: false })).toBe(issueLaunchPrompt(ref, 'brief'))
+  })
+
   it('keeps to a character set a single-quoted shell word can never escape', () => {
     // No quote, backtick, dollar, backslash, newline or control byte — so even a caller that
     // forgot to quote it could not be tricked into running anything.
-    const p = issueLaunchPrompt(ref)!
-    expect(p).toMatch(/^[A-Za-z0-9 ./#:,_-]+$/)
+    for (const p of [issueLaunchPrompt(ref)!, issueLaunchPrompt(ref, undefined, { allowDraftPr: true })!]) {
+      expect(p).toMatch(/^[A-Za-z0-9 ./#:,_-]+$/)
+    }
   })
 
   it('never begins with a slash (an agent would read the whole prompt as a slash command)', () => {
     expect(issueLaunchPrompt(ref)!.startsWith('/')).toBe(false)
     expect(issueLaunchPrompt(ref, '/model sonnet do it')!.startsWith('/')).toBe(false)
+    expect(issueLaunchPrompt(ref, '/model sonnet do it', { allowDraftPr: true })!.startsWith('/')).toBe(false)
   })
 
   it('puts the caller brief AFTER the issue line', () => {
